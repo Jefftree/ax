@@ -122,7 +122,6 @@ jobs:
   # examples/simple.yaml against published GitHub release assets and GHCR images.
   release-install:
     name: Release install (${{ inputs.ax_version || 'latest' }})
-    if: github.event_name == 'schedule' || inputs.ax_version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
