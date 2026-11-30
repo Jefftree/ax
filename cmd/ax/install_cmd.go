@@ -27,6 +27,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/google/ax/internal/install/axdeploy"
 	"github.com/google/ax/internal/install/cluster"
@@ -174,6 +175,7 @@ func runLocal(axNamespace string, args []string) error {
 
 	switch parsed.subcmd {
 	case "start":
+		start := time.Now()
 		// Fail fast if image inputs are gated before provisioning a Kind cluster.
 		srvImg, runnerImg, err := axdeploy.ResolveImageInputs(parsed.serverImage, parsed.runnerVolumeImage)
 		if err != nil {
@@ -213,7 +215,7 @@ func runLocal(axNamespace string, args []string) error {
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("\nLocal environment %q is ready (active context: %s).\n", info.Name, info.KubeContext)
+		fmt.Printf("\nLocal environment %q is ready in %s (active context: %s).\n", info.Name, executil.FormatElapsed(time.Since(start)), info.KubeContext)
 		return nil
 
 	case "status":

@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/ax/internal/install/executil"
 	"github.com/google/ax/internal/tunnel"
@@ -57,6 +58,7 @@ func NewKindProvider(r executil.Runner, out io.Writer) *KindProvider {
 // Up creates or resumes the named Kind cluster and wires Kubernetes 1.36+
 // certificate feature gates and node sysctls.
 func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
+	stepStart := time.Now()
 	name := opts.Name
 	if name == "" {
 		name = DefaultName
@@ -86,6 +88,7 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 		return Info{}, err
 	}
 
+	alreadyRunning := false
 	if !exists {
 		fmt.Fprintf(p.Out, "==> Creating Kind cluster %q (%s)...\n", name, nodeImage)
 		cfgYAML := BuildKindConfig()
@@ -111,6 +114,7 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 		if err != nil {
 			return Info{}, fmt.Errorf("creating kind cluster %q: %w", name, err)
 		}
+		fmt.Fprintf(p.Out, "==> Waiting for Kind cluster %q node readiness...\n", name)
 	} else {
 		nodes, err := p.listNodes(ctx, rt, kindBin, name)
 		if err != nil {
@@ -131,7 +135,7 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 				return Info{}, fmt.Errorf("starting kind node containers: %w", err)
 			}
 		} else {
-			fmt.Fprintf(p.Out, "==> Kind cluster %q is already running.\n", name)
+			alreadyRunning = true
 		}
 		// Refresh kubeconfig in case API server port changed on container restart.
 		_, _ = p.Runner.Run(ctx, executil.Spec{
@@ -165,6 +169,12 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 		return Info{}, err
 	}
 	p.warnIfNoEgress(ctx, rt, nodes)
+
+	if alreadyRunning {
+		fmt.Fprintf(p.Out, "==> Kind cluster %q is already running (%s).\n", name, executil.FormatElapsed(time.Since(stepStart)))
+	} else {
+		fmt.Fprintf(p.Out, "==> Kind cluster %q is ready (%s).\n", name, executil.FormatElapsed(time.Since(stepStart)))
+	}
 
 	return Info{
 		Name:        name,

@@ -166,6 +166,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 		timeout = 4 * time.Minute
 	}
 
+	bootStart := time.Now()
 	kubectlBin, err := executil.EnsureKubectl(ctx, r, opts.ToolURLs, out)
 	if err != nil {
 		return err
@@ -176,10 +177,11 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	// Fast-path: if Substrate at this exact version and the worker pool are
 	// already healthy, skip re-applying control-plane bundles.
 	if k.alreadyHealthy(ctx, version, workers) {
-		fmt.Fprintf(out, "==> Substrate %s is already healthy on context %q.\n", version, opts.KubeContext)
+		fmt.Fprintf(out, "==> Substrate %s is already healthy on context %q (%s).\n", version, opts.KubeContext, executil.FormatElapsed(time.Since(bootStart)))
 		return nil
 	}
 
+	pkiStart := time.Now()
 	fmt.Fprintf(out, "==> Installing Agent Substrate %s (local profile)...\n", version)
 
 	// 1. Namespaces & CRDs.
@@ -218,6 +220,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := k.waitClusterTrustBundles(ctx, expectedTrustBundles, 90*time.Second); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "==> Substrate CRDs and PKI ready (%s).\n", executil.FormatElapsed(time.Since(pkiStart)))
 
 	// 3. SandboxConfig (gvisor-default).
 	sandboxCfgYAML, err := embeddedManifests.ReadFile("manifests/03-sandboxconfig.yaml")
@@ -229,6 +232,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	}
 
 	// 4. Bundled mTLS PostgreSQL + schema/role initialization.
+	pgStart := time.Now()
 	fmt.Fprintf(out, "==> Starting Substrate PostgreSQL and initializing mTLS roles...\n")
 	pgYAML, err := embeddedManifests.ReadFile("manifests/04-postgres.yaml")
 	if err != nil {
@@ -243,6 +247,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := setupBundledPostgresRoles(ctx, k); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "==> Substrate PostgreSQL ready (%s).\n", executil.FormatElapsed(time.Since(pgStart)))
 
 	// 5. ate-system PKI pools & ate-api-server ConfigMaps/Secrets.
 	if err := ensureJWTPoolSecret(ctx, k, NamespaceAteSystem, "actor-id-jwt-pool"); err != nil {
@@ -265,6 +270,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	// 6. Control plane bundle (pre-wired with ax-server bootstrap authz so zero
 	// extra restarts happen during Step 3 `ax install`), k8s-credential-provider,
 	// and atenet-egress.
+	cpStart := time.Now()
 	fmt.Fprintf(out, "==> Deploying Substrate control plane, router, and k8s-credential-provider...\n")
 	if err := ensureInitialCredProviderPolicy(ctx, k, axNS); err != nil {
 		return err
@@ -315,8 +321,10 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 			return err
 		}
 	}
+	fmt.Fprintf(out, "==> Substrate control plane ready (%s).\n", executil.FormatElapsed(time.Since(cpStart)))
 
 	// 7. Default gVisor WorkerPool.
+	wpStart := time.Now()
 	fmt.Fprintf(out, "==> Deploying gVisor WorkerPool (%d replica(s))...\n", workers)
 	wpTemplate, err := embeddedManifests.ReadFile("manifests/08-workerpool.yaml")
 	if err != nil {
@@ -329,8 +337,10 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := k.waitDeploymentCreatedAndReady(ctx, NamespaceWorkers, "ax-workers", timeout); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "==> gVisor WorkerPool ready (%s).\n", executil.FormatElapsed(time.Since(wpStart)))
 
 	_, _ = k.run(ctx, nil, "annotate", "namespace", NamespaceAteSystem, versionAnnotation+"="+version, "--overwrite")
+	fmt.Fprintf(out, "==> Agent Substrate %s ready (%s).\n", version, executil.FormatElapsed(time.Since(bootStart)))
 	return nil
 }
 

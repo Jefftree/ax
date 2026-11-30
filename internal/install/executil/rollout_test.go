@@ -214,3 +214,12 @@ func TestRolloutSelectorSortsLabels(t *testing.T) {
 		t.Errorf("rolloutSelector = %q, want %q", got, "a=1,b=2")
 	}
 }
+
+func TestFormatElapsed(t *testing.T) {
+	if got := FormatElapsed(-time.Second); got != "0.0s" {
+		t.Errorf("FormatElapsed(-1s) = %q, want 0.0s", got)
+	}
+	if got := FormatElapsed(14260 * time.Millisecond); got != "14.3s" {
+		t.Errorf("FormatElapsed(14.26s) = %q, want 14.3s", got)
+	}
+}

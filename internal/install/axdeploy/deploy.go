@@ -99,6 +99,7 @@ type UninstallOptions struct {
 // Install authorizes ax-server in Agent Substrate, resolves or builds AX
 // container images (digest-pinning the server and runner volume images), and deploys ax-postgres and ax-server into Namespace.
 func Install(ctx context.Context, opts InstallOptions) error {
+	installStart := time.Now()
 	r := opts.Runner
 	if r == nil {
 		r = executil.OSRunner{}
@@ -152,9 +153,11 @@ func Install(ctx context.Context, opts InstallOptions) error {
 	if _, err := k.run(ctx, bytes.NewReader(pgManifest), "apply", "-f", "-"); err != nil {
 		return fmt.Errorf("applying ax-postgres: %w", err)
 	}
+	pgWaitStart := time.Now()
 	if err := k.rolloutStatus(ctx, ns, "statefulset/ax-postgres", timeout); err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "==> ax-postgres is ready (%s).\n", executil.FormatElapsed(time.Since(pgWaitStart)))
 
 	srvManifest, err := deploy.RenderServer(deploy.ServerConfig{
 		Namespace:         ns,
@@ -179,7 +182,7 @@ func Install(ctx context.Context, opts InstallOptions) error {
 	// to the newly rolled pod.
 	stopTunnel(opts.KubeContext, ns)
 
-	fmt.Fprintf(out, "==> AX is ready in namespace %q.\n", ns)
+	fmt.Fprintf(out, "==> AX is ready in namespace %q (%s).\n", ns, executil.FormatElapsed(time.Since(installStart)))
 	return nil
 }
 

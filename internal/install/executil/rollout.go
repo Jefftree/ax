@@ -41,6 +41,11 @@ const restartHint = "to restart it, run: "
 // fails its readiness probe. Kubernetes does not restart such a container.
 const runningNotReady = "running but not ready"
 
+// FormatElapsed formats a step duration in seconds to one decimal place.
+func FormatElapsed(d time.Duration) string {
+	return fmt.Sprintf("%.1fs", max(0, d).Seconds())
+}
+
 // RolloutOptions names the workload WaitRollout waits for.
 type RolloutOptions struct {
 	Kubectl     string
