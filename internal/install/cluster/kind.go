@@ -111,6 +111,7 @@ func (p *KindProvider) Up(ctx context.Context, opts UpOptions) (Info, error) {
 		if err != nil {
 			return Info{}, fmt.Errorf("creating kind cluster %q: %w", name, err)
 		}
+		fmt.Fprintf(p.Out, "==> Waiting for Kind cluster %q node readiness...\n", name)
 	} else {
 		nodes, err := p.listNodes(ctx, rt, kindBin, name)
 		if err != nil {

@@ -35,6 +35,9 @@ func TestRenderPostgres(t *testing.T) {
 	if !strings.Contains(s, "namespace: ax-dev") {
 		t.Fatalf("expected namespace: ax-dev in output")
 	}
+	if !strings.Contains(s, "ate.dev/api-access: \"true\"") {
+		t.Fatalf("expected ate.dev/api-access label on rendered Postgres Namespace:\n%s", s)
+	}
 	assertValidMultiDocYAML(t, out)
 }
 

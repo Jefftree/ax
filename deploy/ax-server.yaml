@@ -140,8 +140,8 @@ spec:
             httpGet:
               path: /healthz
               port: 8080
-            initialDelaySeconds: 2
-            periodSeconds: 5
+            initialDelaySeconds: 1
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /healthz

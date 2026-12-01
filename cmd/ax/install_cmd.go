@@ -27,6 +27,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/google/ax/internal/install/axdeploy"
 	"github.com/google/ax/internal/install/cluster"
@@ -171,6 +172,7 @@ func runLocal(axNamespace string, args []string) error {
 
 	switch parsed.subcmd {
 	case "start":
+		start := time.Now()
 		// Fail fast if image inputs are gated before provisioning a Kind cluster.
 		srvImg, runnerImg, err := axdeploy.ResolveImageInputs(parsed.serverImage, parsed.runnerVolumeImage)
 		if err != nil {
@@ -191,6 +193,15 @@ func runLocal(axNamespace string, args []string) error {
 		if err != nil {
 			return err
 		}
+		// Start ax-postgres before Substrate bootstrap so its PVC bind, image pull,
+		// and initdb overlap with the Substrate rollout.
+		if err := axdeploy.StartPostgres(ctx, axdeploy.InstallOptions{
+			KubeContext: info.KubeContext,
+			Namespace:   axNamespace,
+			Out:         os.Stdout,
+		}); err != nil {
+			return err
+		}
 		// Step 2: Bootstrap Agent Substrate (PKI, mTLS Postgres, control plane, and gVisor workers).
 		if err := installsubstrate.Bootstrap(ctx, installsubstrate.BootstrapOptions{
 			KubeContext:    info.KubeContext,
@@ -206,11 +217,12 @@ func runLocal(axNamespace string, args []string) error {
 			Namespace:         axNamespace,
 			ServerImage:       srvImg,
 			RunnerVolumeImage: runnerImg,
+			PostgresStarted:   true,
 			Out:               os.Stdout,
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("\nLocal environment %q is ready (active context: %s).\n", info.Name, info.KubeContext)
+		fmt.Printf("\nLocal environment %q is ready in %s (active context: %s).\n", info.Name, time.Since(start).Round(100*time.Millisecond), info.KubeContext)
 		return nil
 
 	case "status":

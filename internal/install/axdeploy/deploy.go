@@ -76,11 +76,59 @@ type InstallOptions struct {
 	// RunnerVolumeImage is the runner volume image; see
 	// DefaultRunnerVolumeImage.
 	RunnerVolumeImage string
-	RolloutTimeout    time.Duration
-	Runner            executil.Runner
-	ToolURLs          executil.ToolURLs
-	HTTPClient        *http.Client
-	Out               io.Writer
+	// PostgresStarted reports whether StartPostgres already applied ax-postgres.
+	PostgresStarted bool
+	RolloutTimeout  time.Duration
+	Runner          executil.Runner
+	ToolURLs        executil.ToolURLs
+	HTTPClient      *http.Client
+	Out             io.Writer
+}
+
+// StartPostgres applies ax-postgres and its Secret without waiting for rollout
+// so volume provisioning, image pull, and initdb can overlap with other setup.
+func StartPostgres(ctx context.Context, opts InstallOptions) error {
+	r := opts.Runner
+	if r == nil {
+		r = executil.OSRunner{}
+	}
+	out := opts.Out
+	if out == nil {
+		out = io.Discard
+	}
+	ns := opts.Namespace
+	if ns == "" {
+		ns = v1alpha1.DefaultSystemNamespace
+	}
+	if err := deploy.ValidateNamespace(ns); err != nil {
+		return err
+	}
+	kubectlBin, err := executil.EnsureKubectl(ctx, r, opts.ToolURLs, out)
+	if err != nil {
+		return err
+	}
+	k := &kubectlClient{runner: r, kubectl: kubectlBin, context: opts.KubeContext, out: out}
+	return startPostgres(ctx, k, ns, out)
+}
+
+func startPostgres(ctx context.Context, k *kubectlClient, ns string, out io.Writer) error {
+	if err := ensureLabeledNamespace(ctx, k, ns); err != nil {
+		return err
+	}
+	// Create the password once, without ax.io/credential="true" so task egress
+	// injection cannot read it.
+	if err := ensurePostgresSecret(ctx, k, ns); err != nil {
+		return err
+	}
+	pgManifest, err := deploy.RenderPostgres(ns)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "==> Deploying ax-postgres in namespace %q...\n", ns)
+	if _, err := k.run(ctx, bytes.NewReader(pgManifest), "apply", "-f", "-"); err != nil {
+		return fmt.Errorf("applying ax-postgres: %w", err)
+	}
+	return nil
 }
 
 // UninstallOptions configures `ax uninstall`.
@@ -135,20 +183,12 @@ func Install(ctx context.Context, opts InstallOptions) error {
 		return err
 	}
 
-	// Ensure ax-postgres Secret exists once (never overwrite on upgrades, and
-	// intentionally omit ax.io/credential="true" so egress injection refuses it).
-	if err := ensurePostgresSecret(ctx, k, ns); err != nil {
-		return err
+	if !opts.PostgresStarted {
+		if err := startPostgres(ctx, k, ns, out); err != nil {
+			return err
+		}
 	}
 
-	pgManifest, err := deploy.RenderPostgres(ns)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(out, "==> Deploying ax-postgres in namespace %q...\n", ns)
-	if _, err := k.run(ctx, bytes.NewReader(pgManifest), "apply", "-f", "-"); err != nil {
-		return fmt.Errorf("applying ax-postgres: %w", err)
-	}
 	if err := k.rolloutStatus(ctx, ns, "statefulset/ax-postgres", timeout); err != nil {
 		return err
 	}

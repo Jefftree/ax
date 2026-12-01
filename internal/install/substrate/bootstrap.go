@@ -212,14 +212,10 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := k.apply(ctx, podcertYAML); err != nil {
 		return fmt.Errorf("applying podcertificate-controller: %w", err)
 	}
-	if err := k.rolloutStatus(ctx, NamespacePodCert, "deployment/podcertificate-controller", timeout); err != nil {
-		return err
-	}
-	if err := k.waitClusterTrustBundles(ctx, expectedTrustBundles, 90*time.Second); err != nil {
-		return err
-	}
 
-	// 3. SandboxConfig (gvisor-default).
+	// 3. SandboxConfig and ate-system PKI/ConfigMaps have no dependency on
+	// podcertificate-controller readiness, so apply them while the controller
+	// pulls its image and mints ClusterTrustBundles.
 	sandboxCfgYAML, err := embeddedManifests.ReadFile("manifests/03-sandboxconfig.yaml")
 	if err != nil {
 		return err
@@ -227,24 +223,6 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := k.apply(ctx, sandboxCfgYAML); err != nil {
 		return fmt.Errorf("applying SandboxConfig: %w", err)
 	}
-
-	// 4. Bundled mTLS PostgreSQL + schema/role initialization.
-	fmt.Fprintf(out, "==> Starting Substrate PostgreSQL and initializing mTLS roles...\n")
-	pgYAML, err := embeddedManifests.ReadFile("manifests/04-postgres.yaml")
-	if err != nil {
-		return err
-	}
-	if err := k.apply(ctx, pgYAML); err != nil {
-		return fmt.Errorf("applying Substrate PostgreSQL: %w", err)
-	}
-	if err := k.rolloutStatus(ctx, NamespaceAteSystem, "statefulset/postgres", timeout); err != nil {
-		return err
-	}
-	if err := setupBundledPostgresRoles(ctx, k); err != nil {
-		return err
-	}
-
-	// 5. ate-system PKI pools & ate-api-server ConfigMaps/Secrets.
 	if err := ensureJWTPoolSecret(ctx, k, NamespaceAteSystem, "actor-id-jwt-pool"); err != nil {
 		return err
 	}
@@ -261,14 +239,39 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err != nil {
 		return err
 	}
-
-	// 6. Control plane bundle (pre-wired with ax-server bootstrap authz so zero
-	// extra restarts happen during Step 3 `ax install`), k8s-credential-provider,
-	// and atenet-egress.
-	fmt.Fprintf(out, "==> Deploying Substrate control plane, router, and k8s-credential-provider...\n")
 	if err := ensureInitialCredProviderPolicy(ctx, k, axNS); err != nil {
 		return err
 	}
+
+	if err := k.rolloutStatus(ctx, NamespacePodCert, "deployment/podcertificate-controller", timeout); err != nil {
+		return err
+	}
+	if err := k.waitClusterTrustBundles(ctx, expectedTrustBundles, 90*time.Second); err != nil {
+		return err
+	}
+
+	// 4. Bundled mTLS PostgreSQL + schema/role initialization (applied after
+	// ClusterTrustBundles exist to avoid kubelet FailedMount backoff on podcert
+	// volumes).
+	fmt.Fprintf(out, "==> Starting Substrate PostgreSQL and initializing mTLS roles...\n")
+	pgYAML, err := embeddedManifests.ReadFile("manifests/04-postgres.yaml")
+	if err != nil {
+		return err
+	}
+	if err := k.apply(ctx, pgYAML); err != nil {
+		return fmt.Errorf("applying Substrate PostgreSQL: %w", err)
+	}
+	if err := k.rolloutStatus(ctx, NamespaceAteSystem, "statefulset/postgres", timeout); err != nil {
+		return err
+	}
+	if err := setupBundledPostgresRoles(ctx, k); err != nil {
+		return err
+	}
+
+	// 5. Control plane bundle (pre-wired with ax-server bootstrap authz so zero
+	// extra restarts happen during Step 3 `ax install`), k8s-credential-provider,
+	// and atenet-egress.
+	fmt.Fprintf(out, "==> Deploying Substrate control plane, router, and k8s-credential-provider...\n")
 
 	rawSystemYAML, err := embeddedManifests.ReadFile("manifests/05-ate-system.yaml")
 	if err != nil {
@@ -316,7 +319,8 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 		}
 	}
 
-	// 7. Default gVisor WorkerPool.
+	// 6. Default gVisor WorkerPool (applied after atelet is Ready so worker
+	// pods do not enter retry backoff waiting for node registration).
 	fmt.Fprintf(out, "==> Deploying gVisor WorkerPool (%d replica(s))...\n", workers)
 	wpTemplate, err := embeddedManifests.ReadFile("manifests/08-workerpool.yaml")
 	if err != nil {
@@ -828,7 +832,7 @@ func (k *kubeHelper) waitClusterTrustBundles(ctx context.Context, names []string
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }
@@ -842,7 +846,7 @@ func (k *kubeHelper) waitDeploymentCreatedAndReady(ctx context.Context, namespac
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 	remaining := time.Until(deadline)

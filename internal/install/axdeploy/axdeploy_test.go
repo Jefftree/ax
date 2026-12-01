@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -180,14 +181,30 @@ func TestEnsureDigestPinnedValidatesReferences(t *testing.T) {
 }
 
 type fakeExecRunner struct {
-	calls [][]string
-	runFn func(args []string) (executil.Result, error)
+	calls  [][]string
+	stdins []string
+	runFn  func(args []string) (executil.Result, error)
 }
 
 func (f *fakeExecRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
 func (f *fakeExecRunner) Run(_ context.Context, spec executil.Spec) (executil.Result, error) {
+	var stdin string
+	if spec.Stdin != nil {
+		b, _ := io.ReadAll(spec.Stdin)
+		stdin = string(b)
+	}
 	f.calls = append(f.calls, append([]string{spec.Name}, spec.Args...))
+	f.stdins = append(f.stdins, stdin)
 	return f.runFn(spec.Args)
+}
+
+func (f *fakeExecRunner) index(substr string) int {
+	for i, c := range f.calls {
+		if strings.Contains(strings.Join(c, " "), substr) || strings.Contains(f.stdins[i], substr) {
+			return i
+		}
+	}
+	return -1
 }
 
 func TestEnsurePostgresSecretCreateOnlySemantics(t *testing.T) {
@@ -379,5 +396,81 @@ func TestStopTunnel(t *testing.T) {
 	tunnels, err := tunnel.ListTunnels()
 	if err != nil || len(tunnels) != 1 || tunnels[0].Namespace != "ax-system" {
 		t.Errorf("expected only the tunnel to ax-system to be left, got %+v, error %v", tunnels, err)
+	}
+}
+
+func TestStartPostgresAndInstallOrdering(t *testing.T) {
+	t.Setenv("AX_HOME", t.TempDir())
+	ctx := context.Background()
+	const (
+		srvImg    = "ghcr.io/google/ax/ax-server@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+		runnerImg = "ghcr.io/google/ax/ax-runner-volume@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	)
+
+	newRunner := func(secretExists bool) *fakeExecRunner {
+		return &fakeExecRunner{
+			runFn: func(args []string) (executil.Result, error) {
+				cmd := strings.Join(args, " ")
+				switch {
+				case strings.Contains(cmd, "get secret ax-postgres"):
+					if secretExists {
+						return executil.Result{Stdout: "secret/ax-postgres\n"}, nil
+					}
+					return executil.Result{Stderr: "NotFound"}, errors.New("exit status 1")
+				case strings.Contains(cmd, "get deployment ate-api-server -o json"):
+					return executil.Result{Stdout: `{"spec":{"template":{"spec":{"containers":[{"name":"ate-api-server","args":["--authz-bootstrap-owners=system:serviceaccount:ax-system:ax-server"]}]}}}}`}, nil
+				case strings.Contains(cmd, "get deployment atenet-router -o json"):
+					return executil.Result{Stdout: `{"spec":{"template":{"spec":{"containers":[{"name":"atenet-router","args":["--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ax-system/sa/ax-server"]}]}}}}`}, nil
+				case strings.Contains(cmd, "get configmap k8s-credential-provider-namespace-policy -o json"):
+					return executil.Result{Stdout: `{"data":{"namespace-policy.yaml":"policies:\n- atespace: default\n  allowedNamespaces: [ax-system, default]\n  secretSelector:\n    matchLabels:\n      ax.io/credential: \"true\"\n"}}`}, nil
+				default:
+					return executil.Result{}, nil
+				}
+			},
+		}
+	}
+
+	// Cold ax local start: StartPostgres applies without rollout wait, then Install waits.
+	r := newRunner(false)
+	if err := StartPostgres(ctx, InstallOptions{KubeContext: "ax-local", Namespace: "ax-system", Runner: r}); err != nil {
+		t.Fatalf("StartPostgres: %v", err)
+	}
+	if r.index("create -f -") == -1 || r.index("kind: StatefulSet") == -1 || r.index("rollout") != -1 {
+		t.Fatalf("unexpected StartPostgres calls: %v", r.calls)
+	}
+
+	r.calls, r.stdins = nil, nil
+	if err := Install(ctx, InstallOptions{
+		KubeContext: "ax-local", Namespace: "ax-system",
+		ServerImage: srvImg, RunnerVolumeImage: runnerImg,
+		PostgresStarted: true, Runner: r,
+	}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	pgWait, srvWait := r.index("rollout status statefulset/ax-postgres"), r.index("rollout status deployment/ax-server")
+	if r.index("kind: StatefulSet") != -1 || pgWait == -1 || pgWait >= srvWait {
+		t.Fatalf("expected pg wait (%d) < server wait (%d) without re-applying StatefulSet", pgWait, srvWait)
+	}
+
+	// Warm StartPostgres preserves an existing ax-postgres Secret.
+	r = newRunner(true)
+	if err := StartPostgres(ctx, InstallOptions{KubeContext: "ax-local", Namespace: "ax-system", Runner: r}); err != nil {
+		t.Fatalf("warm StartPostgres: %v", err)
+	}
+	if r.index("create -f -") != -1 || r.index("rollout") != -1 || r.index("kind: StatefulSet") == -1 {
+		t.Fatalf("warm StartPostgres should apply StatefulSet without recreating secret or waiting: %v", r.calls)
+	}
+
+	// Standalone ax install checks Substrate authz before starting ax-postgres.
+	r = newRunner(false)
+	if err := Install(ctx, InstallOptions{
+		KubeContext: "ax-local", Namespace: "ax-system",
+		ServerImage: srvImg, RunnerVolumeImage: runnerImg, Runner: r,
+	}); err != nil {
+		t.Fatalf("standalone Install: %v", err)
+	}
+	authz, pgApply, pgWait := r.index("get deployment ate-api-server"), r.index("kind: StatefulSet"), r.index("rollout status statefulset/ax-postgres")
+	if authz == -1 || authz >= pgApply || pgApply >= pgWait {
+		t.Fatalf("expected authz (%d) < pg apply (%d) < pg wait (%d)", authz, pgApply, pgWait)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -145,7 +146,12 @@ func (f *funcRunner) LookPath(file string) (string, error) { return "/usr/bin/" 
 
 func (f *funcRunner) Run(_ context.Context, spec executil.Spec) (executil.Result, error) {
 	cmd := strings.Join(spec.Args, " ")
-	f.calls = append(f.calls, cmd)
+	rec := cmd
+	if spec.Stdin != nil {
+		b, _ := io.ReadAll(spec.Stdin)
+		rec += "\n" + string(b)
+	}
+	f.calls = append(f.calls, rec)
 	return f.run(cmd)
 }
 
@@ -292,5 +298,51 @@ func TestAlreadyHealthyRequiresEveryWorkload(t *testing.T) {
 		if healthy(unready) {
 			t.Errorf("alreadyHealthy = true while %s is not Ready", unready)
 		}
+	}
+}
+
+func TestBootstrapOverlapsIndependentManifests(t *testing.T) {
+	t.Setenv("AX_HOME", t.TempDir())
+
+	r := &funcRunner{run: func(cmd string) (executil.Result, error) {
+		switch {
+		case strings.Contains(cmd, "get namespace ate-system"):
+			return executil.Result{Stdout: ""}, nil
+		case strings.Contains(cmd, "get secret actor-id-ca-pool -o jsonpath"):
+			return executil.Result{Stdout: "dGVzdC1jZXJ0\n"}, nil
+		case strings.Contains(cmd, "get secret"), strings.Contains(cmd, "get configmap"):
+			return executil.Result{}, fmt.Errorf("NotFound")
+		default:
+			return executil.Result{}, nil
+		}
+	}}
+
+	if err := Bootstrap(context.Background(), BootstrapOptions{
+		KubeContext:    "ax-local",
+		AXNamespace:    "ax-system",
+		WorkerReplicas: 1,
+		Runner:         r,
+	}); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+
+	prev := -1
+	for _, step := range []string{
+		"name: podcertificate-controller",
+		"name: gvisor-default",
+		"name: ate-api-server-envvars",
+		"namespace-policy.yaml:",
+		"rollout status deployment/podcertificate-controller",
+		"get clustertrustbundle.certificates.k8s.io",
+		"name: postgres-config",
+		"rollout status statefulset/postgres",
+		"rollout status daemonset/atelet",
+		"name: ax-workers",
+	} {
+		idx := slices.IndexFunc(r.calls, func(c string) bool { return strings.Contains(c, step) })
+		if idx <= prev {
+			t.Fatalf("step %q at call %d, want > %d", step, idx, prev)
+		}
+		prev = idx
 	}
 }
