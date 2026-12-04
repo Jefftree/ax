@@ -35,10 +35,11 @@ import (
 
 // Server is the cloud-style metadata server running inside the task actor container.
 // It runs two listeners. The probe listener on all interfaces serves /healthz and
-// /readyz, the push endpoints when ServerOptions.AcceptPushes is set, and the
-// guest gRPC services when debug is enabled, all multiplexed on one port. The
-// metadata listener serves the /metadata endpoints on loopback only, so they are
-// reachable from inside the container and nowhere else.
+// /readyz, the push endpoints when ServerOptions.AcceptPushes is set, the
+// guest gRPC services when debug is enabled, and an optional fallback
+// ServerOptions.Handler for all other HTTP traffic, all multiplexed on one port.
+// The metadata listener serves the /metadata endpoints on loopback only, so they
+// are reachable from inside the container and nowhere else.
 type Server struct {
 	server              *http.Server
 	metadataServer      *http.Server
@@ -84,6 +85,12 @@ type ServerOptions struct {
 	// Pushes. The first setup push and the first task push are accepted;
 	// repeating either is acknowledged again, and different work is refused.
 	AcceptPushes bool
+	// Handler, when set, is mounted as the fallback handler on the probe
+	// listener for HTTP requests other than /healthz, /readyz,
+	// /runner/v1alpha1/*, and guest gRPC traffic. Streaming (http.Flusher) and
+	// HTTP/1.1 connection upgrades such as WebSockets (http.Hijacker) pass
+	// through directly.
+	Handler http.Handler
 }
 
 // NewServer creates a new metadata and guest server serving the task and its
@@ -132,6 +139,21 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 	if opt.AcceptPushes {
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerSetupPath, s.handleSetupPush)
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerTaskPath, s.handleTaskPush)
+	}
+	if opt.Handler != nil {
+		// Reserve /runner/v1alpha1/ so the fallback handler cannot intercept AX
+		// push endpoints (non-POST requests, or any request when AcceptPushes
+		// is false).
+		probeMux.Handle("/runner/v1alpha1/", http.NotFoundHandler())
+		if opt.AcceptPushes {
+			methodNotAllowed := func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Allow", http.MethodPost)
+				http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			}
+			probeMux.HandleFunc(v1alpha1.RunnerSetupPath, methodNotAllowed)
+			probeMux.HandleFunc(v1alpha1.RunnerTaskPath, methodNotAllowed)
+		}
+		probeMux.Handle("/", opt.Handler)
 	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

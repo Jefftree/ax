@@ -15,12 +15,15 @@
 package metadata
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,5 +366,266 @@ func TestMetadataServer_PushesOffByDefault(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK {
 		t.Fatalf("task push without AcceptPushes: got %d, want it refused", resp.StatusCode)
+	}
+}
+
+func TestMetadataServer_FallbackHandler(t *testing.T) {
+	var fallbackHits atomic.Int32
+	customMux := http.NewServeMux()
+	customMux.HandleFunc("/v1/version", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"version":"1.0"}`)
+	})
+	fallback := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		customMux.ServeHTTP(w, r)
+	})
+
+	srv := NewServer(0, nil, nil, ServerOptions{
+		AcceptPushes: true,
+		Handler:      fallback,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+	srv.SetWorkspaceReady(true)
+
+	base := "http://" + srv.probeAddr
+
+	// Custom route goes to fallback handler.
+	resp, err := http.Get(base + "/v1/version")
+	if err != nil {
+		t.Fatalf("GET /v1/version: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"version":"1.0"}` {
+		t.Fatalf("GET /v1/version = %d %q, want 200 %q", resp.StatusCode, body, `{"version":"1.0"}`)
+	}
+
+	// Probe endpoints remain owned by the server.
+	for _, path := range []string{"/healthz", "/readyz"} {
+		before := fallbackHits.Load()
+		resp, err := http.Get(base + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, resp.StatusCode)
+		}
+		if fallbackHits.Load() != before {
+			t.Fatalf("GET %s reached fallback handler", path)
+		}
+	}
+
+	// Non-POST requests to push endpoints return 405 and never reach fallback.
+	before := fallbackHits.Load()
+	resp, err = http.Get(base + v1alpha1.RunnerTaskPath)
+	if err != nil {
+		t.Fatalf("GET %s: %v", v1alpha1.RunnerTaskPath, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET %s = %d, want 405", v1alpha1.RunnerTaskPath, resp.StatusCode)
+	}
+	if allow := resp.Header.Get("Allow"); allow != http.MethodPost {
+		t.Fatalf("GET %s Allow = %q, want POST", v1alpha1.RunnerTaskPath, allow)
+	}
+	if fallbackHits.Load() != before {
+		t.Fatalf("GET %s reached fallback handler", v1alpha1.RunnerTaskPath)
+	}
+
+	// Other paths under /runner/v1alpha1/ return 404 and never reach fallback.
+	before = fallbackHits.Load()
+	resp, err = http.Get(base + "/runner/v1alpha1/unknown")
+	if err != nil {
+		t.Fatalf("GET /runner/v1alpha1/unknown: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /runner/v1alpha1/unknown = %d, want 404", resp.StatusCode)
+	}
+	if fallbackHits.Load() != before {
+		t.Fatalf("GET /runner/v1alpha1/unknown reached fallback handler")
+	}
+
+	// POST /runner/v1alpha1/task still delivers the push and enables gRPC when debug is true.
+	before = fallbackHits.Load()
+	taskYAML := "metadata: {atespace: default, name: t1, uid: u1}\nspec: {debug: true}\n"
+	resp, err = http.Post(base+v1alpha1.RunnerTaskPath, "application/yaml", strings.NewReader(taskYAML))
+	if err != nil {
+		t.Fatalf("POST %s: %v", v1alpha1.RunnerTaskPath, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST %s = %d, want 202", v1alpha1.RunnerTaskPath, resp.StatusCode)
+	}
+	if fallbackHits.Load() != before {
+		t.Fatalf("POST %s reached fallback handler", v1alpha1.RunnerTaskPath)
+	}
+
+	select {
+	case p := <-srv.Pushes():
+		srv.UpdateState(p.Task, p.Workspace)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for task push")
+	}
+
+	// Guest gRPC still works on the same port alongside the fallback handler.
+	before = fallbackHits.Load()
+	grpcConn, err := grpc.NewClient(srv.probeAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dialing gRPC: %v", err)
+	}
+	defer grpcConn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	startResp, err := ateenvv1alpha.NewProcessServiceClient(grpcConn).StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+		Command: []string{"echo", "ok"},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess failed: %v", err)
+	}
+	if startResp.GetProcessId() == "" {
+		t.Fatalf("expected non-empty process ID")
+	}
+	if fallbackHits.Load() != before {
+		t.Fatalf("gRPC call reached fallback handler")
+	}
+}
+
+func TestMetadataServer_FallbackHandlerReservesPushPathsWhenDisabled(t *testing.T) {
+	var hit atomic.Bool
+	srv := NewServer(0, nil, nil, ServerOptions{
+		AcceptPushes: false,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}),
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+
+	resp, err := http.Post("http://"+srv.probeAddr+v1alpha1.RunnerTaskPath, "application/yaml", strings.NewReader("metadata: {name: t1}\n"))
+	if err != nil {
+		t.Fatalf("POST %s: %v", v1alpha1.RunnerTaskPath, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST %s with AcceptPushes=false = %d, want 404", v1alpha1.RunnerTaskPath, resp.StatusCode)
+	}
+	if hit.Load() {
+		t.Fatalf("POST %s leaked to fallback handler when AcceptPushes=false", v1alpha1.RunnerTaskPath)
+	}
+}
+
+func TestMetadataServer_FallbackHandlerStreamingAndHijack(t *testing.T) {
+	releaseSecondChunk := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "flusher unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "chunk-1\n")
+		flusher.Flush()
+		select {
+		case <-releaseSecondChunk:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "chunk-2\n")
+		flusher.Flush()
+	})
+	mux.HandleFunc("/v1/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijacker unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_ = rw.Flush()
+		line, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(rw, "echo:%s", line)
+		_ = rw.Flush()
+	})
+
+	srv := NewServer(0, nil, nil, ServerOptions{Handler: mux})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+
+	// 1. Streaming via http.Flusher: first chunk arrives before second chunk is released.
+	resp, err := http.Get("http://" + srv.probeAddr + "/v1/stream")
+	if err != nil {
+		t.Fatalf("GET /v1/stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/stream = %d, want 200", resp.StatusCode)
+	}
+	reader := bufio.NewReader(resp.Body)
+	first, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading first streamed chunk: %v", err)
+	}
+	if first != "chunk-1\n" {
+		t.Fatalf("first chunk = %q, want %q", first, "chunk-1\n")
+	}
+	close(releaseSecondChunk)
+	second, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading second streamed chunk: %v", err)
+	}
+	if second != "chunk-2\n" {
+		t.Fatalf("second chunk = %q, want %q", second, "chunk-2\n")
+	}
+
+	// 2. HTTP/1.1 connection hijack via http.Hijacker.
+	conn, err := net.DialTimeout("tcp", srv.probeAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dialing probeAddr: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	rawReq := "GET /v1/upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("writing upgrade request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	upgradeResp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("reading upgrade response: %v", err)
+	}
+	if upgradeResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade status = %d, want 101", upgradeResp.StatusCode)
+	}
+	if _, err := io.WriteString(conn, "hello\n"); err != nil {
+		t.Fatalf("writing on hijacked conn: %v", err)
+	}
+	got, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading from hijacked conn: %v", err)
+	}
+	if got != "echo:hello\n" {
+		t.Fatalf("hijacked echo = %q, want %q", got, "echo:hello\n")
 	}
 }

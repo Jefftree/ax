@@ -15,6 +15,7 @@
 package runner_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -546,5 +547,148 @@ func TestRun_AwaitPushReportsSetupFailure(t *testing.T) {
 	}
 	if code := waitWorkspaceCheck(t, h.cfg.Port); code != http.StatusInternalServerError {
 		t.Fatalf("workspace check = %d, want 500", code)
+	}
+}
+
+func TestRun_CustomHandler(t *testing.T) {
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/version", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "custom-ok")
+	})
+	mux.HandleFunc("/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, "part-1\n")
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "part-2\n")
+		flusher.Flush()
+	})
+	mux.HandleFunc("/v1/ws", func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijacker", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_ = rw.Flush()
+		msg, err := rw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = rw.WriteString("ws:" + msg)
+		_ = rw.Flush()
+	})
+
+	h := newHarness(t)
+	h.cfg.Handler = mux
+	h.start(t)
+	waitHealthy(t, h.cfg.Port)
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", h.cfg.Port)
+
+	resp, err := http.Get(base + "/v1/version")
+	if err != nil {
+		t.Fatalf("GET /v1/version: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "custom-ok" {
+		t.Fatalf("GET /v1/version = %d %q, want 200 custom-ok", resp.StatusCode, body)
+	}
+
+	// Verify chunked streaming passes http.Flusher through.
+	streamResp, err := http.Get(base + "/v1/stream")
+	if err != nil {
+		t.Fatalf("GET /v1/stream: %v", err)
+	}
+	defer streamResp.Body.Close()
+	sr := bufio.NewReader(streamResp.Body)
+	part1, err := sr.ReadString('\n')
+	if err != nil || part1 != "part-1\n" {
+		t.Fatalf("stream part 1 = %q, %v; want part-1\\n", part1, err)
+	}
+	close(release)
+	part2, err := sr.ReadString('\n')
+	if err != nil || part2 != "part-2\n" {
+		t.Fatalf("stream part 2 = %q, %v; want part-2\\n", part2, err)
+	}
+
+	// Verify HTTP/1.1 hijack passes http.Hijacker through.
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", h.cfg.Port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dialing runner: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "GET /v1/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+		t.Fatalf("writing upgrade request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	upResp, err := http.ReadResponse(br, nil)
+	if err != nil || upResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade response = %v, %v; want 101", upResp, err)
+	}
+	_, _ = io.WriteString(conn, "ping\n")
+	if got, err := br.ReadString('\n'); err != nil || got != "ws:ping\n" {
+		t.Fatalf("hijacked reply = %q, %v; want ws:ping\\n", got, err)
+	}
+}
+
+func TestRun_AwaitPushCustomHandler(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/version", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "pushed-handler-ok")
+	})
+
+	h := newPushHarness(t)
+	h.cfg.Handler = mux
+	h.start(t)
+	waitHealthy(t, h.cfg.Port)
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", h.cfg.Port)
+
+	// Custom handler works while waiting for task push.
+	resp, err := http.Get(base + "/v1/version")
+	if err != nil {
+		t.Fatalf("GET /v1/version: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "pushed-handler-ok" {
+		t.Fatalf("GET /v1/version = %d %q, want 200 pushed-handler-ok", resp.StatusCode, body)
+	}
+
+	// Task push endpoint still works and executes the pushed task.
+	taskBody := fmt.Sprintf("metadata: {atespace: default, name: pushed, uid: u1}\nspec:\n  workspace: {name: code, path: %q}\n  commands: ['true']\n", h.wsPath)
+	if code := pushYAML(t, h.cfg.Port, v1alpha1.RunnerTaskPath, taskBody); code != http.StatusAccepted {
+		t.Fatalf("task push = %d, want 202", code)
+	}
+	if exit := h.waitExit(t); exit.Err != nil {
+		t.Fatalf("pushed command failed: %+v", exit)
+	}
+
+	// Custom handler keeps serving after task push.
+	resp, err = http.Get(base + "/v1/version")
+	if err != nil {
+		t.Fatalf("GET /v1/version after push: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "pushed-handler-ok" {
+		t.Fatalf("GET /v1/version after push = %d %q, want 200 pushed-handler-ok", resp.StatusCode, body)
 	}
 }

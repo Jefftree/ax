@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,6 +99,11 @@ type Config struct {
 	// DropPrivileges overrides whether a pushed task's command runs as UID and
 	// GID 1000 when the runner runs as root, which it does by default.
 	DropPrivileges *bool
+	// Handler, when set, serves HTTP requests on Port other than /healthz,
+	// /readyz, /runner/v1alpha1/*, and guest gRPC traffic. Streaming
+	// (http.Flusher) and HTTP/1.1 connection upgrades such as WebSockets
+	// (http.Hijacker) pass through directly.
+	Handler http.Handler
 }
 
 // CommandExit describes how the task command finished.
@@ -157,6 +163,7 @@ func Run(ctx context.Context, cfg Config) error {
 	metaServer := metadata.NewServer(port, cfg.Task, cfg.Workspace, metadata.ServerOptions{
 		WorkspacePath: wsPath,
 		MetadataPort:  metadataPort,
+		Handler:       cfg.Handler,
 	})
 	if err := metaServer.Start(); err != nil {
 		return fmt.Errorf("starting metadata server: %w", err)
@@ -178,6 +185,7 @@ func runPushed(ctx context.Context, cfg Config, port, metadataPort int) error {
 		WorkspacePath: DefaultWorkspacePath,
 		MetadataPort:  metadataPort,
 		AcceptPushes:  true,
+		Handler:       cfg.Handler,
 	})
 	// Substrate's WakeupProbe reads /readyz, so it reports ready while the
 	// runner waits; /readyz?check=workspace reports the pushed work.
