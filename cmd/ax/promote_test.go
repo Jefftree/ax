@@ -181,12 +181,16 @@ func TestRunPromote(t *testing.T) {
 	// 1. A target that has none of the three gets them, in the task's atespace,
 	// and runs the task. The source is only read. A note names the credentials
 	// the new gateway injects, which are not copied; its actor JWT is not one.
-	const note = "Note: the target must provide the credentials that gateway demo-gw injects: ate-secret://k8s.io/default/ax-system/demo-token/token, ate-secret://k8s.io/default/ax-system/demo-token/key\n"
+	const (
+		note            = "Note: the target must provide the credentials that gateway demo-gw injects: ate-secret://k8s.io/default/ax-system/demo-token/token, ate-secret://k8s.io/default/ax-system/demo-token/key\n"
+		wsCreatedNote   = "Note: runtime /workspace edits are not copied (workspace demo-ws setup replays on the target)\n"
+		wsUnchangedNote = "Note: runtime /workspace edits are not copied (the target reuses workspace demo-ws as set up there)\n"
+	)
 	out, err := promote("--to", "remote")
 	if err != nil {
 		t.Fatalf("runPromote failed: %v", err)
 	}
-	wantOutput := "gateway.ax.io/demo-gw created\n" + note + "workspace.ax.io/demo-ws created\ntask.ax.io/demo created\ntask.ax.io/demo resumed\n"
+	wantOutput := "gateway.ax.io/demo-gw created\n" + note + "workspace.ax.io/demo-ws created\n" + wsCreatedNote + "task.ax.io/demo created\ntask.ax.io/demo resumed\n"
 	if out != wantOutput {
 		t.Fatalf("expected output %q, got %q", wantOutput, out)
 	}
@@ -238,7 +242,7 @@ func TestRunPromote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runPromote failed: %v", err)
 	}
-	wantOutput = "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\ntask.ax.io/demo replaced\n"
+	wantOutput = "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\n" + wsUnchangedNote + "task.ax.io/demo replaced\n"
 	if out != wantOutput {
 		t.Fatalf("expected output %q, got %q", wantOutput, out)
 	}
@@ -267,7 +271,7 @@ func TestRunPromote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runPromote failed: %v", err)
 	}
-	wantOutput = "gateway.ax.io/demo-gw created (preflight only)\n" + note + "workspace.ax.io/demo-ws created (preflight only)\ntask.ax.io/demo created (preflight only)\ntask.ax.io/demo resumed (preflight only)\n"
+	wantOutput = "gateway.ax.io/demo-gw created (preflight only)\n" + note + "workspace.ax.io/demo-ws created (preflight only)\n" + wsCreatedNote + "task.ax.io/demo created (preflight only)\ntask.ax.io/demo resumed (preflight only)\n"
 	if out != wantOutput {
 		t.Fatalf("expected output %q, got %q", wantOutput, out)
 	}
@@ -302,7 +306,7 @@ func TestRunPromote(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected runPromote to fail when the target cannot resume the task")
 	}
-	wantOutput = "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\ntask.ax.io/demo created\ntask.ax.io/demo suspended on the source\n"
+	wantOutput = "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\n" + wsUnchangedNote + "task.ax.io/demo created\ntask.ax.io/demo suspended on the source\n"
 	if out != wantOutput {
 		t.Fatalf("expected output %q, got %q", wantOutput, out)
 	}
@@ -327,17 +331,17 @@ func TestRunPromote(t *testing.T) {
 		{
 			setupGateway: "setup-gw",
 			args:         []string{"--to-atespace", "one"},
-			wantOutput:   "gateway.ax.io/demo-gw created\n" + note + "gateway.ax.io/setup-gw created\nworkspace.ax.io/demo-ws created\ntask.ax.io/demo created\ntask.ax.io/demo resumed\n",
+			wantOutput:   "gateway.ax.io/demo-gw created\n" + note + "gateway.ax.io/setup-gw created\nworkspace.ax.io/demo-ws created\n" + wsCreatedNote + "task.ax.io/demo created\ntask.ax.io/demo resumed\n",
 		},
 		{
 			setupGateway: "setup-gw",
 			args:         []string{"--to-atespace", "one", "--replace"},
-			wantOutput:   "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\ntask.ax.io/demo replaced\ntask.ax.io/demo resumed\n",
+			wantOutput:   "gateway.ax.io/demo-gw reused\nworkspace.ax.io/demo-ws unchanged\n" + wsUnchangedNote + "task.ax.io/demo replaced\ntask.ax.io/demo resumed\n",
 		},
 		{
 			setupGateway: "demo-gw",
 			args:         []string{"--to-atespace", "two"},
-			wantOutput:   "gateway.ax.io/demo-gw created\n" + note + "workspace.ax.io/demo-ws created\ntask.ax.io/demo created\ntask.ax.io/demo resumed\n",
+			wantOutput:   "gateway.ax.io/demo-gw created\n" + note + "workspace.ax.io/demo-ws created\n" + wsCreatedNote + "task.ax.io/demo created\ntask.ax.io/demo resumed\n",
 		},
 	} {
 		ws.Spec.Setup.Gateway = &v1alpha1.GatewayRef{Name: tt.setupGateway}
@@ -351,5 +355,213 @@ func TestRunPromote(t *testing.T) {
 		if out != tt.wantOutput {
 			t.Fatalf("expected output %q, got %q", tt.wantOutput, out)
 		}
+	}
+}
+
+func TestIsLocalRegistryImage(t *testing.T) {
+	tests := []struct {
+		image string
+		want  bool
+	}{
+		{"localhost:5001/my-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111", true},
+		{"localhost/my-agent@sha256:1111", true},
+		{"LOCALHOST:5000/my-agent:latest", true},
+		{"localhost.:5001/my-agent:latest", true},
+		{"registry.localhost:5000/my-agent", true},
+		{"127.0.0.1:5002/my-agent", true},
+		{"127.0.0.1/my-agent", true},
+		{"[::1]:5003/my-agent", true},
+		{"[::1]/my-agent", true},
+		{"0.0.0.0:5000/my-agent", true},
+		{"kind-registry:5000/my-agent@sha256:2222", true},
+		{"kind-registry/my-agent", true},
+		{"host.docker.internal:5000/my-agent", true},
+		{"host.containers.internal:5000/my-agent", true},
+		{"ghcr.io/google/ax/ax-runner@sha256:3333", false},
+		{"registry.example.com:5000/my-agent@sha256:4444", false},
+		{"10.0.0.5:5000/my-agent", false},
+		{"alpine", false},
+		{"library/alpine", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isLocalRegistryImage(tt.image); got != tt.want {
+			t.Errorf("isLocalRegistryImage(%q) = %v, want %v", tt.image, got, tt.want)
+		}
+	}
+}
+
+func TestRunPromoteWarnings(t *testing.T) {
+	type cluster struct {
+		sub   *substratetest.Server
+		store store.Store
+		srv   *server.Server
+		addr  string
+	}
+	t.Setenv("AX_HOME", t.TempDir())
+	start := func(kubeContext string) cluster {
+		c := cluster{sub: substratetest.NewServer(t), store: memory.NewStore()}
+		c.srv = server.NewServer(c.store, newTestTaskManager(c.sub))
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.addr = listener.Addr().String()
+		httpServer := &http.Server{Handler: c.srv.Handler(), Protocols: new(http.Protocols)}
+		httpServer.Protocols.SetHTTP1(true)
+		httpServer.Protocols.SetUnencryptedHTTP2(true)
+		t.Cleanup(func() { _ = httpServer.Close() })
+		go func() { _ = httpServer.Serve(listener) }()
+		if err := tunnel.SaveTunnel(&tunnel.TunnelInfo{Context: kubeContext, Namespace: "ax-system", Port: listener.Addr().(*net.TCPAddr).Port}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	source, target := start("local"), start("remote")
+
+	promote := func(taskName string, args ...string) (string, string, error) {
+		t.Helper()
+		stdoutFile, err := os.CreateTemp(t.TempDir(), "stdout")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stdoutFile.Close()
+		stderrFile, err := os.CreateTemp(t.TempDir(), "stderr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stderrFile.Close()
+		origStdout, origStderr := os.Stdout, os.Stderr
+		os.Stdout, os.Stderr = stdoutFile, stderrFile
+		defer func() { os.Stdout, os.Stderr = origStdout, origStderr }()
+
+		runErr := runPromote(source.addr, "dev", append([]string{"task", taskName, "--to", "remote"}, args...))
+		outBytes, err := os.ReadFile(stdoutFile.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		errBytes, err := os.ReadFile(stderrFile.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(outBytes), string(errBytes), runErr
+	}
+
+	const (
+		publicImg = "ghcr.io/example/agent@sha256:1111"
+		localImg  = "localhost:5001/agent@sha256:2222"
+		kindImg   = "kind-registry:5000/ws@sha256:3333"
+	)
+
+	// Task without a workspace and with a public image produces no warnings or notes.
+	if err := source.store.SaveTask(t.Context(), &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "plain", Atespace: "dev", Uid: "uid-plain"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: publicImg}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := promote("plain", "--no-resume")
+	if err != nil {
+		t.Fatalf("promote plain failed: %v", err)
+	}
+	if stderr != "" {
+		t.Errorf("expected empty stderr for plain task, got %q", stderr)
+	}
+	if !strings.Contains(stdout, "task.ax.io/plain created\n") {
+		t.Errorf("unexpected stdout %q", stdout)
+	}
+
+	// Task with a custom workspace path and shared local-registry image writes
+	// both the deduplicated local-registry warning and workspace note to stderr only.
+	if err := source.store.SaveWorkspace(t.Context(), &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "local-ws", Atespace: "dev", Uid: "uid-ws"},
+		Spec:     &v1alpha1.WorkspaceSpec{Profile: &v1alpha1.Profile{Image: localImg}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.store.SaveTask(t.Context(), &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "local-task", Atespace: "dev", Uid: "uid-local"},
+		Spec: &v1alpha1.TaskSpec{
+			Profile:   &v1alpha1.Profile{Image: localImg},
+			Workspace: &v1alpha1.WorkspaceRef{Name: "local-ws", Path: "/repo"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = promote("local-task", "--no-resume")
+	if err != nil {
+		t.Fatalf("promote local-task failed: %v", err)
+	}
+	if strings.Contains(stdout, "Warning:") || strings.Contains(stdout, "Note:") {
+		t.Errorf("expected warnings and notes on stderr, not stdout: %q", stdout)
+	}
+	wantImgWarn := "Warning: the target cluster cannot pull local-only image " + localImg + "\n"
+	if got := strings.Count(stderr, wantImgWarn); got != 1 {
+		t.Errorf("expected deduplicated local-registry warning once in stderr, got %d in %q", got, stderr)
+	}
+	wantWSNote := "Note: runtime /repo edits are not copied (workspace local-ws setup replays on the target)\n"
+	if !strings.Contains(stderr, wantWSNote) {
+		t.Errorf("expected workspace note %q in stderr, got %q", wantWSNote, stderr)
+	}
+
+	// Task inheriting a Kind local-registry image from its Workspace warns on
+	// preflight-only too.
+	if err := source.store.SaveWorkspace(t.Context(), &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "kind-ws", Atespace: "dev", Uid: "uid-kind-ws"},
+		Spec:     &v1alpha1.WorkspaceSpec{Profile: &v1alpha1.Profile{Image: kindImg}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.store.SaveTask(t.Context(), &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "inherited-kind", Atespace: "dev", Uid: "uid-inherited"},
+		Spec:     &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "kind-ws"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, err = promote("inherited-kind", "--preflight-only")
+	if err != nil {
+		t.Fatalf("promote inherited-kind --preflight-only failed: %v", err)
+	}
+	wantKindWarn := "Warning: the target cluster cannot pull local-only image " + kindImg + "\n"
+	if !strings.Contains(stderr, wantKindWarn) {
+		t.Errorf("expected kind-registry warning %q in stderr, got %q", wantKindWarn, stderr)
+	}
+	if !strings.Contains(stderr, "Note: runtime /workspace edits are not copied (workspace kind-ws setup replays on the target)\n") {
+		t.Errorf("expected default /workspace note in stderr, got %q", stderr)
+	}
+
+	// Distinct local-registry images on Workspace and Task both warn.
+	if err := source.store.SaveTask(t.Context(), &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "both-local", Atespace: "dev", Uid: "uid-both"},
+		Spec: &v1alpha1.TaskSpec{
+			Profile:   &v1alpha1.Profile{Image: localImg},
+			Workspace: &v1alpha1.WorkspaceRef{Name: "kind-ws"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, err = promote("both-local", "--preflight-only")
+	if err != nil {
+		t.Fatalf("promote both-local --preflight-only failed: %v", err)
+	}
+	if !strings.Contains(stderr, wantKindWarn) || !strings.Contains(stderr, wantImgWarn) {
+		t.Errorf("expected both local-registry warnings in stderr, got %q", stderr)
+	}
+
+	// Local-registry warning prints before target mutations, so it still appears
+	// when the target fails to create the task.
+	target.sub.SetErrors(substratetest.Errors{CreateActor: status.Error(codes.InvalidArgument, "image pull failed")})
+	if err := source.store.SaveTask(t.Context(), &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "fail-local", Atespace: "dev", Uid: "uid-fail"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: localImg}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, err = promote("fail-local", "--no-resume")
+	if err == nil {
+		t.Fatal("expected promote fail-local to fail on target actor creation")
+	}
+	if !strings.Contains(stderr, wantImgWarn) {
+		t.Errorf("expected local-registry warning even when target fails, got stderr %q", stderr)
 	}
 }

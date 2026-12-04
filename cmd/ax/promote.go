@@ -20,10 +20,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
+	installsubstrate "github.com/google/ax/internal/install/substrate"
 	"github.com/google/ax/internal/tunnel"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc/codes"
@@ -202,8 +205,9 @@ func runPromote(serverURL, atespace string, args []string) error {
 		}
 	}
 
+	var ws *v1alpha1.Workspace
 	if wsName := task.GetSpec().GetWorkspace().GetName(); wsName != "" {
-		ws, err := source.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: wsName})
+		ws, err = source.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: wsName})
 		if err != nil {
 			return fmt.Errorf("getting workspace %q: %w", wsName, err)
 		}
@@ -224,7 +228,11 @@ func runPromote(serverURL, atespace string, args []string) error {
 			}
 		}
 		ws.Metadata = manifestMetadata(ws.Metadata, targetAtespace)
-		steps = append(steps, step{resource: "workspace.ax.io/" + wsName, outcome: outcome, do: func() error {
+		wsNote := fmt.Sprintf("Note: runtime %s edits are not copied (workspace %s setup replays on the target)", task.GetSpec().WorkspacePath(), wsName)
+		if outcome == "unchanged" {
+			wsNote = fmt.Sprintf("Note: runtime %s edits are not copied (the target reuses workspace %s as set up there)", task.GetSpec().WorkspacePath(), wsName)
+		}
+		steps = append(steps, step{resource: "workspace.ax.io/" + wsName, outcome: outcome, note: wsNote, do: func() error {
 			// For a workspace the target already has, this waits until it is set up.
 			_, err := target.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: ws})
 			return err
@@ -270,6 +278,12 @@ func runPromote(serverURL, atespace string, args []string) error {
 		}})
 	}
 
+	// Warn before executing steps so the user sees the hint even if the target
+	// fails or blocks trying to pull a local-only image.
+	for _, img := range localRegistryImages(ws, task) {
+		fmt.Fprintf(os.Stderr, "Warning: the target cluster cannot pull local-only image %s\n", img)
+	}
+
 	for _, s := range steps {
 		where, outcome := "target", s.outcome
 		if s.source {
@@ -312,4 +326,52 @@ func credentialURIs(gw *v1alpha1.Gateway) []string {
 // atespace. The server that receives it assigns the rest.
 func manifestMetadata(meta *v1alpha1.ObjectMeta, atespace string) *v1alpha1.ObjectMeta {
 	return &v1alpha1.ObjectMeta{Name: meta.GetName(), Atespace: atespace, Labels: meta.GetLabels(), Owner: meta.GetOwner()}
+}
+
+// kindLocalRegistryHost returns the host of the registry container that
+// `ax local` uses for localhost images (e.g. "kind-registry").
+var kindLocalRegistryHost = sync.OnceValue(func() string {
+	endpoint, err := installsubstrate.LocalRegistryEndpoint()
+	if err != nil || endpoint == "" {
+		return "kind-registry"
+	}
+	if host, _, err := net.SplitHostPort(endpoint); err == nil {
+		return strings.ToLower(host)
+	}
+	return strings.ToLower(endpoint)
+})
+
+// isLocalRegistryImage reports whether image points at a local-only registry
+// (loopback, Kind's local registry container, or Docker/Podman host aliases)
+// that another cluster cannot pull from.
+func isLocalRegistryImage(image string) bool {
+	registry, _, ok := strings.Cut(strings.TrimSpace(image), "/")
+	if !ok {
+		return false
+	}
+	host := registry
+	if h, _, err := net.SplitHostPort(registry); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == kindLocalRegistryHost() ||
+		host == "host.docker.internal" || host == "host.containers.internal" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
+}
+
+// localRegistryImages returns the deduplicated local-registry images named by
+// the promoted workspace or task profiles.
+func localRegistryImages(ws *v1alpha1.Workspace, task *v1alpha1.Task) []string {
+	var out []string
+	for _, img := range []string{ws.GetSpec().GetProfile().GetImage(), task.GetSpec().GetProfile().GetImage()} {
+		img = strings.TrimSpace(img)
+		if img != "" && isLocalRegistryImage(img) && !slices.Contains(out, img) {
+			out = append(out, img)
+		}
+	}
+	return out
 }
