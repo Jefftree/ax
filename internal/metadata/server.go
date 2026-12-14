@@ -25,6 +25,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,7 @@ type Server struct {
 	metadataAddr        string // bound address of the metadata listener, set by Start
 	grpcServer          *grpc.Server
 	grpcCleanup         func()
+	agentProxy          *httputil.ReverseProxy
 	guestCfg            guest.Config
 	mu                  sync.RWMutex
 	task                *v1alpha1.Task
@@ -89,7 +91,8 @@ type ServerOptions struct {
 	AcceptPushes bool
 	// AgentServiceAddr is the loopback address of the in-sandbox AgentService
 	// gRPC server (such as uniharness) to proxy /ax.v1alpha1.AgentService/
-	// requests to. Defaults to $AX_AGENT_ADDR or DefaultAgentServiceAddr.
+	// requests to. Proxying is disabled unless set here, in $AX_AGENT_ADDR, or
+	// in the Task's spec.env AX_AGENT_ADDR; non-loopback addresses are ignored.
 	AgentServiceAddr string
 }
 
@@ -136,6 +139,16 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 		slog.Info("guest services disabled; set spec.debug: true on the Task to enable ax ssh")
 	}
 
+	// AgentService proxying is opt-in and restricted to loopback addresses.
+	switch {
+	case opt.AgentServiceAddr != "":
+		s.setAgentProxyLocked(opt.AgentServiceAddr, "option")
+	case os.Getenv("AX_AGENT_ADDR") != "":
+		s.setAgentProxyLocked(os.Getenv("AX_AGENT_ADDR"), "env")
+	case taskEnvValue(task, "AX_AGENT_ADDR") != "":
+		s.setAgentProxyLocked(taskEnvValue(task, "AX_AGENT_ADDR"), "task.spec.env")
+	}
+
 	// Probe endpoints, reachable from outside the container.
 	probeMux := http.NewServeMux()
 	probeMux.HandleFunc("/healthz", s.handleHealthz)
@@ -145,38 +158,16 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerTaskPath, s.handleTaskPush)
 	}
 
-	agentAddr := opt.AgentServiceAddr
-	if agentAddr == "" {
-		agentAddr = os.Getenv("AX_AGENT_ADDR")
-	}
-	if agentAddr == "" {
-		agentAddr = DefaultAgentServiceAddr
-	}
-	h2cProtocols := new(http.Protocols)
-	h2cProtocols.SetUnencryptedHTTP2(true)
-	agentProxy := &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(&url.URL{Scheme: "http", Host: agentAddr})
-			pr.Out.Host = pr.In.Host
-		},
-		Transport: &http.Transport{
-			Protocols: h2cProtocols,
-		},
-		FlushInterval: -1,
-	}
-
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isGRPC := r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
-		if isGRPC && strings.HasPrefix(r.URL.Path, "/ax.v1alpha1.AgentService/") {
-			agentProxy.ServeHTTP(w, r)
-			return
-		}
+		isAgentService := isGRPC && strings.HasPrefix(r.URL.Path, "/ax.v1alpha1.AgentService/")
 		s.mu.RLock()
+		agentProxy := s.agentProxy
 		grpcSrv := s.grpcServer
 		s.mu.RUnlock()
-		// A runner waiting for its task enables guest services once the task
-		// arrives, so give a guest call racing the task push a moment.
-		if grpcSrv == nil && isGRPC && s.acceptPushes {
+		// A runner waiting for its task enables guest and agent services once
+		// the task arrives, so give a gRPC call racing the task push a moment.
+		if isGRPC && s.acceptPushes && ((isAgentService && agentProxy == nil) || (!isAgentService && grpcSrv == nil)) {
 			timer := time.NewTimer(10 * time.Second)
 			select {
 			case <-s.assignmentCh:
@@ -185,8 +176,17 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 			}
 			timer.Stop()
 			s.mu.RLock()
+			agentProxy = s.agentProxy
 			grpcSrv = s.grpcServer
 			s.mu.RUnlock()
+		}
+		if isAgentService {
+			if agentProxy != nil {
+				agentProxy.ServeHTTP(w, r)
+				return
+			}
+			probeMux.ServeHTTP(w, r)
+			return
 		}
 		if grpcSrv != nil && isGRPC {
 			grpcSrv.ServeHTTP(w, r)
@@ -298,9 +298,63 @@ func (s *Server) UpdateAssignment(task *v1alpha1.Task, ws *v1alpha1.Workspace, g
 	if task.GetSpec().GetDebug() {
 		s.ensureGuestServerLocked()
 	}
+	if s.agentProxy == nil {
+		if taskAddr := taskEnvValue(task, "AX_AGENT_ADDR"); taskAddr != "" {
+			s.setAgentProxyLocked(taskAddr, "task.spec.env")
+		}
+	}
 	if task != nil {
 		s.assignmentOnce.Do(func() { close(s.assignmentCh) })
 	}
+}
+
+func (s *Server) setAgentProxyLocked(addr, source string) {
+	if addr == "" {
+		return
+	}
+	if !isLoopbackAddr(addr) {
+		slog.Warn("ignoring non-loopback agent service address", "source", source, "addr", addr)
+		return
+	}
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	s.agentProxy = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(&url.URL{Scheme: "http", Host: addr})
+			pr.Out.Host = pr.In.Host
+		},
+		Transport: &http.Transport{
+			Protocols: h2cProtocols,
+		},
+		FlushInterval: -1,
+	}
+	slog.Info("agent service proxy enabled", "source", source, "addr", addr)
+}
+
+func taskEnvValue(task *v1alpha1.Task, name string) string {
+	var val string
+	for _, e := range task.GetSpec().GetEnv() {
+		if e.GetName() == name {
+			val = e.GetValue()
+		}
+	}
+	return val
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) ensureGuestServerLocked() {
