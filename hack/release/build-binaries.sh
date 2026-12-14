@@ -18,11 +18,12 @@
 #
 #   hack/release/build-binaries.sh <version> [out-dir]
 #
-# When AX_SERVER_IMAGE or AX_RUNNER_VOLUME_IMAGE is set to a digest-pinned
-# reference (<repo>@sha256:...), its digest is stamped into
-# internal/version.ServerImageDigest or RunnerVolumeImageDigest so release
-# builds default `--server-image` or `--runner-volume-image` to
-# `<version>@sha256:<digest>` without a runtime tag lookup.
+# When AX_SERVER_IMAGE, AX_RUNNER_VOLUME_IMAGE, or AX_UNIHARNESS_IMAGE is set
+# to a digest-pinned reference (<repo>@sha256:...), its digest is stamped into
+# internal/version.ServerImageDigest, RunnerVolumeImageDigest, or
+# UniharnessImageDigest so release builds default `--server-image`,
+# `--runner-volume-image`, or `--uniharness-image` to `<version>@sha256:<digest>`
+# without a runtime tag lookup.
 #
 # Writes to out-dir (default bin/release), for every platform in CLI_PLATFORMS
 # (hack/release/lib.sh):
@@ -70,6 +71,7 @@ image_digest() {
 }
 server_digest="$(image_digest AX_SERVER_IMAGE)"
 runner_volume_digest="$(image_digest AX_RUNNER_VOLUME_IMAGE)"
+uniharness_digest="$(image_digest AX_UNIHARNESS_IMAGE)"
 
 archives=()
 for platform in "${CLI_PLATFORMS[@]}"; do
@@ -79,7 +81,7 @@ for platform in "${CLI_PLATFORMS[@]}"; do
   echo "==> Building ${archive} (${VERSION})"
   mkdir -p "${work}/${os}_${arch}"
   GOOS="${os}" GOARCH="${arch}" CGO_ENABLED=0 \
-    go build -trimpath -ldflags="$(go_ldflags "${VERSION}" "${server_digest}" "${runner_volume_digest}")" \
+    go build -trimpath -ldflags="$(go_ldflags "${VERSION}" "${server_digest}" "${runner_volume_digest}" "${uniharness_digest}")" \
     -o "${work}/${os}_${arch}/ax" ./cmd/ax
   # Fixed owner, mode, order, and timestamps (tar and gzip) so the archive
   # depends only on the binary.

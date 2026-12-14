@@ -18,19 +18,21 @@
 # Release images, in the order they are built. Each is built from
 # Dockerfile.<name minus the ax- prefix> and published as
 # $AX_IMAGE_REPO/<name>:<version>. Adding an image here is what publishes it.
-RELEASE_IMAGES=(ax-server ax-runner ax-runner-volume)
+RELEASE_IMAGES=(ax-server ax-runner ax-runner-volume ax-uniharness)
 
 # image_binary prints the Go binary (./cmd/<binary>) image $1 holds, and
 # image_binary_path where the image holds it.
 image_binary() {
   case "$1" in
     ax-runner-volume) echo ax-runner ;;
+    ax-uniharness) echo ax-server ;;
     *) echo "$1" ;;
   esac
 }
 image_binary_path() {
   case "$1" in
     ax-runner-volume) echo /ax-runner ;;
+    ax-uniharness) echo /usr/local/bin/ax-server ;;
     *) echo "/usr/local/bin/$1" ;;
   esac
 }
@@ -70,9 +72,10 @@ is_latest_stable() {
 }
 
 # go_ldflags prints the -ldflags for a release build of version $1.
-# When a server image digest ($2, sha256:...) or a runner volume image digest
-# ($3) is given, it also stamps internal/version.ServerImageDigest or
-# RunnerVolumeImageDigest so release CLI builds pin that image by digest
+# When a server image digest ($2, sha256:...), runner volume image digest ($3),
+# or uniharness image digest ($4) is given, it also stamps
+# internal/version.ServerImageDigest, RunnerVolumeImageDigest, or
+# UniharnessImageDigest so release CLI builds pin those images by digest
 # without a runtime tag lookup.
 go_ldflags() {
   local flags="-s -w -X github.com/google/ax/internal/version.Version=$1"
@@ -81,6 +84,9 @@ go_ldflags() {
   fi
   if [[ -n "${3:-}" ]]; then
     flags+=" -X github.com/google/ax/internal/version.RunnerVolumeImageDigest=$3"
+  fi
+  if [[ -n "${4:-}" ]]; then
+    flags+=" -X github.com/google/ax/internal/version.UniharnessImageDigest=$4"
   fi
   echo "${flags}"
 }

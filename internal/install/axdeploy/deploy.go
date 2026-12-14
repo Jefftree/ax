@@ -55,6 +55,21 @@ func DefaultRunnerVolumeImage() string {
 	return defaultImage("ax-runner-volume", version.RunnerVolumeImageDigest)
 }
 
+// DefaultUniharnessImage returns the uniharness image (Dockerfile.uniharness)
+// used when --uniharness-image and $AX_UNIHARNESS_IMAGE are unset: the
+// ax-uniharness image of the binary's release, by the rules of
+// DefaultServerImage. Unversioned dev builds return "" so AgentService stays
+// optional unless configured explicitly.
+func DefaultUniharnessImage() string {
+	return defaultImage("ax-uniharness", version.UniharnessImageDigest)
+}
+
+// ResolveUniharnessImage resolves the optional uniharness image from the
+// explicit flag, else $AX_UNIHARNESS_IMAGE, else DefaultUniharnessImage.
+func ResolveUniharnessImage(uniharnessImage string) string {
+	return firstNonEmpty(uniharnessImage, os.Getenv("AX_UNIHARNESS_IMAGE"), DefaultUniharnessImage())
+}
+
 // defaultImage returns the reference of release image name that matches the
 // binary, pinned by digest when one was stamped, or "" on a dev build.
 func defaultImage(name, digest string) string {
@@ -126,7 +141,7 @@ func Install(ctx context.Context, opts InstallOptions) error {
 		return err
 	}
 	var uniharnessImg string
-	if raw := firstNonEmpty(opts.UniharnessImage, os.Getenv("AX_UNIHARNESS_IMAGE")); raw != "" {
+	if raw := ResolveUniharnessImage(opts.UniharnessImage); raw != "" {
 		uniharnessImg, err = EnsureDigestPinned(ctx, raw, opts.HTTPClient)
 		if err != nil {
 			return err

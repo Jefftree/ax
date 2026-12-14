@@ -26,6 +26,7 @@
 #   AX_SERVER_IMAGE=<repo>/ax-server@sha256:...
 #   AX_RUNNER_IMAGE=<repo>/ax-runner@sha256:...
 #   AX_RUNNER_VOLUME_REF=<repo>/ax-runner-volume@sha256:...
+#   AX_UNIHARNESS_IMAGE=<repo>/ax-uniharness@sha256:...
 #
 # render-manifests.sh sets the manifest's AX_RUNNER_VOLUME_IMAGE to
 # AX_RUNNER_VOLUME_REF.
@@ -254,6 +255,7 @@ cat > "${OUT}/images.env" <<EOF
 AX_SERVER_IMAGE=${AX_IMAGE_REPO}/ax-server@${DIGESTS[ax-server]}
 AX_RUNNER_IMAGE=${AX_IMAGE_REPO}/ax-runner@${DIGESTS[ax-runner]}
 AX_RUNNER_VOLUME_REF=${AX_IMAGE_REPO}/ax-runner-volume@${DIGESTS[ax-runner-volume]}
+AX_UNIHARNESS_IMAGE=${AX_IMAGE_REPO}/ax-uniharness@${DIGESTS[ax-uniharness]}
 EOF
 echo "==> Wrote ${OUT}/images.env:"
 cat "${OUT}/images.env"

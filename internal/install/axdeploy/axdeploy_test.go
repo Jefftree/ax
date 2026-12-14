@@ -365,6 +365,56 @@ func TestResolveImagesPinsRunnerVolumeImage(t *testing.T) {
 	}
 }
 
+func TestResolveUniharnessImage(t *testing.T) {
+	origVersion := version.Version
+	origDigest := version.UniharnessImageDigest
+	t.Cleanup(func() {
+		version.Version = origVersion
+		version.UniharnessImageDigest = origDigest
+	})
+
+	// Dev builds keep uniharness optional even when a digest is stamped.
+	const stampedDigest = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	version.Version = "dev"
+	version.UniharnessImageDigest = stampedDigest
+	t.Setenv("AX_UNIHARNESS_IMAGE", "")
+	if got := DefaultUniharnessImage(); got != "" {
+		t.Fatalf("dev DefaultUniharnessImage() = %q, want empty", got)
+	}
+	if got := ResolveUniharnessImage(""); got != "" {
+		t.Fatalf("dev ResolveUniharnessImage(\"\") = %q, want empty", got)
+	}
+
+	t.Setenv("AX_UNIHARNESS_IMAGE", "localhost:5001/ax-uniharness:env")
+	if got := ResolveUniharnessImage(""); got != "localhost:5001/ax-uniharness:env" {
+		t.Fatalf("expected env fallback, got %q", got)
+	}
+	if got := ResolveUniharnessImage(" localhost:5001/ax-uniharness:flag "); got != "localhost:5001/ax-uniharness:flag" {
+		t.Fatalf("expected flag to beat env, got %q", got)
+	}
+
+	// Release builds default to their version tag, or digest-pinned when stamped.
+	version.Version = "v0.4.0-rc.2"
+	version.UniharnessImageDigest = ""
+	t.Setenv("AX_UNIHARNESS_IMAGE", "")
+	if got, want := ResolveUniharnessImage(""), "ghcr.io/google/ax/ax-uniharness:v0.4.0-rc.2"; got != want {
+		t.Fatalf("unpinned release default = %q, want %q", got, want)
+	}
+
+	version.UniharnessImageDigest = stampedDigest
+	wantPinned := "ghcr.io/google/ax/ax-uniharness:v0.4.0-rc.2@" + stampedDigest
+	if got := ResolveUniharnessImage(""); got != wantPinned {
+		t.Fatalf("stamped release default = %q, want %q", got, wantPinned)
+	}
+	t.Setenv("AX_UNIHARNESS_IMAGE", "ghcr.io/example/ax-uniharness:custom")
+	if got := ResolveUniharnessImage(""); got != "ghcr.io/example/ax-uniharness:custom" {
+		t.Fatalf("expected $AX_UNIHARNESS_IMAGE to beat release default, got %q", got)
+	}
+	if got := ResolveUniharnessImage("ghcr.io/example/ax-uniharness:flag"); got != "ghcr.io/example/ax-uniharness:flag" {
+		t.Fatalf("expected flag to beat env and release default, got %q", got)
+	}
+}
+
 func TestStopTunnel(t *testing.T) {
 	// One kube context has a tunnel to each of two AX installations.
 	t.Setenv("AX_HOME", t.TempDir())

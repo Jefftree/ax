@@ -34,7 +34,7 @@ func TestParseLocalArgs(t *testing.T) {
 	if err != nil || def.subcmd != "start" || def.workers != 1 || def.name != cluster.DefaultName {
 		t.Fatalf("expected default start flags, got %+v, %v", def, err)
 	}
-	if def.serverImage != "" || def.runnerVolumeImage != "" {
+	if def.serverImage != "" || def.runnerVolumeImage != "" || def.uniharnessImage != "" {
 		t.Fatalf("expected unset flags to stay empty so env overrides apply, got %+v", def)
 	}
 
@@ -44,13 +44,15 @@ func TestParseLocalArgs(t *testing.T) {
 		"--workers", "2",
 		"--server-image", "ghcr.io/google/ax/ax-server:v0.1.0",
 		"--runner-volume-image", "ghcr.io/google/ax/ax-runner-volume:v0.1.0",
+		"--uniharness-image", "ghcr.io/google/ax/ax-uniharness:v0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("parseLocalArgs: %v", err)
 	}
 	if got.subcmd != "start" || got.name != "dev" || got.workers != 2 ||
 		got.serverImage != "ghcr.io/google/ax/ax-server:v0.1.0" ||
-		got.runnerVolumeImage != "ghcr.io/google/ax/ax-runner-volume:v0.1.0" {
+		got.runnerVolumeImage != "ghcr.io/google/ax/ax-runner-volume:v0.1.0" ||
+		got.uniharnessImage != "ghcr.io/google/ax/ax-uniharness:v0.1.0" {
 		t.Fatalf("unexpected parsed flags: %+v", got)
 	}
 
@@ -69,19 +71,21 @@ func TestParseInstallArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseInstallArgs defaults: %v", err)
 	}
-	if def.serverImage != "" || def.runnerVolumeImage != "" {
+	if def.serverImage != "" || def.runnerVolumeImage != "" || def.uniharnessImage != "" {
 		t.Fatalf("expected unset flags to stay empty so env overrides apply, got %+v", def)
 	}
 
 	got, err := parseInstallArgs([]string{
 		"--server-image", "ghcr.io/google/ax/ax-server:v0.1.0",
 		"--runner-volume-image", "us-docker.pkg.dev/ax-prod/images/ax-runner-volume:v1",
+		"--uniharness-image", "us-docker.pkg.dev/ax-prod/images/ax-uniharness:v1",
 	})
 	if err != nil {
 		t.Fatalf("parseInstallArgs: %v", err)
 	}
 	if got.serverImage != "ghcr.io/google/ax/ax-server:v0.1.0" ||
-		got.runnerVolumeImage != "us-docker.pkg.dev/ax-prod/images/ax-runner-volume:v1" {
+		got.runnerVolumeImage != "us-docker.pkg.dev/ax-prod/images/ax-runner-volume:v1" ||
+		got.uniharnessImage != "us-docker.pkg.dev/ax-prod/images/ax-uniharness:v1" {
 		t.Fatalf("unexpected parsed flags: %+v", got)
 	}
 
@@ -97,32 +101,43 @@ func TestReleaseBuildServerImageDefaultAndUsage(t *testing.T) {
 	if !strings.Contains(localUsage(), "(required, or set $AX_RUNNER_VOLUME_IMAGE)") {
 		t.Fatalf("expected dev build usage to mark --runner-volume-image required:\n%s", localUsage())
 	}
+	if !strings.Contains(localUsage(), "(optional, or set $AX_UNIHARNESS_IMAGE)") {
+		t.Fatalf("expected dev build usage to mark --uniharness-image optional:\n%s", localUsage())
+	}
+	if !strings.Contains(installUsage(), "(optional, or set $AX_UNIHARNESS_IMAGE)") {
+		t.Fatalf("expected dev installUsage to mark --uniharness-image optional:\n%s", installUsage())
+	}
 
 	origVersion := version.Version
 	origDigest := version.ServerImageDigest
+	origUniharnessDigest := version.UniharnessImageDigest
 	version.Version = "v0.4.0-rc.2"
 	version.ServerImageDigest = ""
+	version.UniharnessImageDigest = ""
 	t.Cleanup(func() {
 		version.Version = origVersion
 		version.ServerImageDigest = origDigest
+		version.UniharnessImageDigest = origUniharnessDigest
 	})
 
 	want := `(default: "ghcr.io/google/ax/ax-server:v0.4.0-rc.2")`
-	if !strings.Contains(localUsage(), want) {
-		t.Fatalf("expected release localUsage to include %q:\n%s", want, localUsage())
-	}
-	if !strings.Contains(installUsage(), want) {
-		t.Fatalf("expected release installUsage to include %q:\n%s", want, installUsage())
+	wantUni := `(default: "ghcr.io/google/ax/ax-uniharness:v0.4.0-rc.2")`
+	for _, u := range []string{localUsage(), installUsage()} {
+		if !strings.Contains(u, want) || !strings.Contains(u, wantUni) {
+			t.Fatalf("expected release usage to include %q and %q:\n%s", want, wantUni, u)
+		}
 	}
 
 	const stampedDigest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	const stampedUniDigest = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 	version.ServerImageDigest = stampedDigest
+	version.UniharnessImageDigest = stampedUniDigest
 	wantPinned := `(default: "ghcr.io/google/ax/ax-server:v0.4.0-rc.2@` + stampedDigest + `")`
-	if !strings.Contains(localUsage(), wantPinned) {
-		t.Fatalf("expected digest-pinned localUsage to include %q:\n%s", wantPinned, localUsage())
-	}
-	if !strings.Contains(installUsage(), wantPinned) {
-		t.Fatalf("expected digest-pinned installUsage to include %q:\n%s", wantPinned, installUsage())
+	wantUniPinned := `(default: "ghcr.io/google/ax/ax-uniharness:v0.4.0-rc.2@` + stampedUniDigest + `")`
+	for _, u := range []string{localUsage(), installUsage()} {
+		if !strings.Contains(u, wantPinned) || !strings.Contains(u, wantUniPinned) {
+			t.Fatalf("expected digest-pinned usage to include %q and %q:\n%s", wantPinned, wantUniPinned, u)
+		}
 	}
 
 	parsed, err := parseLocalArgs([]string{"start"})
@@ -139,6 +154,63 @@ func TestReleaseBuildServerImageDefaultAndUsage(t *testing.T) {
 	srv, _, err = axdeploy.ResolveImageInputs(parsed.serverImage, parsed.runnerVolumeImage)
 	if err != nil || srv != "ghcr.io/google/ax/ax-server:v0.4.0-rc.2@"+stampedDigest {
 		t.Fatalf("expected digest-pinned release default image when env and flag unset, got (%q, %v)", srv, err)
+	}
+}
+
+func TestResolveLocalStartImages(t *testing.T) {
+	t.Setenv("AX_SERVER_IMAGE", "")
+	t.Setenv("AX_RUNNER_VOLUME_IMAGE", "")
+	t.Setenv("AX_UNIHARNESS_IMAGE", "")
+
+	// Dev build without uniharness passes only server and runner volume images to Kind.
+	_, _, uni, imgs, err := resolveLocalStartImages(imageFlags{
+		serverImage:       "localhost:5001/ax-server:dev",
+		runnerVolumeImage: "localhost:5001/ax-runner-volume:dev",
+	})
+	if err != nil {
+		t.Fatalf("resolveLocalStartImages without uniharness: %v", err)
+	}
+	if uni != "" || len(imgs) != 2 {
+		t.Fatalf("got uni=%q imgs=%v, want empty uni and 2 images", uni, imgs)
+	}
+
+	// Dev build with --uniharness-image appends it to Kind's UpOptions.Images so
+	// loopback registry mirrors are configured for it too.
+	_, _, uni, imgs, err = resolveLocalStartImages(imageFlags{
+		serverImage:       "localhost:5001/ax-server:dev",
+		runnerVolumeImage: "localhost:5001/ax-runner-volume:dev",
+		uniharnessImage:   "localhost:5001/ax-uniharness:dev",
+	})
+	if err != nil {
+		t.Fatalf("resolveLocalStartImages with uniharness flag: %v", err)
+	}
+	if uni != "localhost:5001/ax-uniharness:dev" || len(imgs) != 3 || imgs[2] != uni {
+		t.Fatalf("got uni=%q imgs=%v, want 3 images ending with %q", uni, imgs, uni)
+	}
+
+	// Release builds include the stamped release uniharness default automatically.
+	origVersion := version.Version
+	origServer := version.ServerImageDigest
+	origRunner := version.RunnerVolumeImageDigest
+	origUni := version.UniharnessImageDigest
+	version.Version = "v0.5.0"
+	version.ServerImageDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	version.RunnerVolumeImageDigest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	version.UniharnessImageDigest = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	t.Cleanup(func() {
+		version.Version = origVersion
+		version.ServerImageDigest = origServer
+		version.RunnerVolumeImageDigest = origRunner
+		version.UniharnessImageDigest = origUni
+	})
+
+	_, _, uni, imgs, err = resolveLocalStartImages(imageFlags{})
+	if err != nil {
+		t.Fatalf("resolveLocalStartImages release default: %v", err)
+	}
+	wantUni := "ghcr.io/google/ax/ax-uniharness:v0.5.0@" + version.UniharnessImageDigest
+	if uni != wantUni || len(imgs) != 3 || imgs[2] != wantUni {
+		t.Fatalf("got uni=%q imgs=%v, want 3 images ending with %q", uni, imgs, wantUni)
 	}
 }
 

@@ -121,12 +121,14 @@ print_images() {
         $1 == "AX_SERVER_IMAGE"      { s = $2 }
         $1 == "AX_RUNNER_IMAGE"      { r = $2 }
         $1 == "AX_RUNNER_VOLUME_REF" { v = $2 }
+        $1 == "AX_UNIHARNESS_IMAGE"  { u = $2 }
         END {
-            if (s == "" && r == "" && v == "") exit
+            if (s == "" && r == "" && v == "" && u == "") exit
             print "==> Images of this release:"
             if (s != "") print "    ax-server         " s
             if (r != "") print "    ax-runner         " r "  (base image for spec.profile.image)"
             if (v != "") print "    ax-runner-volume  " v "  (mounted into every task)"
+            if (u != "") print "    ax-uniharness     " u "  (for AgentService sessions)"
         }'
 }
 

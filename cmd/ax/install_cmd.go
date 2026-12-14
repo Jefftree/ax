@@ -41,6 +41,13 @@ func formatImageFlagDefault(def, envVar string) string {
 	return fmt.Sprintf("(required, or set $%s)", envVar)
 }
 
+func formatOptionalImageFlagDefault(def, envVar string) string {
+	if def != "" {
+		return fmt.Sprintf("(default: %q)", def)
+	}
+	return fmt.Sprintf("(optional, or set $%s)", envVar)
+}
+
 func localUsage() string {
 	return fmt.Sprintf(`Usage:
   ax local <start|stop|status|delete> [flags]
@@ -58,11 +65,13 @@ Flags:
   --workers int                Number of gVisor worker replicas (default: 1)
   --server-image string        ax-server image reference, tag or @sha256 %s
   --runner-volume-image string Runner volume image mounted into tasks, tag or @sha256 %s
+  --uniharness-image string    Uniharness image for AgentService sessions, tag or @sha256 %s
   -o, --output string          Output format of status; "json" also reports the container host
   -n, --namespace string       Kubernetes namespace for AX (default: "ax-system")`,
 		cluster.DefaultName,
 		formatImageFlagDefault(axdeploy.DefaultServerImage(), "AX_SERVER_IMAGE"),
 		formatImageFlagDefault(axdeploy.DefaultRunnerVolumeImage(), "AX_RUNNER_VOLUME_IMAGE"),
+		formatOptionalImageFlagDefault(axdeploy.DefaultUniharnessImage(), "AX_UNIHARNESS_IMAGE"),
 	)
 }
 
@@ -77,9 +86,11 @@ Flags:
   --context string             Kubernetes context (defaults to active current-context)
   -n, --namespace string       Kubernetes namespace for AX (default: "ax-system")
   --server-image string        ax-server image reference, tag or @sha256 %s
-  --runner-volume-image string Runner volume image mounted into tasks, tag or @sha256 %s`,
+  --runner-volume-image string Runner volume image mounted into tasks, tag or @sha256 %s
+  --uniharness-image string    Uniharness image for AgentService sessions, tag or @sha256 %s`,
 		formatImageFlagDefault(axdeploy.DefaultServerImage(), "AX_SERVER_IMAGE"),
 		formatImageFlagDefault(axdeploy.DefaultRunnerVolumeImage(), "AX_RUNNER_VOLUME_IMAGE"),
+		formatOptionalImageFlagDefault(axdeploy.DefaultUniharnessImage(), "AX_UNIHARNESS_IMAGE"),
 	)
 }
 
@@ -174,7 +185,7 @@ func runLocal(axNamespace string, args []string) error {
 	switch parsed.subcmd {
 	case "start":
 		// Fail fast if image inputs are gated before provisioning a Kind cluster.
-		srvImg, runnerImg, err := axdeploy.ResolveImageInputs(parsed.serverImage, parsed.runnerVolumeImage)
+		srvImg, runnerImg, uniharnessImg, clusterImages, err := resolveLocalStartImages(parsed.imageFlags)
 		if err != nil {
 			return err
 		}
@@ -187,7 +198,7 @@ func runLocal(axNamespace string, args []string) error {
 		// Step 1: Provision or resume the local Kind cluster and select its kubeconfig context.
 		info, err := provider.Up(ctx, cluster.UpOptions{
 			Name:          parsed.name,
-			Images:        []string{srvImg, runnerImg},
+			Images:        clusterImages,
 			LocalRegistry: localRegistry,
 		})
 		if err != nil {
@@ -208,7 +219,7 @@ func runLocal(axNamespace string, args []string) error {
 			Namespace:         axNamespace,
 			ServerImage:       srvImg,
 			RunnerVolumeImage: runnerImg,
-			UniharnessImage:   parsed.uniharnessImage,
+			UniharnessImage:   uniharnessImg,
 			Out:               os.Stdout,
 		}); err != nil {
 			return err
@@ -246,6 +257,19 @@ func runLocal(axNamespace string, args []string) error {
 		fmt.Fprintln(os.Stderr, localUsage())
 		return fmt.Errorf("unknown subcommand %q (expected: start, stop, status, delete)", parsed.subcmd)
 	}
+}
+
+func resolveLocalStartImages(flags imageFlags) (srvImg, runnerImg, uniharnessImg string, clusterImages []string, err error) {
+	srvImg, runnerImg, err = axdeploy.ResolveImageInputs(flags.serverImage, flags.runnerVolumeImage)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	uniharnessImg = axdeploy.ResolveUniharnessImage(flags.uniharnessImage)
+	clusterImages = []string{srvImg, runnerImg}
+	if uniharnessImg != "" {
+		clusterImages = append(clusterImages, uniharnessImg)
+	}
+	return srvImg, runnerImg, uniharnessImg, clusterImages, nil
 }
 
 func formatLocalStatus(out io.Writer, st cluster.Status) error {

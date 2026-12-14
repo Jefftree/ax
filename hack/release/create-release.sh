@@ -145,6 +145,7 @@ ${cli_install}
 | ax-server | \`${AX_SERVER_IMAGE}\` |
 | ax-runner (for \`spec.profile.image\`) | \`${AX_RUNNER_IMAGE}\` |
 | ax-runner-volume (mounted into every task) | \`${AX_RUNNER_VOLUME_REF}\` |
+| ax-uniharness (for AgentService sessions) | \`${AX_UNIHARNESS_IMAGE}\` |
 
 EOF
 
