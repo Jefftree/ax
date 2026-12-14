@@ -41,6 +41,7 @@ func TestRenderPostgres(t *testing.T) {
 func TestRenderServer(t *testing.T) {
 	const srvImg = "localhost:5001/ax-server:local@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	const runnerImg = "localhost:5001/ax-runner-volume@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	const uniharnessImg = "localhost:5001/ax-uniharness@sha256:4444444444444444444444444444444444444444444444444444444444444444"
 
 	t.Run("renders the server image", func(t *testing.T) {
 		out, err := RenderServer(ServerConfig{
@@ -54,6 +55,9 @@ func TestRenderServer(t *testing.T) {
 		if strings.Contains(string(out), "AX_DEFAULT_TASK_IMAGE") {
 			t.Fatalf("rendered server manifest still sets AX_DEFAULT_TASK_IMAGE:\n%s", out)
 		}
+		if strings.Contains(string(out), "${") {
+			t.Fatalf("rendered server manifest left unrendered placeholder:\n%s", out)
+		}
 		assertValidMultiDocYAML(t, out)
 	})
 
@@ -63,6 +67,8 @@ func TestRenderServer(t *testing.T) {
 			{Namespace: "ax-system", ServerImage: srvImg},
 			{Namespace: "ax-system", ServerImage: srvImg, RunnerVolumeImage: "localhost:5001/ax-runner-volume@sha256:short"},
 			{Namespace: "ax-system", ServerImage: srvImg, RunnerVolumeImage: "localhost:5001/ax-runner-volume:latest"},
+			{Namespace: "ax-system", ServerImage: srvImg, RunnerVolumeImage: runnerImg, UniharnessImage: "localhost:5001/ax-uniharness:latest"},
+			{Namespace: "ax-system", ServerImage: srvImg, RunnerVolumeImage: runnerImg, UniharnessImage: "localhost:5001/ax-uniharness@sha256:short"},
 		} {
 			if _, err := RenderServer(tc); err == nil {
 				t.Fatalf("expected error for %+v, got nil", tc)
@@ -70,13 +76,38 @@ func TestRenderServer(t *testing.T) {
 		}
 	})
 
-	t.Run("renders the runner volume image", func(t *testing.T) {
+	t.Run("renders the runner volume and uniharness images", func(t *testing.T) {
+		out, err := RenderServer(ServerConfig{
+			Namespace:         "ax-system",
+			ServerImage:       srvImg,
+			RunnerVolumeImage: runnerImg,
+			UniharnessImage:   uniharnessImg,
+		})
+		if err != nil {
+			t.Fatalf("RenderServer: %v", err)
+		}
+		s := string(out)
+		for _, want := range []string{
+			"name: AX_RUNNER_VOLUME_IMAGE\n              value: \"" + runnerImg + "\"",
+			"name: AX_UNIHARNESS_IMAGE\n              value: \"" + uniharnessImg + "\"",
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("missing %q in rendered server manifest:\n%s", want, s)
+			}
+		}
+		if strings.Contains(s, "${") {
+			t.Fatalf("rendered server manifest left unrendered placeholder:\n%s", s)
+		}
+		assertValidMultiDocYAML(t, out)
+	})
+
+	t.Run("renders empty uniharness image cleanly", func(t *testing.T) {
 		out, err := RenderServer(ServerConfig{Namespace: "ax-system", ServerImage: srvImg, RunnerVolumeImage: runnerImg})
 		if err != nil {
 			t.Fatalf("RenderServer: %v", err)
 		}
 		s := string(out)
-		if want := "name: AX_RUNNER_VOLUME_IMAGE\n              value: \"" + runnerImg + "\""; !strings.Contains(s, want) {
+		if want := "name: AX_UNIHARNESS_IMAGE\n              value: \"\""; !strings.Contains(s, want) {
 			t.Fatalf("missing %q in rendered server manifest:\n%s", want, s)
 		}
 		assertValidMultiDocYAML(t, out)
