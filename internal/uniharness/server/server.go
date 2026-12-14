@@ -36,6 +36,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Version is reported in logs.
@@ -107,7 +108,8 @@ func (s *Server) CreateSession(_ context.Context, req *v1alpha1.CreateSessionReq
 }
 
 func (s *Server) createSession(req *v1alpha1.CreateSessionRequest, agent string) (*v1alpha1.Session, string, error) {
-	if _, err := normalizeAtespace(req.GetAtespace()); err != nil {
+	atespace, err := normalizeAtespace(req.GetAtespace())
+	if err != nil {
 		return nil, "", err
 	}
 	id := req.GetSessionId()
@@ -117,7 +119,7 @@ func (s *Server) createSession(req *v1alpha1.CreateSessionRequest, agent string)
 	if agent == "" {
 		agent = s.agent.Name()
 	}
-	sess, err := s.mgr.Create(session.CreateOptions{ID: id, Agent: agent})
+	sess, err := s.mgr.Create(session.CreateOptions{ID: id, Atespace: atespace, Agent: agent})
 	if err != nil {
 		return nil, "", s.grpcError(err)
 	}
@@ -133,15 +135,21 @@ func (s *Server) Send(_ context.Context, req *v1alpha1.SendRequest) (*v1alpha1.S
 }
 
 func (s *Server) send(req *v1alpha1.SendRequest, agent string) (*v1alpha1.Session, string, error) {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return nil, "", err
 	}
 	if req.GetInput() == nil {
 		return nil, "", status.Error(codes.InvalidArgument, "input is required")
 	}
+	if err := session.ValidateInput(req.GetInput().GetText()); err != nil {
+		return nil, "", s.grpcError(err)
+	}
 	pm, err := permissionModeFromProto(req.GetPermissionMode())
 	if err != nil {
+		return nil, "", err
+	}
+	if _, err := s.getSession(atespace, id); err != nil {
 		return nil, "", err
 	}
 	p, err := s.mgr.SendWithOptions(id, session.CreateOptions{
@@ -159,13 +167,13 @@ func (s *Server) send(req *v1alpha1.SendRequest, agent string) (*v1alpha1.Sessio
 
 // GetSession returns the current state of a session.
 func (s *Server) GetSession(ctx context.Context, req *v1alpha1.GetSessionRequest) (*v1alpha1.Session, error) {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
-	sess, err := s.mgr.Get(id)
+	sess, err := s.getSession(atespace, id)
 	if err != nil {
-		return nil, s.grpcError(err)
+		return nil, err
 	}
 	return sessionToProto(sess.Info()), nil
 }
@@ -173,7 +181,7 @@ func (s *Server) GetSession(ctx context.Context, req *v1alpha1.GetSessionRequest
 // StreamEvents replays retained session events with seq > since_seq and then
 // streams new events until SESSION_STATE_CLOSED.
 func (s *Server) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.ServerStreamingServer[v1alpha1.Event]) error {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return err
 	}
@@ -181,9 +189,9 @@ func (s *Server) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.Ser
 	if since < 0 {
 		return status.Error(codes.InvalidArgument, "since_seq must be a non-negative integer")
 	}
-	sess, err := s.mgr.Get(id)
+	sess, err := s.getSession(atespace, id)
 	if err != nil {
-		return s.grpcError(err)
+		return err
 	}
 	replay, ch, cancel := sess.Subscribe(since)
 	defer cancel()
@@ -236,8 +244,11 @@ func (s *Server) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.Ser
 
 // Cancel interrupts the input or compaction currently running in a session.
 func (s *Server) Cancel(ctx context.Context, req *v1alpha1.CancelRequest) (*emptypb.Empty, error) {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
+		return nil, err
+	}
+	if _, err := s.getSession(atespace, id); err != nil {
 		return nil, err
 	}
 	if err := s.mgr.Cancel(id); err != nil {
@@ -248,7 +259,7 @@ func (s *Server) Cancel(ctx context.Context, req *v1alpha1.CancelRequest) (*empt
 
 // AnswerPermission approves or denies a pending permission request.
 func (s *Server) AnswerPermission(ctx context.Context, req *v1alpha1.AnswerPermissionRequest) (*emptypb.Empty, error) {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -264,6 +275,9 @@ func (s *Server) AnswerPermission(ctx context.Context, req *v1alpha1.AnswerPermi
 	default:
 		return nil, status.Error(codes.InvalidArgument, "decision must be ALLOW or DENY")
 	}
+	if _, err := s.getSession(atespace, id); err != nil {
+		return nil, err
+	}
 	if err := s.mgr.Respond(id, req.GetId(), allow, req.GetMessage()); err != nil {
 		return nil, s.grpcError(err)
 	}
@@ -273,8 +287,11 @@ func (s *Server) AnswerPermission(ctx context.Context, req *v1alpha1.AnswerPermi
 // CompactSession asks the session's agent to compact its conversation and
 // waits until the compaction finishes.
 func (s *Server) CompactSession(ctx context.Context, req *v1alpha1.CompactSessionRequest) (*v1alpha1.CompactionResponse, error) {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
+		return nil, err
+	}
+	if _, err := s.getSession(atespace, id); err != nil {
 		return nil, err
 	}
 	p, err := s.mgr.Compact(id)
@@ -308,8 +325,11 @@ func (s *Server) CompactSession(ctx context.Context, req *v1alpha1.CompactSessio
 
 // DeleteSession closes and removes a session.
 func (s *Server) DeleteSession(ctx context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
-	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
+	atespace, id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
+		return nil, err
+	}
+	if _, err := s.getSession(atespace, id); err != nil {
 		return nil, err
 	}
 	if err := s.mgr.Delete(id); err != nil {
@@ -347,24 +367,43 @@ func (s *Server) streamInterceptor(srv any, ss grpc.ServerStream, info *grpc.Str
 
 // ---- conversion and validation ----------------------------------------------
 
-func validateSessionRef(atespace, id string) (string, error) {
-	if _, err := normalizeAtespace(atespace); err != nil {
-		return "", err
+func (s *Server) getSession(atespace, id string) (*session.Session, error) {
+	sess, err := s.mgr.Get(id)
+	if err != nil {
+		return nil, s.grpcError(err)
+	}
+	sessAtespace := sess.Info().Atespace
+	if sessAtespace == "" {
+		sessAtespace = defaultAtespace
+	}
+	if sessAtespace != atespace {
+		return nil, status.Error(codes.NotFound, "session not found")
+	}
+	return sess, nil
+}
+
+func validateSessionRef(atespace, id string) (string, string, error) {
+	ns, err := normalizeAtespace(atespace)
+	if err != nil {
+		return "", "", err
 	}
 	if id == "" {
-		return "", status.Error(codes.InvalidArgument, "session_id is required")
+		return "", "", status.Error(codes.InvalidArgument, "session_id is required")
 	}
 	if !isUUID(id) {
-		return "", status.Error(codes.InvalidArgument, "session_id must be a UUID")
+		return "", "", status.Error(codes.InvalidArgument, "session_id must be a UUID")
 	}
-	return id, nil
+	return ns, id, nil
 }
 
 func normalizeAtespace(atespace string) (string, error) {
-	if atespace == "" || atespace == defaultAtespace {
+	if atespace == "" {
 		return defaultAtespace, nil
 	}
-	return "", status.Errorf(codes.InvalidArgument, "atespace %q is not supported (only %q is allowed)", atespace, defaultAtespace)
+	if errs := validation.IsDNS1123Label(atespace); len(errs) > 0 {
+		return "", status.Errorf(codes.InvalidArgument, "atespace %q is invalid: %s", atespace, strings.Join(errs, "; "))
+	}
+	return atespace, nil
 }
 
 func isUUID(s string) bool {
@@ -437,9 +476,13 @@ func rawJSONToStruct(raw json.RawMessage) *structpb.Struct {
 }
 
 func sessionToProto(in session.Info) *v1alpha1.Session {
+	atespace := in.Atespace
+	if atespace == "" {
+		atespace = defaultAtespace
+	}
 	pb := &v1alpha1.Session{
 		Id:         in.ID,
-		Atespace:   defaultAtespace,
+		Atespace:   atespace,
 		State:      sessionStateToProto(string(in.Status)),
 		CreateTime: timestamppb.New(in.CreatedAt),
 		UpdateTime: timestamppb.New(in.UpdatedAt),

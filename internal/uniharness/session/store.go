@@ -45,6 +45,7 @@ type store struct {
 // persisted is the on-disk form of a session.
 type persisted struct {
 	ID             string                       `json:"id"`
+	Atespace       string                       `json:"atespace,omitempty"`
 	Agent          string                       `json:"agent"`
 	WorkDir        string                       `json:"workdir"`
 	Model          string                       `json:"model,omitempty"`
@@ -54,6 +55,7 @@ type persisted struct {
 	NativeID       string                       `json:"native_session_id,omitempty"`
 	Handoff        bool                         `json:"handoff,omitempty"`
 	Running        bool                         `json:"running,omitempty"`
+	NextSeq        int64                        `json:"next_seq,omitempty"`
 	CreatedAt      time.Time                    `json:"created_at"`
 	UpdatedAt      time.Time                    `json:"updated_at"`
 }
@@ -154,6 +156,9 @@ func (st *store) load(id string, maxEvents int) (loaded, error) {
 	}
 	if l.ID != id {
 		return l, fmt.Errorf("session.json has id %q", l.ID)
+	}
+	if l.NextSeq > 0 {
+		l.seq = l.NextSeq
 	}
 	f, err := os.Open(filepath.Join(st.sessionDir(id), "events.jsonl"))
 	if errors.Is(err, fs.ErrNotExist) {

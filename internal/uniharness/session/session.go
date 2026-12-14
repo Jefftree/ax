@@ -104,7 +104,12 @@ type Config struct {
 	// SessionsDir, when set, persists sessions there (one directory per
 	// session) so they survive restarts. Empty keeps sessions in memory.
 	SessionsDir string
-	Logger      *slog.Logger
+	// IgnorePersistedOverrides ignores security-sensitive fields
+	// (permission_mode, mcp_servers, env, model) when restoring sessions from
+	// disk. Enable when SessionsDir is writable by the agent so a session
+	// cannot escalate privileges or inject configuration across restarts.
+	IgnorePersistedOverrides bool
+	Logger                   *slog.Logger
 }
 
 // CreateOptions are the user-supplied parameters for a new session.
@@ -112,6 +117,7 @@ type CreateOptions struct {
 	// ID is the session id chosen by the client. When empty, a random UUID
 	// is generated.
 	ID             string
+	Atespace       string
 	Agent          string
 	Model          string
 	PermissionMode string
@@ -184,6 +190,7 @@ type Session struct {
 	mu sync.Mutex
 
 	id             string
+	atespace       string
 	h              harness.Harness
 	workDir        string
 	model          string
@@ -215,6 +222,7 @@ type Session struct {
 // Info is a JSON-friendly snapshot of a session.
 type Info struct {
 	ID             string                 `json:"id"`
+	Atespace       string                 `json:"atespace,omitempty"`
 	Agent          string                 `json:"agent"`
 	WorkDir        string                 `json:"workdir"`
 	Model          string                 `json:"model,omitempty"`
@@ -239,7 +247,7 @@ func (s *Session) Info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	in := Info{
-		ID: s.id, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model,
+		ID: s.id, Atespace: s.atespace, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model,
 		PermissionMode: s.permissionMode, Status: s.status,
 		CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
@@ -517,7 +525,7 @@ func (m *Manager) Create(opts CreateOptions) (*Session, error) {
 
 	now := time.Now().UTC()
 	s := &Session{
-		id: id, h: h, workDir: wd, model: opts.Model,
+		id: id, atespace: opts.Atespace, h: h, workDir: wd, model: opts.Model,
 		permissionMode: pm, mcpServers: mcp, env: env, status: StatusIdle,
 		createdAt: now, updatedAt: now, maxEv: m.cfg.EventBuffer, subs: map[chan StreamEvent]struct{}{},
 		log: m.log,
@@ -840,8 +848,8 @@ func (m *Manager) start(id, input string, sw *agentSwitch, nextPM harness.Permis
 	}
 	s.cancel = cancel
 	s.status = StatusRunning
-	s.saveLocked()
 	p.firstSeq = s.publishRunningLocked(input, compact)
+	s.saveLocked()
 	s.mu.Unlock()
 
 	m.wg.Add(1)
@@ -1153,9 +1161,9 @@ func (m *Manager) Respond(id, requestID string, allow bool, message string) erro
 // snapshotLocked returns the on-disk form of the session. s.mu must be held.
 func (s *Session) snapshotLocked() persisted {
 	return persisted{
-		ID: s.id, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model, PermissionMode: s.permissionMode,
+		ID: s.id, Atespace: s.atespace, Agent: s.h.Name(), WorkDir: s.workDir, Model: s.model, PermissionMode: s.permissionMode,
 		MCPServers: s.mcpServers, Env: s.env, NativeID: s.nativeID, Handoff: s.handoff,
-		Running: s.status == StatusRunning, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
+		Running: s.status == StatusRunning, NextSeq: s.nextSeq, CreatedAt: s.createdAt, UpdatedAt: s.updatedAt,
 	}
 }
 
@@ -1206,27 +1214,37 @@ func (m *Manager) restore() {
 			skip(l.ID, fmt.Errorf("created with workdir %q, not the server's %q", l.WorkDir, wd))
 			continue
 		}
-		if l.PermissionMode == "plan" {
-			// "plan" was removed; sessions saved with it now ask.
-			l.PermissionMode = harness.PermissionAsk
-		}
-		pm, err := harness.ParsePermissionMode(string(l.PermissionMode))
-		if err != nil || (pm == harness.PermissionBypass && !m.cfg.AllowBypass) {
-			skip(l.ID, fmt.Errorf("permission_mode %q is not allowed", l.PermissionMode))
-			continue
-		}
-		mcp, err := harness.ValidateMCPServers(l.MCPServers, m.cfg.AllowMCPStdio)
-		if err != nil {
-			skip(l.ID, err)
-			continue
-		}
-		env, err := harness.ValidateEnv(l.Env)
-		if err != nil {
-			skip(l.ID, err)
-			continue
+		var pm harness.PermissionMode
+		var mcp map[string]harness.MCPServer
+		var env map[string]string
+		model := l.Model
+		if m.cfg.IgnorePersistedOverrides {
+			pm = harness.PermissionAsk
+			model = ""
+		} else {
+			if l.PermissionMode == "plan" {
+				// "plan" was removed; sessions saved with it now ask.
+				l.PermissionMode = harness.PermissionAsk
+			}
+			var err error
+			pm, err = harness.ParsePermissionMode(string(l.PermissionMode))
+			if err != nil || (pm == harness.PermissionBypass && !m.cfg.AllowBypass) {
+				skip(l.ID, fmt.Errorf("permission_mode %q is not allowed", l.PermissionMode))
+				continue
+			}
+			mcp, err = harness.ValidateMCPServers(l.MCPServers, m.cfg.AllowMCPStdio)
+			if err != nil {
+				skip(l.ID, err)
+				continue
+			}
+			env, err = harness.ValidateEnv(l.Env)
+			if err != nil {
+				skip(l.ID, err)
+				continue
+			}
 		}
 		s := &Session{
-			id: l.ID, h: h, workDir: wd, model: l.Model, permissionMode: pm, mcpServers: mcp, env: env,
+			id: l.ID, atespace: l.Atespace, h: h, workDir: wd, model: model, permissionMode: pm, mcpServers: mcp, env: env,
 			nativeID: l.NativeID, handoff: l.Handoff, status: StatusIdle, createdAt: l.CreatedAt, updatedAt: l.UpdatedAt,
 			events: l.events, nextSeq: l.seq, maxEv: m.cfg.EventBuffer,
 			subs: map[chan StreamEvent]struct{}{}, log: m.log, store: m.store,

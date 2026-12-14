@@ -320,8 +320,12 @@ func TestValidationAndPerInputPermissionMode(t *testing.T) {
 			_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{SessionId: "not-a-uuid"})
 			return err
 		},
-		"create-other-atespace": func() error {
-			_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "other"})
+		"create-invalid-atespace-caps": func() error {
+			_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "Bad_Space"})
+			return err
+		},
+		"create-invalid-atespace-dot": func() error {
+			_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "team.a"})
 			return err
 		},
 		"send-missing-session-id": func() error {
@@ -332,8 +336,8 @@ func TestValidationAndPerInputPermissionMode(t *testing.T) {
 			_, err := client.Send(ctx, &v1alpha1.SendRequest{SessionId: "not-a-uuid", Input: &v1alpha1.InputEvent{Text: "hi"}})
 			return err
 		},
-		"send-other-atespace": func() error {
-			_, err := client.Send(ctx, &v1alpha1.SendRequest{Atespace: "other", SessionId: id, Input: &v1alpha1.InputEvent{Text: "hi"}})
+		"send-invalid-atespace": func() error {
+			_, err := client.Send(ctx, &v1alpha1.SendRequest{Atespace: "Bad_Space", SessionId: id, Input: &v1alpha1.InputEvent{Text: "hi"}})
 			return err
 		},
 		"missing-input": func() error {
@@ -585,4 +589,105 @@ func TestAgentSelection(t *testing.T) {
 			t.Errorf("CreateSession agent %s = %v, want InvalidArgument", name, err)
 		}
 	}
+}
+
+func TestNonDefaultAtespace(t *testing.T) {
+	client, _ := newTestServerWithHarness(t, echoHarness{}, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "team-a"})
+	if err != nil {
+		t.Fatalf("CreateSession(team-a): %v", err)
+	}
+	if created.GetAtespace() != "team-a" {
+		t.Fatalf("CreateSession atespace = %q, want team-a", created.GetAtespace())
+	}
+	id := created.GetId()
+
+	// Cross-atespace lookups must return NotFound.
+	if _, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{Atespace: "team-b", SessionId: id}); status.Code(err) != codes.NotFound {
+		t.Errorf("GetSession(team-b) = %v, want NotFound", err)
+	}
+	if _, err := client.Send(ctx, &v1alpha1.SendRequest{Atespace: "team-b", SessionId: id, Input: &v1alpha1.InputEvent{Text: "hi"}}); status.Code(err) != codes.NotFound {
+		t.Errorf("Send(team-b) = %v, want NotFound", err)
+	}
+	if _, err := client.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{Atespace: "team-b", SessionId: id}); status.Code(err) != codes.NotFound {
+		t.Errorf("DeleteSession(team-b) = %v, want NotFound", err)
+	}
+
+	sent, err := client.Send(ctx, &v1alpha1.SendRequest{
+		Atespace:  "team-a",
+		SessionId: id,
+		Input:     &v1alpha1.InputEvent{Text: "hello"},
+	})
+	if err != nil {
+		t.Fatalf("Send(team-a): %v", err)
+	}
+	if sent.GetAtespace() != "team-a" {
+		t.Fatalf("Send atespace = %q, want team-a", sent.GetAtespace())
+	}
+
+	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{Atespace: "team-a", SessionId: id})
+	if err != nil {
+		t.Fatalf("StreamEvents(team-a): %v", err)
+	}
+	recvUntil(t, stream, isIdle)
+
+	got, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{Atespace: "team-a", SessionId: id})
+	if err != nil {
+		t.Fatalf("GetSession(team-a): %v", err)
+	}
+	if got.GetAtespace() != "team-a" || got.GetState() != v1alpha1.SessionState_SESSION_STATE_IDLE {
+		t.Fatalf("GetSession(team-a) = %v, want team-a/IDLE", got)
+	}
+
+	compResp, err := client.CompactSession(ctx, &v1alpha1.CompactSessionRequest{Atespace: "team-a", SessionId: id})
+	if err != nil || compResp.GetState() != v1alpha1.SessionState_SESSION_STATE_IDLE {
+		t.Fatalf("CompactSession(team-a) = %v, %v", compResp, err)
+	}
+
+	if _, err := client.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{Atespace: "team-a", SessionId: id}); err != nil {
+		t.Fatalf("DeleteSession(team-a): %v", err)
+	}
+
+	// Verify Cancel and AnswerPermission also work for non-default atespace.
+	bh := blockingHarness{started: make(chan struct{}, 1), release: make(chan struct{})}
+	defer close(bh.release)
+	blockClient, _ := newTestServerWithHarness(t, bh, Config{})
+	bSess, err := blockClient.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "team-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blockClient.Send(ctx, &v1alpha1.SendRequest{Atespace: "team-a", SessionId: bSess.GetId(), Input: &v1alpha1.InputEvent{Text: "run"}}); err != nil {
+		t.Fatal(err)
+	}
+	<-bh.started
+	if _, err := blockClient.Cancel(ctx, &v1alpha1.CancelRequest{Atespace: "team-a", SessionId: bSess.GetId()}); err != nil {
+		t.Fatalf("Cancel(team-a): %v", err)
+	}
+
+	askClient, _ := newTestServerWithHarness(t, askHarness{}, Config{})
+	aSess, err := askClient.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "team-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := askClient.Send(ctx, &v1alpha1.SendRequest{Atespace: "team-a", SessionId: aSess.GetId(), Input: &v1alpha1.InputEvent{Text: "ask"}}); err != nil {
+		t.Fatal(err)
+	}
+	aStream, err := askClient.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{Atespace: "team-a", SessionId: aSess.GetId()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := recvUntil(t, aStream, func(ev *v1alpha1.Event) bool { return ev.GetPermissionRequest() != nil })
+	prID := evs[len(evs)-1].GetPermissionRequest().GetRequest().GetId()
+	if _, err := askClient.AnswerPermission(ctx, &v1alpha1.AnswerPermissionRequest{
+		Atespace:  "team-a",
+		SessionId: aSess.GetId(),
+		Id:        prID,
+		Decision:  v1alpha1.PermissionDecision_PERMISSION_DECISION_ALLOW,
+	}); err != nil {
+		t.Fatalf("AnswerPermission(team-a): %v", err)
+	}
+	recvUntil(t, aStream, isIdle)
 }

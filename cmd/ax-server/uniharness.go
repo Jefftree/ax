@@ -85,12 +85,13 @@ func runUniharness(args []string) error {
 	}
 
 	mgr, err := session.NewManager(session.Config{
-		WorkDir:          *workDir,
-		AllowBypass:      *allowBypass,
-		AgentIdleTimeout: *agentIdleTimeout,
-		RunTimeout:       *runTimeout,
-		SessionsDir:      sessionsDir,
-		Logger:           log,
+		WorkDir:                  *workDir,
+		AllowBypass:              *allowBypass,
+		AgentIdleTimeout:         *agentIdleTimeout,
+		RunTimeout:               *runTimeout,
+		SessionsDir:              sessionsDir,
+		IgnorePersistedOverrides: true,
+		Logger:                   log,
 	}, reg)
 	if err != nil {
 		return err
