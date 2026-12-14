@@ -19,10 +19,11 @@
 // tool permission requests), streams events until the session is idle again, and
 // deletes the session on exit.
 //
-// The default agent needs only the API key, in a Secret of the atespace:
+// The default agent needs only the API key, in a labeled Secret of the atespace:
 //
 //	kubectl create secret generic gemini-api-secret \
 //	  --from-literal=GEMINI_API_KEY="$GEMINI_API_KEY"
+//	kubectl label secret gemini-api-secret ax.io/credential=true
 //	go run ./examples/agent -prompt "List the files in /workspace"
 package main
 

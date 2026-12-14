@@ -17,7 +17,12 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/google/ax/internal/defaultagent"
+	"github.com/google/ax/internal/server"
 )
+
+var _ defaultagent.TaskLifecycle = (*server.Server)(nil)
 
 func TestValidateRunnerVolumeImage(t *testing.T) {
 	for _, tt := range []struct {
