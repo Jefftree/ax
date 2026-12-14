@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Deterministic fake `claude` CLI for Kind E2E tests (test/e2e/agent_test.go).
+# Speaks the stream-json protocol expected by internal/uniharness/harness/claude.go
+# without external network calls, and persists per-session history under
+# $HOME/.claude/e2e-sessions/ to verify --resume and HOME=/workspace continuity
+# across Substrate suspend/resume cycles.
+
+set -euo pipefail
+
+resume_id=""
+permission_prompt_stdio=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --resume)
+      resume_id="${2:-}"
+      shift 2
+      ;;
+    --resume=*)
+      resume_id="${1#*=}"
+      shift
+      ;;
+    --permission-prompt-tool)
+      if [[ "${2:-}" == "stdio" ]]; then
+        permission_prompt_stdio=true
+      fi
+      shift 2
+      ;;
+    --permission-prompt-tool=stdio)
+      permission_prompt_stdio=true
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+state_dir="${HOME:-/tmp}/.claude/e2e-sessions"
+mkdir -p "${state_dir}"
+
+if [[ -n "${resume_id}" ]]; then
+  session_id="${resume_id}"
+  resumed=true
+else
+  if [[ -r /proc/sys/kernel/random/uuid ]]; then
+    session_id="e2e-$(cat /proc/sys/kernel/random/uuid)"
+  else
+    session_id="e2e-session-$$-$(date +%s)"
+  fi
+  resumed=false
+fi
+
+state_file="${state_dir}/${session_id}.log"
+
+jq -cn --arg sid "${session_id}" \
+  '{type:"system",subtype:"init",session_id:$sid}'
+
+pending_control=false
+pending_prompt=""
+
+emit_turn() {
+  local prompt="$1"
+  local perm_note="${2:-}"
+  local prev_turns=0
+  if [[ -f "${state_file}" ]]; then
+    prev_turns="$(wc -l < "${state_file}" | tr -d ' ')"
+  fi
+  printf '%s\n' "${prompt}" >> "${state_file}"
+  local reply="uid=$(id -u) home=${HOME:-} resumed=${resumed} prev_turns=${prev_turns} prompt=${prompt}"
+  if [[ -n "${perm_note}" ]]; then
+    reply="${reply} perm=${perm_note}"
+  fi
+  jq -cn --arg sid "${session_id}" --arg text "${reply}" \
+    '{type:"assistant",session_id:$sid,message:{content:[{type:"text",text:$text}]}}'
+  jq -cn --arg sid "${session_id}" --arg text "${reply}" \
+    '{type:"result",subtype:"success",is_error:false,result:$text,session_id:$sid,usage:{input_tokens:10,output_tokens:5,cache_read_input_tokens:2}}'
+}
+
+while IFS= read -r line; do
+  [[ -n "${line}" ]] || continue
+  msg_type="$(jq -r '.type // ""' <<<"${line}" 2>/dev/null || true)"
+  if [[ "${msg_type}" == "control_response" && "${pending_control}" == true ]]; then
+    behavior="$(jq -r '.response.response.behavior // "unknown"' <<<"${line}")"
+    pending_control=false
+    emit_turn "${pending_prompt}" "${behavior}"
+    pending_prompt=""
+    continue
+  fi
+  if [[ "${msg_type}" != "user" ]]; then
+    continue
+  fi
+  content="$(jq -r '.message.content // ""' <<<"${line}")"
+  if [[ "${content}" == "/compact" ]]; then
+    printf 'COMPACTED\n' >> "${state_file}"
+    jq -cn --arg sid "${session_id}" \
+      '{type:"system",subtype:"compact_boundary",session_id:$sid}'
+    jq -cn --arg sid "${session_id}" \
+      '{type:"result",subtype:"success",is_error:false,result:"compacted",session_id:$sid,usage:{input_tokens:4,output_tokens:2,cache_read_input_tokens:0}}'
+    continue
+  fi
+  if [[ "${permission_prompt_stdio}" == true && "${content}" == *"require-permission"* ]]; then
+    pending_control=true
+    pending_prompt="${content}"
+    jq -cn \
+      '{type:"control_request",request_id:"e2e-perm-1",request:{subtype:"can_use_tool",tool_name:"Bash",input:{command:"echo ok"}}}'
+    continue
+  fi
+  emit_turn "${content}"
+done
