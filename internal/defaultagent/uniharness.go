@@ -1354,7 +1354,11 @@ func isTransientStreamError(err error) bool {
 		return true
 	}
 	switch status.Code(err) {
-	case codes.Unavailable, codes.ResourceExhausted, codes.DeadlineExceeded:
+	case codes.Unavailable, codes.ResourceExhausted, codes.DeadlineExceeded,
+		codes.Aborted, codes.Internal, codes.Unknown, codes.Canceled:
+		// Envoy/atenet-router stream resets (such as the 5m route timeout or
+		// HTTP/2 RST_STREAM) surface as Internal, Unknown, Canceled, or
+		// Unavailable. Retry with backoff while the parent context is live.
 		return true
 	default:
 		return false
