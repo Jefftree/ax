@@ -15,11 +15,13 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/ax/internal/resources"
 	"github.com/google/ax/internal/substrate"
@@ -59,7 +61,9 @@ func isProfileEmpty(p *v1alpha1.Profile) bool {
 	return p.GetAteTemplate().GetName() == "" &&
 		p.GetImage() == "" &&
 		p.GetResources().GetLimits().GetCpu() == "" &&
-		p.GetResources().GetLimits().GetMemory() == ""
+		p.GetResources().GetLimits().GetMemory() == "" &&
+		p.GetSecurity() == nil &&
+		len(p.GetImageVolumes()) == 0
 }
 
 // DefaultProfileSnapshotFidelity is the Substrate snapshot fidelity configured
@@ -72,7 +76,9 @@ type profile struct {
 	cpuMillicores int64
 	memoryBytes   int64
 	// Defaults to DefaultProfileSnapshotFidelity (SNAPSHOT_FIDELITY_ROOTFS).
-	snapshotFidelity ateapipb.SnapshotFidelity
+	snapshotFidelity    ateapipb.SnapshotFidelity
+	dropAllCapabilities bool
+	imageVolumes        []*v1alpha1.ImageVolume
 }
 
 func (p profile) templateName(runnerImage string) string {
@@ -84,6 +90,12 @@ func (p profile) templateName(runnerImage string) string {
 		p.memoryBytes,
 		p.snapshotFidelity.String(),
 	)
+	if p.dropAllCapabilities {
+		_, _ = fmt.Fprint(h, "\x00drop-all")
+	}
+	for _, iv := range p.imageVolumes {
+		_, _ = fmt.Fprintf(h, "\x00iv:%s=%s@%s", iv.GetName(), iv.GetImage(), iv.GetMountPath())
+	}
 	sum := h.Sum(nil)
 	return "ax-" + hex.EncodeToString(sum[:8])
 }
@@ -136,19 +148,32 @@ func ResolveProfileTemplate(atespace string, p *v1alpha1.Profile, runnerImage st
 		memoryBytes = parsed
 	}
 
+	var imageVolumes []*v1alpha1.ImageVolume
+	if len(p.GetImageVolumes()) > 0 {
+		imageVolumes = slices.Clone(p.GetImageVolumes())
+		slices.SortFunc(imageVolumes, func(a, b *v1alpha1.ImageVolume) int {
+			return cmp.Compare(a.GetName(), b.GetName())
+		})
+	}
+	dropAll := p.GetSecurity().GetDropAllCapabilities()
 	resolved := profile{
-		image:            image,
-		cpuMillicores:    cpuMillicores,
-		memoryBytes:      memoryBytes,
-		snapshotFidelity: DefaultProfileSnapshotFidelity,
+		image:               image,
+		cpuMillicores:       cpuMillicores,
+		memoryBytes:         memoryBytes,
+		snapshotFidelity:    DefaultProfileSnapshotFidelity,
+		dropAllCapabilities: dropAll,
+		imageVolumes:        imageVolumes,
 	}
 	name := resolved.templateName(runnerImage)
 
-	tmpl := substrate.BuildActorTemplate(atespace, name, image, runnerImage, nil, "", &ateapipb.ResourceRequirements{
+	tmpl := substrate.BuildActorTemplateWithOptions(atespace, name, image, runnerImage, nil, "", &ateapipb.ResourceRequirements{
 		Limits: &ateapipb.Resources{
 			CpuMillicores: cpuMillicores,
 			MemoryBytes:   memoryBytes,
 		},
+	}, substrate.ActorTemplateOptions{
+		DropAllCapabilities: dropAll,
+		ImageVolumes:        imageVolumes,
 	})
 	tmpl.SnapshotConfig.PreferredFidelity = resolved.snapshotFidelity
 	return atespace, name, tmpl, nil

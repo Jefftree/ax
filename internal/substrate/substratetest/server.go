@@ -37,6 +37,7 @@ type Errors struct {
 	CreateTemplate     error
 	CreateActor        error
 	CreateEgressPolicy error
+	UpdateEgressPolicy error
 	SuspendActor       error
 	ResumeActor        error
 	DeleteActor        error
@@ -406,8 +407,45 @@ func (s *Server) CreateActorEgressPolicy(_ context.Context, req *ateapipb.Create
 		return nil, status.Errorf(codes.AlreadyExists, "actor %s already has an egress policy", k)
 	}
 	policy := proto.Clone(req.GetEgressPolicy()).(*ateapipb.EgressPolicy)
+	if policy.Metadata == nil {
+		policy.Metadata = &ateapipb.ResourceMetadata{}
+	}
+	if policy.Metadata.Uid == "" {
+		policy.Metadata.Uid = "egress-uid-" + k
+	}
+	if policy.Metadata.Version == 0 {
+		policy.Metadata.Version = 1
+	}
 	s.egressPolicies[k] = policy
 	return proto.Clone(policy).(*ateapipb.EgressPolicy), nil
+}
+
+func (s *Server) UpdateActorEgressPolicy(_ context.Context, req *ateapipb.UpdateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.errs.UpdateEgressPolicy != nil {
+		return nil, s.errs.UpdateEgressPolicy
+	}
+	ref := req.GetActor()
+	if _, err := s.lookupActor(ref); err != nil {
+		return nil, err
+	}
+	k := key(ref.GetAtespace(), ref.GetName())
+	existing, ok := s.egressPolicies[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "actor %s has no egress policy", k)
+	}
+	in := req.GetEgressPolicy()
+	if in.GetMetadata().GetName() != "default" {
+		return nil, status.Errorf(codes.InvalidArgument, "name: Invalid value: %q: must be \"default\"", in.GetMetadata().GetName())
+	}
+	if in.GetMetadata().GetUid() != existing.GetMetadata().GetUid() || in.GetMetadata().GetVersion() != existing.GetMetadata().GetVersion() {
+		return nil, status.Errorf(codes.Aborted, "egress policy %s changed (uid/version mismatch)", k)
+	}
+	updated := proto.Clone(in).(*ateapipb.EgressPolicy)
+	updated.Metadata.Version = existing.GetMetadata().GetVersion() + 1
+	s.egressPolicies[k] = updated
+	return proto.Clone(updated).(*ateapipb.EgressPolicy), nil
 }
 
 func (s *Server) GetActor(_ context.Context, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error) {

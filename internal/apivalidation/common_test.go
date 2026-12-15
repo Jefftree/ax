@@ -109,7 +109,10 @@ func TestValidateResources(t *testing.T) {
 func TestValidateProfile(t *testing.T) {
 	root := field.NewPath("profile")
 	image := "us-docker.pkg.dev/p/img@sha256:abc"
+	validVolImg := "ghcr.io/org/tools@sha256:" + strings.Repeat("a", 64)
 	limits := &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "4Gi"}}
+	security := &v1alpha1.ProfileSecurity{DropAllCapabilities: true}
+	imageVol := &v1alpha1.ImageVolume{Name: "tools", Image: validVolImg, MountPath: "/opt/tools"}
 	template := &v1alpha1.ObjectRef{Name: "base-template", Atespace: "shared"}
 	invalid := func(name string) field.ErrorList {
 		return field.ErrorList{field.Invalid(root.Child("ate_template", name), nil, "").WithOrigin("format=k8s-short-name")}
@@ -121,13 +124,84 @@ func TestValidateProfile(t *testing.T) {
 	}{
 		{name: "empty", profile: &v1alpha1.Profile{}},
 		{name: "image and resources", profile: &v1alpha1.Profile{Image: image, Resources: limits}},
+		{name: "image with security and image_volumes", profile: &v1alpha1.Profile{
+			Image:        image,
+			Security:     security,
+			ImageVolumes: []*v1alpha1.ImageVolume{imageVol},
+		}},
 		{name: "ate_template", profile: &v1alpha1.Profile{AteTemplate: template}},
 		{name: "resources without image", profile: &v1alpha1.Profile{Resources: limits}, want: field.ErrorList{field.Required(root.Child("image"), "")}},
+		{name: "security without image", profile: &v1alpha1.Profile{Security: security}, want: field.ErrorList{field.Required(root.Child("image"), "")}},
+		{name: "image_volumes without image", profile: &v1alpha1.Profile{ImageVolumes: []*v1alpha1.ImageVolume{imageVol}}, want: field.ErrorList{field.Required(root.Child("image"), "")}},
 		{name: "ate_template with image", profile: &v1alpha1.Profile{AteTemplate: template, Image: image}, want: field.ErrorList{field.Invalid(root, nil, "").WithOrigin("zeroOrOneOf")}},
 		{name: "ate_template with resources", profile: &v1alpha1.Profile{AteTemplate: template, Resources: limits}, want: field.ErrorList{field.Forbidden(root.Child("resources"), "").WithOrigin("dependentForbidden")}},
+		{name: "ate_template with security", profile: &v1alpha1.Profile{AteTemplate: template, Security: security}, want: field.ErrorList{field.Forbidden(root.Child("security"), "")}},
+		{name: "ate_template with image_volumes", profile: &v1alpha1.Profile{AteTemplate: template, ImageVolumes: []*v1alpha1.ImageVolume{imageVol}}, want: field.ErrorList{field.Forbidden(root.Child("image_volumes"), "")}},
 		{name: "ate_template without name", profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Atespace: "shared"}}, want: field.ErrorList{field.Required(root.Child("ate_template", "name"), "")}},
 		{name: "invalid ate_template.name", profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "Bad_Name"}}, want: invalid("name")},
 		{name: "invalid ate_template.atespace", profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "base-template", Atespace: "Bad_Space"}}, want: invalid("atespace")},
+		{
+			name: "image_volume non-digest image",
+			profile: &v1alpha1.Profile{
+				Image:        image,
+				ImageVolumes: []*v1alpha1.ImageVolume{{Name: "tools", Image: "ghcr.io/org/tools:latest", MountPath: "/opt/tools"}},
+			},
+			want: field.ErrorList{field.Invalid(root.Child("image_volumes").Index(0).Child("image"), nil, "")},
+		},
+		{
+			name: "image_volume reserved name",
+			profile: &v1alpha1.Profile{
+				Image:        image,
+				ImageVolumes: []*v1alpha1.ImageVolume{{Name: "ax-runner", Image: validVolImg, MountPath: "/opt/tools"}},
+			},
+			want: field.ErrorList{field.Invalid(root.Child("image_volumes").Index(0).Child("name"), nil, "")},
+		},
+		{
+			name: "image_volume duplicate name",
+			profile: &v1alpha1.Profile{
+				Image: image,
+				ImageVolumes: []*v1alpha1.ImageVolume{
+					{Name: "tools", Image: validVolImg, MountPath: "/opt/tools"},
+					{Name: "tools", Image: validVolImg, MountPath: "/opt/more"},
+				},
+			},
+			want: field.ErrorList{field.Duplicate(root.Child("image_volumes").Index(1).Child("name"), nil)},
+		},
+		{
+			name: "image_volume relative mount_path",
+			profile: &v1alpha1.Profile{
+				Image:        image,
+				ImageVolumes: []*v1alpha1.ImageVolume{{Name: "tools", Image: validVolImg, MountPath: "opt/tools"}},
+			},
+			want: field.ErrorList{field.Invalid(root.Child("image_volumes").Index(0).Child("mount_path"), nil, "")},
+		},
+		{
+			name: "image_volume dirty mount_path",
+			profile: &v1alpha1.Profile{
+				Image:        image,
+				ImageVolumes: []*v1alpha1.ImageVolume{{Name: "tools", Image: validVolImg, MountPath: "/opt/../tools"}},
+			},
+			want: field.ErrorList{field.Invalid(root.Child("image_volumes").Index(0).Child("mount_path"), nil, "")},
+		},
+		{
+			name: "image_volume reserved mount_path",
+			profile: &v1alpha1.Profile{
+				Image:        image,
+				ImageVolumes: []*v1alpha1.ImageVolume{{Name: "tools", Image: validVolImg, MountPath: "/workspace"}},
+			},
+			want: field.ErrorList{field.Invalid(root.Child("image_volumes").Index(0).Child("mount_path"), nil, "")},
+		},
+		{
+			name: "image_volume duplicate mount_path",
+			profile: &v1alpha1.Profile{
+				Image: image,
+				ImageVolumes: []*v1alpha1.ImageVolume{
+					{Name: "tools-a", Image: validVolImg, MountPath: "/opt/tools"},
+					{Name: "tools-b", Image: validVolImg, MountPath: "/opt/tools"},
+				},
+			},
+			want: field.ErrorList{field.Duplicate(root.Child("image_volumes").Index(1).Child("mount_path"), nil)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

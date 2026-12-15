@@ -16,10 +16,13 @@ package apivalidation
 
 import (
 	"context"
+	"path"
 	"reflect"
+	"strings"
 
 	"github.com/google/ax/internal/resources"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/google/go-containerregistry/pkg/name"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -72,13 +75,98 @@ func ValidateCustom_ResourceList_Memory(_ context.Context, _ operation.Operation
 	return nil
 }
 
-// A profile that sets resources must name the image they apply to, because
-// there is no server-wide default image.
-func ValidateCustom_Profile(_ context.Context, _ operation.Operation, fldPath *field.Path, p, _ *v1alpha1.Profile) field.ErrorList {
-	if p.GetResources() != nil && p.GetImage() == "" && p.GetAteTemplate() == nil {
-		return field.ErrorList{field.Required(fldPath.Child("image"), "must be set when resources is set")}
+// ValidateProfile validates a compute Profile at fldPath (defaulting to
+// "profile" when nil).
+func ValidateProfile(ctx context.Context, fldPath *field.Path, p *v1alpha1.Profile) field.ErrorList {
+	if p == nil {
+		return nil
+	}
+	if fldPath == nil {
+		fldPath = field.NewPath("profile")
+	}
+	op := operation.Operation{Type: operation.Create}
+	return Validate_Profile(ctx, op, fldPath, p, nil)
+}
+
+// ValidateCustom_ImageVolume_Image checks that an image volume reference is
+// well-formed and pinned by a sha256 digest.
+func ValidateCustom_ImageVolume_Image(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	d, err := name.NewDigest(*value)
+	if err != nil || !strings.HasPrefix(d.DigestStr(), "sha256:") {
+		return field.ErrorList{field.Invalid(fldPath, *value, "must be a digest-pinned image reference (name@sha256:...)")}
 	}
 	return nil
+}
+
+// A profile that sets resources, security, or image_volumes must name the image
+// they apply to, because there is no server-wide default image and user-supplied
+// ate_templates cannot be mutated.
+func ValidateCustom_Profile(_ context.Context, _ operation.Operation, fldPath *field.Path, p, _ *v1alpha1.Profile) field.ErrorList {
+	var errs field.ErrorList
+	if p.GetAteTemplate() != nil {
+		if p.GetSecurity() != nil {
+			errs = append(errs, field.Forbidden(fldPath.Child("security"), "may not be set when ate_template is set"))
+		}
+		if len(p.GetImageVolumes()) > 0 {
+			errs = append(errs, field.Forbidden(fldPath.Child("image_volumes"), "may not be set when ate_template is set"))
+		}
+		return errs
+	}
+	if p.GetImage() == "" {
+		if p.GetResources() != nil {
+			errs = append(errs, field.Required(fldPath.Child("image"), "must be set when resources is set"))
+		} else if p.GetSecurity() != nil {
+			errs = append(errs, field.Required(fldPath.Child("image"), "must be set when security is set"))
+		} else if len(p.GetImageVolumes()) > 0 {
+			errs = append(errs, field.Required(fldPath.Child("image"), "must be set when image_volumes is set"))
+		}
+	}
+	reservedNames := map[string]bool{
+		"workspace":           true,
+		"egress-trust-bundle": true,
+		"ax-runner":           true,
+	}
+	seenNames := map[string]bool{}
+	reservedPaths := map[string]bool{
+		v1alpha1.DefaultWorkspacePath:                        true,
+		v1alpha1.RunnerMountPath:                             true,
+		path.Clean(path.Dir(v1alpha1.EgressTrustBundlePath)): true,
+	}
+	seenPaths := map[string]bool{}
+	for i, iv := range p.GetImageVolumes() {
+		ivPath := fldPath.Child("image_volumes").Index(i)
+		if volName := iv.GetName(); volName != "" {
+			if reservedNames[volName] {
+				errs = append(errs, field.Invalid(ivPath.Child("name"), volName, "reserved volume name"))
+			} else if seenNames[volName] {
+				errs = append(errs, field.Duplicate(ivPath.Child("name"), volName))
+			}
+			seenNames[volName] = true
+		}
+		if mp := iv.GetMountPath(); mp != "" {
+			if !isCleanAbsoluteMountPath(mp) {
+				errs = append(errs, field.Invalid(ivPath.Child("mount_path"), mp, "must be a clean absolute path"))
+			} else if reservedPaths[mp] {
+				errs = append(errs, field.Invalid(ivPath.Child("mount_path"), mp, "reserved mount path"))
+			} else if seenPaths[mp] {
+				errs = append(errs, field.Duplicate(ivPath.Child("mount_path"), mp))
+			}
+			seenPaths[mp] = true
+		}
+	}
+	return errs
+}
+
+func isCleanAbsoluteMountPath(mp string) bool {
+	if !strings.HasPrefix(mp, "/") || mp == "/" || path.Clean(mp) != mp || strings.Contains(mp, ":") {
+		return false
+	}
+	for i := 0; i < len(mp); i++ {
+		if mp[i] < 0x20 || mp[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ProfileNamesImage reports whether p names the container image to run, either

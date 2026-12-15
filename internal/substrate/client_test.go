@@ -48,6 +48,12 @@ type mockControlClient struct {
 	createPolicyErr     error
 	createPolicyErrs    []error
 	createPolicyCalls   int
+	getPolicyResp       *ateapipb.EgressPolicy
+	getPolicyErrs       []error
+	getPolicyCalls      int
+	updatePolicyErrs    []error
+	updatePolicyCalls   int
+	updatedPolicies     []*ateapipb.UpdateActorEgressPolicyRequest
 	createActorErrs     []error
 	createdActors       []*ateapipb.Actor
 	tags                map[string]*ateapipb.Tag
@@ -77,6 +83,38 @@ func (m *mockControlClient) CreateActorEgressPolicy(ctx context.Context, req *at
 	}
 	if m.createPolicyErr != nil {
 		return nil, m.createPolicyErr
+	}
+	return req.GetEgressPolicy(), nil
+}
+
+func (m *mockControlClient) GetActorEgressPolicy(ctx context.Context, req *ateapipb.GetActorEgressPolicyRequest, opts ...grpc.CallOption) (*ateapipb.EgressPolicy, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.getPolicyCalls++
+	if len(m.getPolicyErrs) > 0 {
+		err := m.getPolicyErrs[0]
+		m.getPolicyErrs = m.getPolicyErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+	if m.getPolicyResp != nil {
+		return proto.Clone(m.getPolicyResp).(*ateapipb.EgressPolicy), nil
+	}
+	return nil, status.Error(codes.NotFound, "policy not found")
+}
+
+func (m *mockControlClient) UpdateActorEgressPolicy(ctx context.Context, req *ateapipb.UpdateActorEgressPolicyRequest, opts ...grpc.CallOption) (*ateapipb.EgressPolicy, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updatePolicyCalls++
+	m.updatedPolicies = append(m.updatedPolicies, proto.Clone(req).(*ateapipb.UpdateActorEgressPolicyRequest))
+	if len(m.updatePolicyErrs) > 0 {
+		err := m.updatePolicyErrs[0]
+		m.updatePolicyErrs = m.updatePolicyErrs[1:]
+		if err != nil {
+			return nil, err
+		}
 	}
 	return req.GetEgressPolicy(), nil
 }
@@ -774,4 +812,103 @@ func TestClient_EnsureActorEgressPolicy_RetriesAborted(t *testing.T) {
 	if mock.createPolicyCalls != 2 {
 		t.Errorf("createPolicyCalls = %d, want 2", mock.createPolicyCalls)
 	}
+}
+
+func TestBuildActorTemplateWithOptions(t *testing.T) {
+	const toolsImg = "ghcr.io/org/tools@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	tmpl := BuildActorTemplateWithOptions(
+		"default",
+		"ax-sec",
+		"ghcr.io/org/agent@sha256:aaa",
+		"ghcr.io/org/runner@sha256:bbb",
+		nil,
+		"",
+		nil,
+		ActorTemplateOptions{
+			DropAllCapabilities: true,
+			ImageVolumes: []*v1alpha1.ImageVolume{{
+				Name:      "tools",
+				Image:     toolsImg,
+				MountPath: "/opt/tools",
+			}},
+		},
+	)
+	caps := tmpl.GetContainers()[0].GetSecurityContext().GetCapabilities()
+	if !slices.Equal(caps.GetDrop(), []string{"ALL"}) || len(caps.GetAdd()) != 0 {
+		t.Errorf("capabilities = %+v, want Drop:[ALL] and empty Add", caps)
+	}
+	var foundMount, foundVol bool
+	for _, m := range tmpl.GetContainers()[0].GetVolumeMounts() {
+		if m.GetName() == "tools" && m.GetMountPath() == "/opt/tools" {
+			foundMount = true
+		}
+	}
+	for _, v := range tmpl.GetVolumes() {
+		if v.GetName() == "tools" && v.GetImage().GetReference() == toolsImg {
+			foundVol = true
+		}
+	}
+	if !foundMount || !foundVol {
+		t.Errorf("expected image volume tools at /opt/tools, mounts=%v volumes=%v",
+			tmpl.GetContainers()[0].GetVolumeMounts(), tmpl.GetVolumes())
+	}
+}
+
+func TestClient_UpdateActorEgressPolicy(t *testing.T) {
+	rules := []*ateapipb.EgressRule{{Https: &ateapipb.HttpsRule{Hostnames: []string{"api.example.com"}}}}
+
+	t.Run("updates existing with uid and version and retries Aborted", func(t *testing.T) {
+		mock := &mockControlClient{
+			getPolicyResp: &ateapipb.EgressPolicy{
+				Metadata: &ateapipb.ResourceMetadata{
+					Atespace: "default",
+					Name:     "default",
+					Uid:      "policy-uid-1",
+					Version:  3,
+				},
+			},
+			updatePolicyErrs: []error{
+				status.Error(codes.Aborted, "version mismatch"),
+				nil,
+			},
+		}
+		c := &Client{control: mock}
+		if err := c.UpdateActorEgressPolicy(t.Context(), "default", "task-1", rules); err != nil {
+			t.Fatalf("UpdateActorEgressPolicy: %v", err)
+		}
+		if mock.getPolicyCalls != 2 || mock.updatePolicyCalls != 2 {
+			t.Fatalf("calls get=%d update=%d, want 2/2", mock.getPolicyCalls, mock.updatePolicyCalls)
+		}
+		last := mock.updatedPolicies[len(mock.updatedPolicies)-1]
+		if got := last.GetEgressPolicy().GetMetadata(); got.GetUid() != "policy-uid-1" || got.GetVersion() != 3 {
+			t.Errorf("updated metadata = %+v, want uid=policy-uid-1 version=3", got)
+		}
+	})
+
+	t.Run("creates policy on NotFound and retries concurrent AlreadyExists", func(t *testing.T) {
+		mock := &mockControlClient{
+			getPolicyErrs: []error{
+				status.Error(codes.NotFound, "missing"),
+				nil,
+			},
+			getPolicyResp: &ateapipb.EgressPolicy{
+				Metadata: &ateapipb.ResourceMetadata{
+					Atespace: "default",
+					Name:     "default",
+					Uid:      "policy-uid-2",
+					Version:  1,
+				},
+			},
+			createPolicyErrs: []error{
+				status.Error(codes.AlreadyExists, "created concurrently"),
+			},
+		}
+		c := &Client{control: mock}
+		if err := c.UpdateActorEgressPolicy(t.Context(), "default", "task-2", rules); err != nil {
+			t.Fatalf("UpdateActorEgressPolicy: %v", err)
+		}
+		if mock.createPolicyCalls != 1 || mock.updatePolicyCalls != 1 {
+			t.Fatalf("calls create=%d update=%d, want 1/1", mock.createPolicyCalls, mock.updatePolicyCalls)
+		}
+	})
 }

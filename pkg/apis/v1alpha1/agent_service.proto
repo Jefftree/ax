@@ -19,7 +19,10 @@ package ax.v1alpha1;
 import "google/protobuf/empty.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
+import "pkg/apis/v1alpha1/common.proto";
 import "pkg/apis/v1alpha1/gateway.proto";
+import "pkg/apis/v1alpha1/task.proto";
+import "pkg/apis/v1alpha1/workspace.proto";
 
 option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
 
@@ -260,6 +263,21 @@ message CreateSessionRequest {
   //
   // +k8s:optional
   GatewayRef gateway = 4;
+  // Optional Workspace attached to the session's backing Task, in the
+  // session's atespace. Mounted at /workspace (or workspace.path) before the
+  // agent starts.
+  //
+  // +k8s:optional
+  WorkspaceRef workspace = 5;
+  // Optional compute profile override for the session's backing Task. When
+  // profile.image is omitted and ate_template is unset, the server's
+  // configured uniharness image is used.
+  //
+  // +k8s:optional
+  Profile profile = 6;
+  // Optional non-secret environment variables merged into the session's
+  // backing Task. Must not overwrite the agent's reserved API key variable.
+  repeated EnvVar env = 7;
 }
 
 message SendRequest {

@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/store"
@@ -107,10 +108,50 @@ func (s *Server) saveGateway(ctx context.Context, gw *v1alpha1.Gateway, create b
 	}
 	gw.Metadata = defaultMetadata(gw.Metadata, existing.GetMetadata())
 
+	// Save the Gateway first so a partial actor fan-out failure never leaves
+	// the stored Gateway stale relative to already-updated or newly created tasks.
 	if err := s.store.SaveGateway(ctx, gw); err != nil {
 		return nil, status.Errorf(codes.Internal, "saving gateway: %v", err)
 	}
+	if !create {
+		if err := s.fanOutGatewayEgress(ctx, atespace, gwName, gw); err != nil {
+			return nil, err
+		}
+	}
 	return gw, nil
+}
+
+// fanOutGatewayEgress propagates updated Gateway egress rules live to every
+// bound task's Substrate actor via UpdateActorEgressPolicy. Actors removed or
+// deleting outside AX are skipped with a warning so orphaned records do not
+// block policy updates or revocations for live tasks.
+func (s *Server) fanOutGatewayEgress(ctx context.Context, atespace, gwName string, gw *v1alpha1.Gateway) error {
+	taskNames, err := s.listTaskNamesByGateway(ctx, atespace, gwName)
+	if err != nil {
+		return err
+	}
+	rules := gw.GetSpec().GetEgress()
+	var firstErr error
+	for _, taskName := range taskNames {
+		if err := s.substrate.UpdateActorEgressPolicy(ctx, atespace, taskName, rules); err != nil {
+			switch status.Code(err) {
+			case codes.NotFound, codes.FailedPrecondition:
+				slog.Warn("skipping gateway egress update for task with missing actor",
+					"atespace", atespace, "gateway", gwName, "task", taskName, "error", err)
+				continue
+			case codes.InvalidArgument:
+				return status.Errorf(codes.InvalidArgument, "updating egress policy for task %q: %v", taskName, err)
+			default:
+				mapped := substrateError(err, "updating egress policy for task "+taskName)
+				slog.Warn("failed to propagate gateway egress update to actor",
+					"atespace", atespace, "gateway", gwName, "task", taskName, "error", err)
+				if firstErr == nil {
+					firstErr = mapped
+				}
+			}
+		}
+	}
+	return firstErr
 }
 
 func (s *Server) DeleteGateway(ctx context.Context, req *v1alpha1.DeleteGatewayRequest) (*emptypb.Empty, error) {

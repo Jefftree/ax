@@ -17,6 +17,7 @@ package defaultagent
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -287,6 +288,206 @@ func TestUniharnessServer_Agents(t *testing.T) {
 
 	if _, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Agent: "unknown"}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CreateSession(agent=unknown) = %v, want InvalidArgument", err)
+	}
+}
+
+func TestUniharnessServer_CreateSessionExtensions(t *testing.T) {
+	const defaultImg = "localhost:5001/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	const customImg = "localhost:5001/custom@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const toolsImg = "localhost:5001/tools@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{Image: defaultImg})
+	defer srv.Close()
+	ctx := context.Background()
+
+	// Merges workspace, profile (defaulting image to s.image), and extra env.
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+		Agent:     "claude",
+		Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
+		Workspace: &v1alpha1.WorkspaceRef{Name: "persona-ws", Path: "/src"},
+		Profile: &v1alpha1.Profile{
+			Resources: &v1alpha1.ResourcesSpec{
+				Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "4Gi"},
+			},
+			Security: &v1alpha1.ProfileSecurity{DropAllCapabilities: true},
+			ImageVolumes: []*v1alpha1.ImageVolume{{
+				Name:      "tools",
+				Image:     toolsImg,
+				MountPath: "/opt/tools",
+			}},
+		},
+		Env: []*v1alpha1.EnvVar{
+			{Name: "FOO", Value: "bar"},
+			{Name: "PATH_EXTRA", Value: "/opt/tools/bin"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	task := tasks.tasks["default/"+SessionTaskName(sess.GetId())]
+	if task == nil {
+		t.Fatalf("expected backing task to be created")
+	}
+	if got := task.GetSpec().GetWorkspace(); got.GetName() != "persona-ws" || got.GetPath() != "/src" {
+		t.Errorf("workspace = %+v, want persona-ws at /src", got)
+	}
+	if got := task.GetSpec().GetProfile(); got.GetImage() != defaultImg ||
+		got.GetResources().GetLimits().GetCpu() != "2" ||
+		got.GetResources().GetLimits().GetMemory() != "4Gi" ||
+		!got.GetSecurity().GetDropAllCapabilities() ||
+		len(got.GetImageVolumes()) != 1 || got.GetImageVolumes()[0].GetMountPath() != "/opt/tools" {
+		t.Errorf("merged profile = %+v, unexpected", got)
+	}
+	envMap := make(map[string]string)
+	for _, ev := range task.GetSpec().GetEnv() {
+		envMap[ev.GetName()] = ev.GetValue()
+	}
+	if envMap["ANTHROPIC_API_KEY"] != "placeholder" || envMap["FOO"] != "bar" || envMap["PATH_EXTRA"] != "/opt/tools/bin" {
+		t.Errorf("env = %v, want ANTHROPIC_API_KEY placeholder plus FOO and PATH_EXTRA", envMap)
+	}
+	cmds := strings.Join(task.GetSpec().GetCommands(), " ")
+	if !strings.Contains(cmds, "-allow-bypass") || !strings.Contains(cmds, "-workdir /src") || !strings.Contains(cmds, "-config-dir /src/.uniharness") {
+		t.Errorf("commands = %q, want -allow-bypass, -workdir /src and -config-dir /src/.uniharness", cmds)
+	}
+
+	// Explicit profile.image overrides default s.image.
+	sess2, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+		Gateway: &v1alpha1.GatewayRef{Name: "gw"},
+		Profile: &v1alpha1.Profile{Image: customImg},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(custom image): %v", err)
+	}
+	if got := tasks.tasks["default/"+SessionTaskName(sess2.GetId())].GetSpec().GetProfile().GetImage(); got != customImg {
+		t.Errorf("custom profile.image = %q, want %q", got, customImg)
+	}
+
+	// Reject invalid workspace, profile, and env inputs without leaving stored sessions.
+	badReqs := []struct {
+		name string
+		req  *v1alpha1.CreateSessionRequest
+	}{
+		{
+			name: "empty workspace name",
+			req:  &v1alpha1.CreateSessionRequest{Workspace: &v1alpha1.WorkspaceRef{}},
+		},
+		{
+			name: "relative workspace path",
+			req:  &v1alpha1.CreateSessionRequest{Workspace: &v1alpha1.WorkspaceRef{Name: "ws", Path: "rel/path"}},
+		},
+		{
+			name: "empty env name",
+			req:  &v1alpha1.CreateSessionRequest{Env: []*v1alpha1.EnvVar{{Name: "", Value: "x"}}},
+		},
+		{
+			name: "reserved credential env var",
+			req:  &v1alpha1.CreateSessionRequest{Agent: "agy", Env: []*v1alpha1.EnvVar{{Name: "GEMINI_API_KEY", Value: "secret"}}},
+		},
+		{
+			name: "duplicate env var",
+			req: &v1alpha1.CreateSessionRequest{Env: []*v1alpha1.EnvVar{
+				{Name: "DUP", Value: "1"},
+				{Name: "DUP", Value: "2"},
+			}},
+		},
+		{
+			name: "invalid image volume digest",
+			req: &v1alpha1.CreateSessionRequest{Profile: &v1alpha1.Profile{
+				ImageVolumes: []*v1alpha1.ImageVolume{{Name: "tools", Image: "ghcr.io/org/tools:latest", MountPath: "/opt/tools"}},
+			}},
+		},
+		{
+			name: "invalid cpu limit",
+			req: &v1alpha1.CreateSessionRequest{Profile: &v1alpha1.Profile{
+				Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "0"}},
+			}},
+		},
+	}
+	for _, tc := range badReqs {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.req.SessionId = "550e8400-e29b-41d4-a716-446655440099"
+			if _, err := srv.CreateSession(ctx, tc.req); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("CreateSession(%s) = %v, want InvalidArgument", tc.name, err)
+			}
+			if _, err := st.GetSession(ctx, "default", tc.req.SessionId); err == nil {
+				t.Errorf("CreateSession(%s) left orphan session in store", tc.name)
+			}
+		})
+	}
+}
+
+func TestUniharnessServer_NonDefaultAtespace(t *testing.T) {
+	addr := startTestUniharness(t)
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:        "localhost:5001/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		PollInterval: 20 * time.Millisecond,
+		DialActor: func(_ context.Context, _, _ string) (v1alpha1.AgentServiceClient, func(), error) {
+			conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				return nil, nil, err
+			}
+			return v1alpha1.NewAgentServiceClient(conn), func() { _ = conn.Close() }, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := context.Background()
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+		Atespace: "team-a",
+		Gateway:  &v1alpha1.GatewayRef{Name: "gw"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if sess.GetAtespace() != "team-a" {
+		t.Fatalf("session atespace = %q, want team-a", sess.GetAtespace())
+	}
+
+	sent, err := srv.Send(ctx, &v1alpha1.SendRequest{
+		Atespace:  "team-a",
+		SessionId: sess.GetId(),
+		Input:     &v1alpha1.InputEvent{Text: "hello team"},
+	})
+	if err != nil {
+		t.Fatalf("Send in non-default atespace: %v", err)
+	}
+	if sent.GetAtespace() != "team-a" {
+		t.Errorf("Send returned atespace = %q, want team-a", sent.GetAtespace())
+	}
+
+	taskKey := "team-a/" + SessionTaskName(sess.GetId())
+	waitFor(t, 5*time.Second, func() bool {
+		tasks.mu.Lock()
+		defer tasks.mu.Unlock()
+		return tasks.suspended[taskKey] >= 1
+	}, "team-a task to suspend after idle")
+
+	events, err := st.ListSessionEvents(ctx, "team-a", sess.GetId(), 0)
+	if err != nil {
+		t.Fatalf("ListSessionEvents: %v", err)
+	}
+	var sawOutput bool
+	for _, ev := range events {
+		if ev.GetOutput().GetText() == "echo:hello team" {
+			sawOutput = true
+		}
+	}
+	if !sawOutput {
+		t.Fatalf("expected persisted output in team-a, got %v", events)
+	}
+	got, err := srv.GetSession(ctx, &v1alpha1.GetSessionRequest{Atespace: "team-a", SessionId: sess.GetId()})
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if got.GetAtespace() != "team-a" {
+		t.Errorf("GetSession atespace = %q, want team-a", got.GetAtespace())
+	}
+	if _, err := srv.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{Atespace: "team-a", SessionId: sess.GetId()}); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
 	}
 }
 

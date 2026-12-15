@@ -25,7 +25,13 @@ spec:
       limits:
         cpu: "2"
         memory: "4Gi"
-    # Or use an existing Substrate ActorTemplate directly (mutually exclusive with image and resources):
+    security:
+      dropAllCapabilities: true   # optional; drops all Linux capabilities in the sandbox
+    imageVolumes:                 # optional; read-only digest-pinned OCI images mounted into the sandbox
+      - name: cli-tools
+        image: "ghcr.io/my-org/cli-tools@sha256:..."
+        mountPath: "/opt/tools"
+    # Or use an existing Substrate ActorTemplate directly (mutually exclusive with image, resources, security, and imageVolumes):
     # ateTemplate:
     #   name: "base-tmpl"
     #   atespace: "shared"   # optional; defaults to the task's atespace
@@ -88,7 +94,7 @@ To work on content from several sources, put it all in one `Workspace`, for exam
 
 A task binds at most one `Gateway` through `spec.gateway`, for example `gateway: {name: review-bot-gw}`, and can reach only the external hosts that gateway's rules allow. A task with no `gateway` has no external network access. Workspace setup runs in the task's sandbox, so the same rules apply to it: allow the hosts that the workspace's `spec.setup` reaches, such as its Git repositories.
 
-A task gets a copy of the gateway's rules when it is created. Editing the `Gateway` afterwards does not change tasks that already exist; create a new task to pick up the new rules. The bound `Gateway` must already exist in the task's atespace, so list it before the `Task` that binds it, and it cannot be deleted while a task binds it.
+A task gets its gateway's rules when it is created, and updating the `Gateway` propagates the new rules live to all bound tasks' Substrate actors. The bound `Gateway` must already exist in the task's atespace, so list it before the `Task` that binds it, and it cannot be deleted while a task binds it.
 
 If Agent Substrate refuses one of the rules, `ax apply` fails and the task is not created.
 
@@ -134,7 +140,13 @@ spec:
       limits:
         cpu: "2"
         memory: "4Gi"
-    # Or use an existing Substrate ActorTemplate directly (mutually exclusive with image and resources):
+    security:
+      dropAllCapabilities: true   # optional; drops all Linux capabilities in the sandbox
+    imageVolumes:                 # optional; read-only digest-pinned OCI images mounted into the sandbox
+      - name: cli-tools
+        image: "ghcr.io/my-org/cli-tools@sha256:..."
+        mountPath: "/opt/tools"
+    # Or use an existing Substrate ActorTemplate directly (mutually exclusive with image, resources, security, and imageVolumes):
     # ateTemplate:
     #   name: "base-tmpl"
     #   atespace: "shared"   # optional; defaults to the workspace's atespace

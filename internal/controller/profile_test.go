@@ -235,3 +235,100 @@ func hasImageVolume(vols []*ateapipb.Volume, ref string) bool {
 	}
 	return false
 }
+
+func TestResolveProfileTemplate_SecurityAndImageVolumes(t *testing.T) {
+	const runner = "ghcr.io/google/ax/ax-runner-volume@sha256:r1"
+	const img = "ghcr.io/org/agent@sha256:aaa"
+	const volA = "ghcr.io/org/tools-a@sha256:111"
+	const volB = "ghcr.io/org/tools-b@sha256:222"
+
+	_, baseName, baseTmpl, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{Image: img}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, falseSecName, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{
+		Image:    img,
+		Security: &v1alpha1.ProfileSecurity{DropAllCapabilities: false},
+	}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseName != falseSecName {
+		t.Errorf("drop_all_capabilities=false hash (%q) != default hash (%q)", falseSecName, baseName)
+	}
+	if caps := baseTmpl.GetContainers()[0].GetSecurityContext().GetCapabilities(); len(caps.GetDrop()) != 0 || len(caps.GetAdd()) == 0 {
+		t.Errorf("default capabilities = %+v, want default Add set and empty Drop", caps)
+	}
+
+	// drop_all_capabilities=true produces Drop:["ALL"] and a distinct template hash.
+	_, dropName, dropTmpl, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{
+		Image:    img,
+		Security: &v1alpha1.ProfileSecurity{DropAllCapabilities: true},
+	}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropName == baseName {
+		t.Errorf("expected distinct template name when drop_all_capabilities is true, got %q", dropName)
+	}
+	caps := dropTmpl.GetContainers()[0].GetSecurityContext().GetCapabilities()
+	if len(caps.GetAdd()) != 0 || len(caps.GetDrop()) != 1 || caps.GetDrop()[0] != "ALL" {
+		t.Errorf("drop-all capabilities = %+v, want Drop:[ALL] and empty Add", caps)
+	}
+
+	// image_volumes are mounted read-only via ImageVolumeSource and hashed
+	// independently of input slice order.
+	_, ivName1, ivTmpl1, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{
+		Image: img,
+		ImageVolumes: []*v1alpha1.ImageVolume{
+			{Name: "tools-b", Image: volB, MountPath: "/opt/b"},
+			{Name: "tools-a", Image: volA, MountPath: "/opt/a"},
+		},
+	}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ivName2, _, err := controller.ResolveProfileTemplate("default", &v1alpha1.Profile{
+		Image: img,
+		ImageVolumes: []*v1alpha1.ImageVolume{
+			{Name: "tools-a", Image: volA, MountPath: "/opt/a"},
+			{Name: "tools-b", Image: volB, MountPath: "/opt/b"},
+		},
+	}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ivName1 != ivName2 {
+		t.Errorf("reordered image_volumes produced different template names: %q vs %q", ivName1, ivName2)
+	}
+	if ivName1 == baseName {
+		t.Errorf("expected distinct template name when image_volumes are set, got %q", ivName1)
+	}
+	if !hasImageVolume(ivTmpl1.GetVolumes(), volA) || !hasImageVolume(ivTmpl1.GetVolumes(), volB) {
+		t.Errorf("expected both image volumes in template, got %v", ivTmpl1.GetVolumes())
+	}
+	mounts := ivTmpl1.GetContainers()[0].GetVolumeMounts()
+	var foundA, foundB bool
+	for _, m := range mounts {
+		if m.GetName() == "tools-a" && m.GetMountPath() == "/opt/a" {
+			foundA = true
+		}
+		if m.GetName() == "tools-b" && m.GetMountPath() == "/opt/b" {
+			foundB = true
+		}
+	}
+	if !foundA || !foundB {
+		t.Errorf("expected /opt/a and /opt/b mounts, got %v", mounts)
+	}
+
+	// EffectiveProfile treats Security and ImageVolumes as non-empty profiles.
+	wsProfile := &v1alpha1.Profile{Image: "ws/img@sha256:ws"}
+	gotSec := controller.EffectiveProfile(wsProfile, &v1alpha1.Profile{Security: &v1alpha1.ProfileSecurity{DropAllCapabilities: true}})
+	if gotSec.GetImage() != "" || !gotSec.GetSecurity().GetDropAllCapabilities() {
+		t.Errorf("EffectiveProfile(ws, security-only) = %+v, want task profile as-is", gotSec)
+	}
+	gotIV := controller.EffectiveProfile(wsProfile, &v1alpha1.Profile{ImageVolumes: []*v1alpha1.ImageVolume{{Name: "tools-a", Image: volA, MountPath: "/opt/a"}}})
+	if gotIV.GetImage() != "" || len(gotIV.GetImageVolumes()) != 1 {
+		t.Errorf("EffectiveProfile(ws, image-volumes-only) = %+v, want task profile as-is", gotIV)
+	}
+}

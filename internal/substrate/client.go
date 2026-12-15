@@ -290,6 +290,16 @@ const (
 	DefaultMemoryBytes int64 = 512 << 20
 )
 
+// ActorTemplateOptions customizes AX-managed ActorTemplates beyond the defaults.
+type ActorTemplateOptions struct {
+	// DropAllCapabilities replaces the default container capabilities with
+	// Capabilities{Drop: ["ALL"]}.
+	DropAllCapabilities bool
+	// ImageVolumes mounts additional digest-pinned OCI images read-only inside
+	// the sandbox container via Substrate ImageVolumeSource.
+	ImageVolumes []*v1alpha1.ImageVolume
+}
+
 // BuildActorTemplate constructs a Substrate ActorTemplate based on the standard ate-env specification.
 // Its container runs ax-runner from runnerVolumeImage, a digest-pinned runner volume image
 // (Dockerfile.runner-volume) mounted read-only at v1alpha1.RunnerMountPath, so image needs no
@@ -300,6 +310,12 @@ const (
 // the PerTemplateSnapshotLocation preview feature gate enabled. Leaving snapshotsBucket empty uses
 // Substrate's cluster-wide snapshot storage location.
 func BuildActorTemplate(atespace, name, image, runnerVolumeImage string, envMap map[string]string, snapshotsBucket string, resources *ateapipb.ResourceRequirements) *ateapipb.ActorTemplate {
+	return BuildActorTemplateWithOptions(atespace, name, image, runnerVolumeImage, envMap, snapshotsBucket, resources, ActorTemplateOptions{})
+}
+
+// BuildActorTemplateWithOptions constructs an ActorTemplate with optional
+// container capability restrictions and additional read-only OCI image volumes.
+func BuildActorTemplateWithOptions(atespace, name, image, runnerVolumeImage string, envMap map[string]string, snapshotsBucket string, resources *ateapipb.ResourceRequirements, opts ActorTemplateOptions) *ateapipb.ActorTemplate {
 	if atespace == "" {
 		atespace = v1alpha1.DefaultAtespace
 	}
@@ -330,6 +346,58 @@ func BuildActorTemplate(atespace, name, image, runnerVolumeImage string, envMap 
 	}
 	trustBundleDir, trustBundleFile := path.Split(v1alpha1.EgressTrustBundlePath)
 
+	caps := &ateapipb.Capabilities{
+		Add: []string{"SETUID", "SETGID", "CHOWN"},
+	}
+	if opts.DropAllCapabilities {
+		caps = &ateapipb.Capabilities{
+			Drop: []string{"ALL"},
+		}
+	}
+
+	volumeMounts := []*ateapipb.VolumeMount{{
+		Name:      "workspace",
+		MountPath: "/workspace",
+	}, {
+		Name:      "egress-trust-bundle",
+		MountPath: path.Clean(trustBundleDir),
+	}, {
+		Name:      RunnerVolumeName,
+		MountPath: v1alpha1.RunnerMountPath,
+	}}
+	volumes := []*ateapipb.Volume{{
+		Name:       "workspace",
+		DurableDir: &ateapipb.DurableDirVolumeSource{},
+	}, {
+		// Mounted for every task, with or without a gateway, so that TLS
+		// verifies whether or not something on the way out intercepts it.
+		Name: "egress-trust-bundle",
+		SystemInfo: &ateapipb.SystemInfoVolumeSource{
+			DataSources: []*ateapipb.SystemInfoDataSource{{
+				TrustBundle: &ateapipb.TrustBundleDataSource{
+					Names: []string{"egress-mitm.ate.dev", "system-roots.ate.dev"},
+					Path:  trustBundleFile,
+				},
+			}},
+		},
+	}, {
+		Name:  RunnerVolumeName,
+		Image: &ateapipb.ImageVolumeSource{Reference: runnerVolumeImage},
+	}}
+	for _, iv := range opts.ImageVolumes {
+		if iv == nil || iv.GetName() == "" || iv.GetImage() == "" || iv.GetMountPath() == "" {
+			continue
+		}
+		volumeMounts = append(volumeMounts, &ateapipb.VolumeMount{
+			Name:      iv.GetName(),
+			MountPath: iv.GetMountPath(),
+		})
+		volumes = append(volumes, &ateapipb.Volume{
+			Name:  iv.GetName(),
+			Image: &ateapipb.ImageVolumeSource{Reference: iv.GetImage()},
+		})
+	}
+
 	return &ateapipb.ActorTemplate{
 		Metadata: &ateapipb.ResourceMetadata{
 			Name:     name,
@@ -347,40 +415,11 @@ func BuildActorTemplate(atespace, name, image, runnerVolumeImage string, envMap 
 				},
 			},
 			SecurityContext: &ateapipb.SecurityContext{
-				Capabilities: &ateapipb.Capabilities{
-					Add: []string{"SETUID", "SETGID", "CHOWN"},
-				},
+				Capabilities: caps,
 			},
-			VolumeMounts: []*ateapipb.VolumeMount{{
-				Name:      "workspace",
-				MountPath: "/workspace",
-			}, {
-				Name:      "egress-trust-bundle",
-				MountPath: path.Clean(trustBundleDir),
-			}, {
-				Name:      RunnerVolumeName,
-				MountPath: v1alpha1.RunnerMountPath,
-			}},
+			VolumeMounts: volumeMounts,
 		}},
-		Volumes: []*ateapipb.Volume{{
-			Name:       "workspace",
-			DurableDir: &ateapipb.DurableDirVolumeSource{},
-		}, {
-			// Mounted for every task, with or without a gateway, so that TLS
-			// verifies whether or not something on the way out intercepts it.
-			Name: "egress-trust-bundle",
-			SystemInfo: &ateapipb.SystemInfoVolumeSource{
-				DataSources: []*ateapipb.SystemInfoDataSource{{
-					TrustBundle: &ateapipb.TrustBundleDataSource{
-						Names: []string{"egress-mitm.ate.dev", "system-roots.ate.dev"},
-						Path:  trustBundleFile,
-					},
-				}},
-			},
-		}, {
-			Name:  RunnerVolumeName,
-			Image: &ateapipb.ImageVolumeSource{Reference: runnerVolumeImage},
-		}},
+		Volumes:        volumes,
 		SnapshotConfig: snapCfg,
 		Resources: &ateapipb.ResourceRequirements{
 			Limits: &ateapipb.Resources{
@@ -688,6 +727,56 @@ func (c *Client) EnsureActorEgressPolicy(ctx context.Context, atespace, actorNam
 	}, codes.Aborted)
 	if err != nil && status.Code(err) != codes.AlreadyExists {
 		return fmt.Errorf("creating egress policy of actor %s/%s: %w", atespace, actorName, err)
+	}
+	return nil
+}
+
+// UpdateActorEgressPolicy replaces the actor's egress policy rules in place,
+// reading the existing UID and version preconditions and retrying on version
+// conflicts (codes.Aborted) and transient failures. If the actor has no egress
+// policy yet, it creates one with rules.
+func (c *Client) UpdateActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []*ateapipb.EgressRule) error {
+	actorRef := &ateapipb.ObjectRef{Atespace: atespace, Name: actorName}
+	err := retryOnCodes(ctx, func() error {
+		existing, err := c.control.GetActorEgressPolicy(ctx, &ateapipb.GetActorEgressPolicyRequest{
+			Actor: actorRef,
+			Name:  egressPolicyName,
+		})
+		if status.Code(err) == codes.NotFound {
+			_, createErr := c.control.CreateActorEgressPolicy(ctx, &ateapipb.CreateActorEgressPolicyRequest{
+				Actor: actorRef,
+				EgressPolicy: &ateapipb.EgressPolicy{
+					Metadata: &ateapipb.ResourceMetadata{
+						Atespace: atespace,
+						Name:     egressPolicyName,
+					},
+					Rules: rules,
+				},
+			})
+			if status.Code(createErr) == codes.AlreadyExists {
+				return status.Error(codes.Aborted, "egress policy created concurrently; retry update")
+			}
+			return createErr
+		}
+		if err != nil {
+			return err
+		}
+		_, err = c.control.UpdateActorEgressPolicy(ctx, &ateapipb.UpdateActorEgressPolicyRequest{
+			Actor: actorRef,
+			EgressPolicy: &ateapipb.EgressPolicy{
+				Metadata: &ateapipb.ResourceMetadata{
+					Atespace: atespace,
+					Name:     egressPolicyName,
+					Uid:      existing.GetMetadata().GetUid(),
+					Version:  existing.GetMetadata().GetVersion(),
+				},
+				Rules: rules,
+			},
+		})
+		return err
+	}, codes.Unavailable, codes.Aborted)
+	if err != nil {
+		return fmt.Errorf("updating egress policy of actor %s/%s: %w", atespace, actorName, err)
 	}
 	return nil
 }

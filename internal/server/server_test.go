@@ -934,6 +934,87 @@ func TestServer_CreateAndUpdateGateway(t *testing.T) {
 	}
 }
 
+// UpdateGateway persists the updated Gateway and fans out the new egress rules
+// live to every bound task's actor. Missing actors are skipped, and a partial
+// fan-out failure still leaves the stored Gateway updated for retries.
+func TestServer_UpdateGatewayFanOut(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(mem, newTestTaskManager(sub))
+
+	gw := func(host string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{host}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gw("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	for _, taskName := range []string{"task-1", "task-2"} {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: taskName},
+			Spec: &v1alpha1.TaskSpec{
+				Profile: &v1alpha1.Profile{Image: "alpine"},
+				Gateway: &v1alpha1.GatewayRef{Name: "gw"},
+			},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", taskName, err)
+		}
+	}
+
+	// Updating the gateway updates both bound actors in place.
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gw("b.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	for _, taskName := range []string{"task-1", "task-2"} {
+		pol, ok := sub.EgressPolicy("default", taskName)
+		if !ok {
+			t.Fatalf("missing egress policy for %s", taskName)
+		}
+		if got := pol.GetRules()[0].GetHttps().GetHostnames()[0]; got != "b.example.com" {
+			t.Errorf("%s egress hostname = %q, want b.example.com", taskName, got)
+		}
+	}
+
+	// Removing task-1's actor outside AX must not block updating task-2.
+	if err := sub.Client().DeleteActor(ctx, "default", "task-1"); err != nil {
+		t.Fatalf("DeleteActor: %v", err)
+	}
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gw("c.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway with orphaned task: %v", err)
+	}
+	if pol, _ := sub.EgressPolicy("default", "task-2"); pol.GetRules()[0].GetHttps().GetHostnames()[0] != "c.example.com" {
+		t.Errorf("task-2 egress hostname = %v, want c.example.com", pol.GetRules())
+	}
+
+	// A transient fan-out failure saves the new Gateway in the store first so
+	// callers see the desired state and can retry idempotently.
+	sub.SetErrors(substratetest.Errors{UpdateEgressPolicy: status.Error(codes.Unavailable, "transient")})
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gw("d.example.com")}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("UpdateGateway on transient error = %v, want Unavailable", err)
+	}
+	stored, err := srv.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Name: "gw"})
+	if err != nil {
+		t.Fatalf("GetGateway: %v", err)
+	}
+	if got := stored.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0]; got != "d.example.com" {
+		t.Errorf("stored gateway hostname after fan-out failure = %q, want d.example.com", got)
+	}
+
+	// Retrying once Substrate recovers converges task-2 to d.example.com.
+	sub.SetErrors(substratetest.Errors{})
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gw("d.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway retry: %v", err)
+	}
+	if pol, _ := sub.EgressPolicy("default", "task-2"); pol.GetRules()[0].GetHttps().GetHostnames()[0] != "d.example.com" {
+		t.Errorf("task-2 egress hostname after retry = %v, want d.example.com", pol.GetRules())
+	}
+}
+
 func TestServer_DirectTaskManagerLifecycle(t *testing.T) {
 	sub := substratetest.NewServer(t)
 	srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))

@@ -48,6 +48,12 @@ func fullTask() *v1alpha1.Task {
 				Resources: &v1alpha1.ResourcesSpec{
 					Limits: &v1alpha1.ResourceList{Cpu: "500m", Memory: "1Gi"},
 				},
+				Security: &v1alpha1.ProfileSecurity{DropAllCapabilities: true},
+				ImageVolumes: []*v1alpha1.ImageVolume{{
+					Name:      "tools",
+					Image:     "example.com/tools@sha256:cafebabe",
+					MountPath: "/opt/tools",
+				}},
 			},
 			Commands:  []string{"sh", "-c", "true"},
 			Env:       []*v1alpha1.EnvVar{{Name: "A", Value: "1"}},
@@ -106,6 +112,9 @@ func TestTask_YAMLFieldNames(t *testing.T) {
 		"actorUid: actor-uid-1",
 		"ateTemplate:",
 		"resolvedArgv:",
+		"dropAllCapabilities: true",
+		"imageVolumes:",
+		"mountPath: /opt/tools",
 	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("yaml missing %s:\n%s", want, out)

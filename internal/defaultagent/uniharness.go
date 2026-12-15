@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/metadata"
 	"github.com/google/ax/internal/model"
 	"github.com/google/ax/internal/store"
@@ -39,8 +41,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	gmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 const (
@@ -281,9 +285,6 @@ func sessionKey(atespace, id string) string {
 // CreateSession implements v1alpha1.AgentServiceServer. It creates the session
 // record and its backing Task (in Suspended state until the first Send).
 func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
-	if s.image == "" {
-		return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
-	}
 	agentName := req.GetAgent()
 	if agentName == "" {
 		agentName = defaultAgentName
@@ -298,6 +299,28 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	} else if err := uuid.Validate(id); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "session_id: must be a UUID, got %q", id)
 	}
+	if req.GetGateway() != nil && req.GetGateway().GetName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "gateway.name: required when gateway is set")
+	}
+	var wsRef *v1alpha1.WorkspaceRef
+	if req.GetWorkspace() != nil {
+		if req.GetWorkspace().GetName() == "" {
+			return nil, status.Error(codes.InvalidArgument, "workspace.name: required when workspace is set")
+		}
+		if p := req.GetWorkspace().GetPath(); p != "" && !strings.HasPrefix(p, "/") {
+			return nil, status.Errorf(codes.InvalidArgument, "workspace.path: must be an absolute path, got %q", p)
+		}
+		wsRef = proto.CloneOf(req.GetWorkspace())
+	}
+	taskProfile, err := buildSessionProfile(ctx, s.image, req.GetProfile())
+	if err != nil {
+		return nil, err
+	}
+	envVars, err := buildSessionEnv(profile.envVar, req.GetEnv())
+	if err != nil {
+		return nil, err
+	}
+
 	atespace := atespaceOrDefault(req.GetAtespace())
 	now := timestamppb.Now()
 	rec := &store.SessionRecord{Session: &v1alpha1.Session{
@@ -315,21 +338,22 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	}
 
 	taskName := SessionTaskName(id)
+	workdir := v1alpha1.DefaultWorkspacePath
+	if wsRef.GetPath() != "" {
+		workdir = wsRef.GetPath()
+	}
 	cmd := []string{
 		uniharnessBinary,
 		"uniharness",
 		"-addr", metadata.DefaultAgentServiceAddr,
 		"-agent", profile.name,
-		"-config-dir", "/workspace/.uniharness",
-		"-workdir", "/workspace",
+		"-allow-bypass",
+		"-config-dir", path.Join(workdir, ".uniharness"),
+		"-workdir", workdir,
 	}
 	var gwRef *v1alpha1.GatewayRef
 	if req.GetGateway() != nil {
-		if req.GetGateway().GetName() == "" {
-			_ = s.store.DeleteSession(context.WithoutCancel(ctx), atespace, id)
-			return nil, status.Error(codes.InvalidArgument, "gateway.name: required when gateway is set")
-		}
-		gwRef = req.GetGateway()
+		gwRef = proto.CloneOf(req.GetGateway())
 	} else {
 		if err := s.ensureDefaultGateway(ctx, atespace, profile); err != nil {
 			_ = s.store.DeleteSession(context.WithoutCancel(ctx), atespace, id)
@@ -345,16 +369,11 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 			Atespace: atespace,
 		},
 		Spec: &v1alpha1.TaskSpec{
-			Profile:  &v1alpha1.Profile{Image: s.image},
-			Commands: cmd,
-			Gateway:  gwRef,
-			Env: []*v1alpha1.EnvVar{
-				// The egress Gateway replaces the API key header with the real
-				// Secret outside the sandbox; the placeholder enables API-key
-				// auth in the harness without exposing credentials inside the
-				// sandbox.
-				{Name: profile.envVar, Value: "placeholder"},
-			},
+			Profile:   taskProfile,
+			Commands:  cmd,
+			Workspace: wsRef,
+			Gateway:   gwRef,
+			Env:       envVars,
 			SessionId: id,
 		},
 	}
@@ -363,6 +382,50 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		return nil, fmt.Errorf("creating task for session %s: %w", id, err)
 	}
 	return rec.Session, nil
+}
+
+func buildSessionProfile(ctx context.Context, defaultImage string, reqProfile *v1alpha1.Profile) (*v1alpha1.Profile, error) {
+	if reqProfile == nil {
+		if defaultImage == "" {
+			return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
+		}
+		return &v1alpha1.Profile{Image: defaultImage}, nil
+	}
+	merged := proto.CloneOf(reqProfile)
+	if merged.GetAteTemplate() == nil && merged.GetImage() == "" {
+		if defaultImage == "" {
+			return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
+		}
+		merged.Image = defaultImage
+	}
+	if errs := apivalidation.ValidateProfile(ctx, field.NewPath("profile"), merged); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
+	}
+	return merged, nil
+}
+
+func buildSessionEnv(reservedName string, extra []*v1alpha1.EnvVar) ([]*v1alpha1.EnvVar, error) {
+	// The egress Gateway replaces the API key header with the real Secret
+	// outside the sandbox; the placeholder enables API-key auth in the harness
+	// without exposing credentials inside the sandbox.
+	out := make([]*v1alpha1.EnvVar, 0, 1+len(extra))
+	out = append(out, &v1alpha1.EnvVar{Name: reservedName, Value: "placeholder"})
+	seen := make(map[string]bool, len(extra))
+	for _, ev := range extra {
+		envName := ev.GetName()
+		if envName == "" {
+			return nil, status.Error(codes.InvalidArgument, "env: name is required")
+		}
+		if envName == reservedName {
+			return nil, status.Errorf(codes.InvalidArgument, "env: %q is reserved for gateway credential injection", reservedName)
+		}
+		if seen[envName] {
+			return nil, status.Errorf(codes.InvalidArgument, "env: duplicate variable %q", envName)
+		}
+		seen[envName] = true
+		out = append(out, &v1alpha1.EnvVar{Name: envName, Value: ev.GetValue()})
+	}
+	return out, nil
 }
 
 func (s *UniharnessServer) ensureDefaultGateway(ctx context.Context, atespace string, profile agentProfile) error {
@@ -442,12 +505,14 @@ func (s *UniharnessServer) Send(ctx context.Context, req *v1alpha1.SendRequest) 
 	defer closeFn()
 
 	// Ensure the session exists inside uniharness (idempotent across restores).
-	if err := s.ensureRemoteSession(ctx, client, atespace, id); err != nil {
+	// The in-sandbox uniharness instance is already scoped to this session's
+	// actor by s.dial and serves only the default atespace.
+	if err := s.ensureRemoteSession(ctx, client, id); err != nil {
 		return nil, err
 	}
 
 	sess, err := client.Send(ctx, &v1alpha1.SendRequest{
-		Atespace:       atespace,
+		Atespace:       v1alpha1.DefaultAtespace,
 		SessionId:      id,
 		Input:          req.GetInput(),
 		PermissionMode: req.GetPermissionMode(),
@@ -455,6 +520,7 @@ func (s *UniharnessServer) Send(ctx context.Context, req *v1alpha1.SendRequest) 
 	if err != nil {
 		return nil, err
 	}
+	sess.Atespace = atespace
 
 	rec.Session.State = v1alpha1.SessionState_SESSION_STATE_RUNNING
 	rec.Session.UpdateTime = timestamppb.Now()
@@ -467,11 +533,11 @@ func (s *UniharnessServer) Send(ctx context.Context, req *v1alpha1.SendRequest) 
 	return sess, nil
 }
 
-func (s *UniharnessServer) ensureRemoteSession(ctx context.Context, client v1alpha1.AgentServiceClient, atespace, id string) error {
+func (s *UniharnessServer) ensureRemoteSession(ctx context.Context, client v1alpha1.AgentServiceClient, id string) error {
 	deadline := time.Now().Add(s.startupTimeout)
 	for {
 		_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
-			Atespace:  atespace,
+			Atespace:  v1alpha1.DefaultAtespace,
 			SessionId: id,
 		})
 		if err == nil || status.Code(err) == codes.AlreadyExists {
@@ -504,9 +570,10 @@ func (s *UniharnessServer) GetSession(ctx context.Context, req *v1alpha1.GetSess
 	}
 	if rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_RUNNING {
 		if client, closeFn, err := s.dial(ctx, atespace, SessionTaskName(id)); err == nil {
-			live, liveErr := client.GetSession(ctx, &v1alpha1.GetSessionRequest{Atespace: atespace, SessionId: id})
+			live, liveErr := client.GetSession(ctx, &v1alpha1.GetSessionRequest{Atespace: v1alpha1.DefaultAtespace, SessionId: id})
 			closeFn()
 			if liveErr == nil {
+				live.Atespace = atespace
 				return live, nil
 			}
 		}
@@ -584,7 +651,7 @@ func (s *UniharnessServer) Cancel(ctx context.Context, req *v1alpha1.CancelReque
 		return nil, err
 	}
 	defer closeFn()
-	return client.Cancel(ctx, &v1alpha1.CancelRequest{Atespace: atespace, SessionId: id})
+	return client.Cancel(ctx, &v1alpha1.CancelRequest{Atespace: v1alpha1.DefaultAtespace, SessionId: id})
 }
 
 // AnswerPermission implements v1alpha1.AgentServiceServer.
@@ -605,7 +672,13 @@ func (s *UniharnessServer) AnswerPermission(ctx context.Context, req *v1alpha1.A
 		return nil, err
 	}
 	defer closeFn()
-	return client.AnswerPermission(ctx, req)
+	return client.AnswerPermission(ctx, &v1alpha1.AnswerPermissionRequest{
+		Atespace:  v1alpha1.DefaultAtespace,
+		SessionId: id,
+		Id:        req.GetId(),
+		Decision:  req.GetDecision(),
+		Message:   req.GetMessage(),
+	})
 }
 
 // CompactSession implements v1alpha1.AgentServiceServer.
@@ -630,10 +703,10 @@ func (s *UniharnessServer) CompactSession(ctx context.Context, req *v1alpha1.Com
 		return nil, err
 	}
 	defer closeFn()
-	if err := s.ensureRemoteSession(ctx, client, atespace, id); err != nil {
+	if err := s.ensureRemoteSession(ctx, client, id); err != nil {
 		return nil, err
 	}
-	resp, err := client.CompactSession(ctx, &v1alpha1.CompactSessionRequest{Atespace: atespace, SessionId: id})
+	resp, err := client.CompactSession(ctx, &v1alpha1.CompactSessionRequest{Atespace: v1alpha1.DefaultAtespace, SessionId: id})
 	s.suspendTask(atespace, id)
 	return resp, err
 }
@@ -661,7 +734,7 @@ func (s *UniharnessServer) DeleteSession(ctx context.Context, req *v1alpha1.Dele
 	if rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_RUNNING {
 		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if client, closeFn, err := s.dial(notifyCtx, atespace, taskName); err == nil {
-			_, _ = client.DeleteSession(notifyCtx, &v1alpha1.DeleteSessionRequest{Atespace: atespace, SessionId: id})
+			_, _ = client.DeleteSession(notifyCtx, &v1alpha1.DeleteSessionRequest{Atespace: v1alpha1.DefaultAtespace, SessionId: id})
 			closeFn()
 		}
 		cancel()
@@ -733,7 +806,7 @@ func (s *UniharnessServer) watchSession(ctx context.Context, atespace, id string
 	defer closeFn()
 
 	stream, err := client.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{
-		Atespace:  atespace,
+		Atespace:  v1alpha1.DefaultAtespace,
 		SessionId: id,
 		SinceSeq:  since,
 	})
