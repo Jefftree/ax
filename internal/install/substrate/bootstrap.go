@@ -28,11 +28,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/ax/internal/install/executil"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"go.ate.dev/substrate/pkg/postgressetup"
+	"golang.org/x/sync/errgroup"
 	"gopkg.in/yaml.v3"
 )
 
@@ -153,6 +155,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if out == nil {
 		out = io.Discard
 	}
+	out = &syncWriter{w: out}
 	axNS := opts.AXNamespace
 	if axNS == "" {
 		axNS = v1alpha1.DefaultSystemNamespace
@@ -199,7 +202,9 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 		return err
 	}
 
-	// 2. PodCertificate controller & signer CA pools (Ed25519).
+	// 2. PodCertificate controller & signer CA pools (Ed25519). Apply the
+	// controller before static ate-system setup so it boots while SandboxConfig,
+	// PKI secrets, and ConfigMaps are reconciled.
 	for _, secretName := range []string{"service-dns-ca-pool", "pod-identity-ca-pool", "postgres-ca-pool"} {
 		if err := ensureCAPoolSecret(ctx, k, NamespacePodCert, secretName, KeyTypeED25519); err != nil {
 			return err
@@ -212,14 +217,10 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := k.apply(ctx, podcertYAML); err != nil {
 		return fmt.Errorf("applying podcertificate-controller: %w", err)
 	}
-	if err := k.rolloutStatus(ctx, NamespacePodCert, "deployment/podcertificate-controller", timeout); err != nil {
-		return err
-	}
-	if err := k.waitClusterTrustBundles(ctx, expectedTrustBundles, 90*time.Second); err != nil {
-		return err
-	}
 
-	// 3. SandboxConfig (gvisor-default).
+	// 3. Static setup (SandboxConfig, ate-system PKI pools, ate-api-server
+	// ConfigMaps/Secrets, and initial credential-provider policy) while
+	// podcertificate-controller boots; none depend on ClusterTrustBundles.
 	sandboxCfgYAML, err := embeddedManifests.ReadFile("manifests/03-sandboxconfig.yaml")
 	if err != nil {
 		return err
@@ -227,24 +228,6 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err := k.apply(ctx, sandboxCfgYAML); err != nil {
 		return fmt.Errorf("applying SandboxConfig: %w", err)
 	}
-
-	// 4. Bundled mTLS PostgreSQL + schema/role initialization.
-	fmt.Fprintf(out, "==> Starting Substrate PostgreSQL and initializing mTLS roles...\n")
-	pgYAML, err := embeddedManifests.ReadFile("manifests/04-postgres.yaml")
-	if err != nil {
-		return err
-	}
-	if err := k.apply(ctx, pgYAML); err != nil {
-		return fmt.Errorf("applying Substrate PostgreSQL: %w", err)
-	}
-	if err := k.rolloutStatus(ctx, NamespaceAteSystem, "statefulset/postgres", timeout); err != nil {
-		return err
-	}
-	if err := setupBundledPostgresRoles(ctx, k); err != nil {
-		return err
-	}
-
-	// 5. ate-system PKI pools & ate-api-server ConfigMaps/Secrets.
 	if err := ensureJWTPoolSecret(ctx, k, NamespaceAteSystem, "actor-id-jwt-pool"); err != nil {
 		return err
 	}
@@ -261,20 +244,34 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if err != nil {
 		return err
 	}
-
-	// 6. Control plane bundle (pre-wired with ax-server bootstrap authz so zero
-	// extra restarts happen during Step 4 `ax install`), k8s-credential-provider,
-	// and atenet-egress.
-	fmt.Fprintf(out, "==> Deploying Substrate control plane, router, and k8s-credential-provider...\n")
 	if err := ensureInitialCredProviderPolicy(ctx, k, axNS); err != nil {
 		return err
+	}
+
+	if err := k.rolloutStatus(ctx, NamespacePodCert, "deployment/podcertificate-controller", timeout); err != nil {
+		return err
+	}
+	if err := k.waitClusterTrustBundles(ctx, expectedTrustBundles, 90*time.Second); err != nil {
+		return err
+	}
+
+	// 4. Apply bundled PostgreSQL and Postgres-independent control-plane
+	// bundles up front, holding back only Deployment/ate-api-server until
+	// PostgreSQL roles are initialized.
+	fmt.Fprintf(out, "==> Deploying Substrate PostgreSQL, control plane, router, and k8s-credential-provider...\n")
+	pgYAML, err := embeddedManifests.ReadFile("manifests/04-postgres.yaml")
+	if err != nil {
+		return err
+	}
+	if err := k.apply(ctx, pgYAML); err != nil {
+		return fmt.Errorf("applying Substrate PostgreSQL: %w", err)
 	}
 
 	rawSystemYAML, err := embeddedManifests.ReadFile("manifests/05-ate-system.yaml")
 	if err != nil {
 		return err
 	}
-	patchedSystemYAML, err := RenderSystemBundle(rawSystemYAML, envHash, axNS)
+	systemBaseYAML, apiServerYAML, err := renderSystemBundleSplit(rawSystemYAML, envHash, axNS)
 	if err != nil {
 		return err
 	}
@@ -284,7 +281,7 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 	if _, err := k.run(ctx, nil, "-n", NamespaceAteSystem, "delete", "job", "rustfs-bucket-init", "--ignore-not-found"); err != nil {
 		return fmt.Errorf("deleting the snapshot bucket Job: %w", err)
 	}
-	if err := k.apply(ctx, patchedSystemYAML); err != nil {
+	if err := k.apply(ctx, systemBaseYAML); err != nil {
 		return fmt.Errorf("applying ate-system control plane: %w", err)
 	}
 
@@ -308,8 +305,22 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 		return fmt.Errorf("applying atenet-egress: %w", err)
 	}
 
+	// 5. Overlap PostgreSQL -> mTLS role init -> ate-api-server rollout with
+	// all Postgres-independent control-plane rollouts.
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		if err := k.rolloutStatus(gctx, NamespaceAteSystem, "statefulset/postgres", timeout); err != nil {
+			return err
+		}
+		if err := setupBundledPostgresRoles(gctx, k); err != nil {
+			return err
+		}
+		if err := k.apply(gctx, apiServerYAML); err != nil {
+			return fmt.Errorf("applying ate-api-server: %w", err)
+		}
+		return k.rolloutStatus(gctx, NamespaceAteSystem, "deployment/ate-api-server", timeout)
+	})
 	for _, workload := range []string{
-		"deployment/ate-api-server",
 		"deployment/ate-idp-server",
 		"deployment/ate-controller",
 		"deployment/atenet-router",
@@ -317,12 +328,16 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 		"deployment/k8s-credential-provider",
 		"daemonset/atelet",
 	} {
-		if err := k.rolloutStatus(ctx, NamespaceAteSystem, workload, timeout); err != nil {
-			return err
-		}
+		g.Go(func() error {
+			return k.rolloutStatus(gctx, NamespaceAteSystem, workload, timeout)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
 	}
 
-	// 7. Default gVisor WorkerPool.
+	// 6. Default gVisor WorkerPool (applied after both ate-api-server and atelet
+	// are Ready to avoid worker registration and OTLP startup backoff).
 	fmt.Fprintf(out, "==> Deploying gVisor WorkerPool (%d replica(s))...\n", workers)
 	wpTemplate, err := embeddedManifests.ReadFile("manifests/08-workerpool.yaml")
 	if err != nil {
@@ -344,6 +359,15 @@ func Bootstrap(ctx context.Context, opts BootstrapOptions) error {
 // initial bootstrapOwners and ingressAllowedSPIFFEIDs for axNamespace so
 // initial `ax local start` needs zero post-install rolling restarts.
 func RenderSystemBundle(raw []byte, envHash, axNamespace string) ([]byte, error) {
+	all, _, err := renderSystemBundle(raw, envHash, axNamespace, false)
+	return all, err
+}
+
+func renderSystemBundleSplit(raw []byte, envHash, axNamespace string) (baseYAML, apiServerYAML []byte, err error) {
+	return renderSystemBundle(raw, envHash, axNamespace, true)
+}
+
+func renderSystemBundle(raw []byte, envHash, axNamespace string, splitAPIServer bool) (baseYAML, apiServerYAML []byte, err error) {
 	if axNamespace == "" {
 		axNamespace = v1alpha1.DefaultSystemNamespace
 	}
@@ -351,9 +375,14 @@ func RenderSystemBundle(raw []byte, envHash, axNamespace string) ([]byte, error)
 	spiffeID := fmt.Sprintf("spiffe://cluster.local/ns/%s/sa/ax-server", axNamespace)
 
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	var out bytes.Buffer
-	enc := yaml.NewEncoder(&out)
-	enc.SetIndent(2)
+	var baseBuf, apiBuf bytes.Buffer
+	baseEnc := yaml.NewEncoder(&baseBuf)
+	baseEnc.SetIndent(2)
+	var apiEnc *yaml.Encoder
+	if splitAPIServer {
+		apiEnc = yaml.NewEncoder(&apiBuf)
+		apiEnc.SetIndent(2)
+	}
 
 	stampedAPI := false
 	stampedRouter := false
@@ -364,7 +393,7 @@ func RenderSystemBundle(raw []byte, envHash, axNamespace string) ([]byte, error)
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("decoding ate-system manifest: %w", err)
+			return nil, nil, fmt.Errorf("decoding ate-system manifest: %w", err)
 		}
 		if len(doc) == 0 {
 			continue
@@ -373,14 +402,15 @@ func RenderSystemBundle(raw []byte, envHash, axNamespace string) ([]byte, error)
 		meta, _ := doc["metadata"].(map[string]any)
 		name, _ := meta["name"].(string)
 
-		if kind == "Deployment" && name == "ate-api-server" {
+		isAPIServer := kind == "Deployment" && name == "ate-api-server"
+		if isAPIServer {
 			// Single-node local clusters do not benefit from multi-replica HA
 			// control-plane pods, and slimming to 1 replica significantly lowers
 			// memory pressure inside macOS Linux VMs.
 			ensureMap(doc, "spec")["replicas"] = 1
 			setPodTemplateAnnotation(doc, envHashAnnotation, envHash)
 			if err := setContainerFlag(doc, "ate-api-server", "--authz-bootstrap-owners", owners); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			stampedAPI = true
 		}
@@ -389,24 +419,31 @@ func RenderSystemBundle(raw []byte, envHash, axNamespace string) ([]byte, error)
 		}
 		if kind == "Deployment" && name == "atenet-router" {
 			if err := setContainerFlag(doc, "atenet-router", "--ingress-allowed-spiffe-ids", spiffeID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if err := ensureEnvoyLivenessProbe(doc); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			stampedRouter = true
 		}
 
-		if err := enc.Encode(doc); err != nil {
-			return nil, fmt.Errorf("encoding ate-system manifest: %w", err)
+		target := baseEnc
+		if splitAPIServer && isAPIServer {
+			target = apiEnc
+		}
+		if err := target.Encode(doc); err != nil {
+			return nil, nil, fmt.Errorf("encoding ate-system manifest: %w", err)
 		}
 	}
-	_ = enc.Close()
+	_ = baseEnc.Close()
+	if apiEnc != nil {
+		_ = apiEnc.Close()
+	}
 
 	if !stampedAPI || !stampedRouter {
-		return nil, fmt.Errorf("ate-system bundle missing Deployment (ate-api-server=%v, atenet-router=%v)", stampedAPI, stampedRouter)
+		return nil, nil, fmt.Errorf("ate-system bundle missing Deployment (ate-api-server=%v, atenet-router=%v)", stampedAPI, stampedRouter)
 	}
-	return out.Bytes(), nil
+	return baseBuf.Bytes(), apiBuf.Bytes(), nil
 }
 
 // RenderEgressBundle adds a liveness probe to the envoy sidecar of
@@ -693,6 +730,17 @@ func computeEnvHash(cm map[string]string, secret map[string][]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 type kubeHelper struct {
 	runner  executil.Runner
 	kubectl string
@@ -834,7 +882,7 @@ func (k *kubeHelper) waitClusterTrustBundles(ctx context.Context, names []string
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
@@ -848,7 +896,7 @@ func (k *kubeHelper) waitDeploymentCreatedAndReady(ctx context.Context, namespac
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 	remaining := time.Until(deadline)
