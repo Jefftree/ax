@@ -66,27 +66,61 @@ type PostgresStore struct {
 	cancel  context.CancelFunc
 }
 
+// PostgresOptions controls optional PostgresStore initialization behavior.
+type PostgresOptions struct {
+	// SkipSchemaInit skips running CREATE TABLE IF NOT EXISTS when the caller
+	// has already applied database migrations.
+	SkipSchemaInit bool
+	// DisableListen disables the dedicated background LISTEN connection when
+	// callers only use request/response Read/Post/Claim operations.
+	DisableListen bool
+}
+
 // NewPostgresStore ensures the board schema exists and starts a LISTEN loop.
 func NewPostgresStore(ctx context.Context, pool *pgxpool.Pool, swarmID string) (*PostgresStore, error) {
+	return NewPostgresStoreWithOptions(ctx, pool, swarmID, PostgresOptions{})
+}
+
+// NewPostgresStoreWithOptions constructs a PostgresStore with explicit schema
+// and LISTEN options.
+func NewPostgresStoreWithOptions(ctx context.Context, pool *pgxpool.Pool, swarmID string, opts PostgresOptions) (*PostgresStore, error) {
 	if pool == nil {
 		return nil, fmt.Errorf("pgx pool is required")
 	}
 	if swarmID == "" {
 		swarmID = "default"
 	}
-	if _, err := pool.Exec(ctx, pgSchema); err != nil {
-		return nil, fmt.Errorf("init swarm board schema: %w", err)
+	if !opts.SkipSchemaInit {
+		if _, err := pool.Exec(ctx, pgSchema); err != nil {
+			return nil, fmt.Errorf("init swarm board schema: %w", err)
+		}
 	}
 
-	listenCtx, cancel := context.WithCancel(context.Background())
 	s := &PostgresStore{
 		pool:    pool,
 		swarmID: swarmID,
 		subs:    make(map[uint64]*subscriber),
-		cancel:  cancel,
 	}
-	go s.listenLoop(listenCtx)
+	if !opts.DisableListen {
+		listenCtx, cancel := context.WithCancel(context.Background())
+		s.cancel = cancel
+		go s.listenLoop(listenCtx)
+	}
 	return s, nil
+}
+
+// DeleteSwarmData removes all persisted board entries and claims for swarmID.
+func DeleteSwarmData(ctx context.Context, pool *pgxpool.Pool, swarmID string) error {
+	if pool == nil || swarmID == "" {
+		return nil
+	}
+	if _, err := pool.Exec(ctx, "DELETE FROM swarm_board_entries WHERE swarm_id = $1", swarmID); err != nil {
+		return fmt.Errorf("delete swarm board entries: %w", err)
+	}
+	if _, err := pool.Exec(ctx, "DELETE FROM swarm_board_claims WHERE swarm_id = $1", swarmID); err != nil {
+		return fmt.Errorf("delete swarm board claims: %w", err)
+	}
+	return nil
 }
 
 // Post inserts an entry and emits a PostgreSQL NOTIFY payload.
@@ -146,7 +180,7 @@ func (s *PostgresStore) Read(ctx context.Context, sinceSeq int64, filter Filter)
 		query += fmt.Sprintf(" AND sender = $%d", len(args))
 	}
 	query += " ORDER BY seq ASC"
-	if filter.Limit > 0 && filter.To == "" {
+	if filter.Limit > 0 && filter.To == "" && filter.ExcludeFrom == "" {
 		args = append(args, filter.Limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))
 	}
@@ -170,6 +204,9 @@ func (s *PostgresStore) Read(ctx context.Context, sinceSeq int64, filter Filter)
 		e.Kind = Kind(kindStr)
 		if len(metaRaw) > 0 && string(metaRaw) != "{}" {
 			_ = json.Unmarshal(metaRaw, &e.Metadata)
+		}
+		if filter.ExcludeFrom != "" && NormalizeTarget(e.From) == NormalizeTarget(filter.ExcludeFrom) {
+			continue
 		}
 		if filter.To != "" && !MatchesTarget(e, filter.To) {
 			continue

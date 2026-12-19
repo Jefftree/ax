@@ -24,7 +24,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/gate"
@@ -142,5 +144,169 @@ func TestHTTPServerAuthAndMCPStdio(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[7]), &statusResp); err != nil || len(statusResp.Result.Content) == 0 ||
 		!strings.Contains(statusResp.Result.Content[0].Text, `"budget_remaining":900`) {
 		t.Fatalf("expected budget in status, got %s", lines[7])
+	}
+}
+
+func TestSwarmBoardRouterIsolationFilteringAndDeletion(t *testing.T) {
+	ctx := context.Background()
+	router := NewSwarmBoardRouter(SwarmBoardRouterOptions{})
+	defer router.Close()
+
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	// Health check is unauthenticated.
+	hResp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200", hResp.StatusCode)
+	}
+
+	admin := NewSwarmAdminClient(srv.URL, "")
+	const (
+		swarmA = "swarm-alpha"
+		tokenA = "token-alpha-secret"
+		swarmB = "swarm-beta"
+		tokenB = "token-beta-secret"
+	)
+	if err := admin.CreateSwarm(ctx, swarmA, tokenA); err != nil {
+		t.Fatalf("CreateSwarm A: %v", err)
+	}
+	if err := admin.CreateSwarm(ctx, swarmB, tokenB); err != nil {
+		t.Fatalf("CreateSwarm B: %v", err)
+	}
+
+	// Duplicate registration must fail with 409 Conflict (no hijacking).
+	if err := admin.CreateSwarm(ctx, swarmA, "hijack-token"); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("expected 409 Conflict on duplicate swarm registration, got %v", err)
+	}
+
+	clientA1 := admin.SwarmClient(swarmA, tokenA, "w1")
+	clientA2 := admin.SwarmClient(swarmA, tokenA, "w2")
+	clientB1 := admin.SwarmClient(swarmB, tokenB, "w1")
+
+	if _, err := clientA1.Post(ctx, board.KindFinding, "@all", "alpha-from-w1"); err != nil {
+		t.Fatalf("post A1: %v", err)
+	}
+	if _, err := clientA2.Post(ctx, board.KindFinding, "@all", "alpha-from-w2"); err != nil {
+		t.Fatalf("post A2: %v", err)
+	}
+	if _, err := clientA2.Post(ctx, board.KindMessage, "@w1", "alpha-direct-w1"); err != nil {
+		t.Fatalf("post A2 direct: %v", err)
+	}
+	if _, err := clientA2.Post(ctx, board.KindMessage, "@w3", "alpha-direct-w3"); err != nil {
+		t.Fatalf("post A2 w3: %v", err)
+	}
+	if _, err := clientB1.Post(ctx, board.KindFinding, "@all", "beta-secret-finding"); err != nil {
+		t.Fatalf("post B1: %v", err)
+	}
+
+	// Token isolation: Swarm A token cannot read, write, claim, or delete Swarm B.
+	crossClient := admin.SwarmClient(swarmB, tokenA, "w1")
+	if _, err := crossClient.ReadEntries(ctx, 0, board.Filter{}); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 reading Swarm B with Swarm A token, got %v", err)
+	}
+	if _, err := crossClient.Post(ctx, board.KindFinding, "@all", "evil"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 posting to Swarm B with Swarm A token, got %v", err)
+	}
+	if _, err := crossClient.Claim(ctx, []string{"main.go"}, time.Minute); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 claiming on Swarm B with Swarm A token, got %v", err)
+	}
+	if err := admin.DeleteSwarm(ctx, swarmB, tokenA); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 deleting Swarm B with Swarm A token, got %v", err)
+	}
+
+	// Unknown swarm returns 404.
+	missingClient := admin.SwarmClient("no-such-swarm", tokenA, "w1")
+	if _, err := missingClient.ReadEntries(ctx, 0, board.Filter{}); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 on unknown swarm, got %v", err)
+	}
+
+	// exclude_from + target filtering on Swarm A: w1 sees w2's broadcast and @w1 direct message,
+	// skips its own finding, skips @w3 message, and never sees Swarm B.
+	entriesA, err := clientA1.ReadEntries(ctx, 0, board.Filter{To: "w1", ExcludeFrom: "w1"})
+	if err != nil {
+		t.Fatalf("ReadEntries A1: %v", err)
+	}
+	if len(entriesA) != 2 {
+		t.Fatalf("expected 2 entries for A/w1, got %d: %+v", len(entriesA), entriesA)
+	}
+	if entriesA[0].Body != "alpha-from-w2" || entriesA[1].Body != "alpha-direct-w1" {
+		t.Fatalf("unexpected entries for A/w1: %+v", entriesA)
+	}
+
+	// Claims and conflict isolation across swarms: both A/w1 and B/w1 can claim "wal.go",
+	// while A/w2 conflicts with A/w1.
+	if _, err := clientA1.Claim(ctx, []string{"wal.go"}, time.Minute); err != nil {
+		t.Fatalf("A/w1 claim: %v", err)
+	}
+	if _, err := clientB1.Claim(ctx, []string{"wal.go"}, time.Minute); err != nil {
+		t.Fatalf("B/w1 claim should be isolated from Swarm A: %v", err)
+	}
+	if _, err := clientA2.Claim(ctx, []string{"wal.go"}, time.Minute); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("expected 409 conflict for A/w2 claiming wal.go, got %v", err)
+	}
+	claimsA, err := clientA1.ListClaims(ctx)
+	if err != nil || len(claimsA) != 1 || claimsA[0].Owner != "w1" {
+		t.Fatalf("unexpected claimsA: %+v err=%v", claimsA, err)
+	}
+	if err := clientA1.Release(ctx, []string{"wal.go"}); err != nil {
+		t.Fatalf("release A/w1: %v", err)
+	}
+
+	// Concurrent writes/reads across both swarms under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			_, _ = clientA1.Post(ctx, board.KindFinding, "@all", "concurrent-a")
+			_, _ = clientA2.ReadEntries(ctx, 0, board.Filter{ExcludeFrom: "w2"})
+			_ = n
+		}(i)
+		go func(n int) {
+			defer wg.Done()
+			_, _ = clientB1.Post(ctx, board.KindFinding, "@all", "concurrent-b")
+			_, _ = clientB1.ReadEntries(ctx, 0, board.Filter{ExcludeFrom: "w2"})
+			_ = n
+		}(i)
+	}
+	wg.Wait()
+
+	// Clean deletion of Swarm B with its own token removes B and leaves A intact.
+	if err := admin.DeleteSwarm(ctx, swarmB, tokenB); err != nil {
+		t.Fatalf("DeleteSwarm B: %v", err)
+	}
+	if _, err := clientB1.ReadEntries(ctx, 0, board.Filter{}); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 after deleting Swarm B, got %v", err)
+	}
+	if entriesAfter, err := clientA1.ReadEntries(ctx, 0, board.Filter{}); err != nil || len(entriesAfter) == 0 {
+		t.Fatalf("Swarm A should remain intact after deleting Swarm B: len=%d err=%v", len(entriesAfter), err)
+	}
+}
+
+func TestSwarmBoardRouterAdminToken(t *testing.T) {
+	ctx := context.Background()
+	router := NewSwarmBoardRouter(SwarmBoardRouterOptions{AdminToken: "super-admin"})
+	defer router.Close()
+
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	noAuth := NewSwarmAdminClient(srv.URL, "")
+	if err := noAuth.CreateSwarm(ctx, "s1", "t1"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("expected 401 without admin token, got %v", err)
+	}
+
+	withAuth := NewSwarmAdminClient(srv.URL, "super-admin")
+	if err := withAuth.CreateSwarm(ctx, "s1", "t1"); err != nil {
+		t.Fatalf("CreateSwarm with admin token: %v", err)
+	}
+	// Admin token can also delete any swarm cleanly.
+	if err := withAuth.DeleteSwarm(ctx, "s1", ""); err != nil {
+		t.Fatalf("DeleteSwarm with admin token: %v", err)
 	}
 }

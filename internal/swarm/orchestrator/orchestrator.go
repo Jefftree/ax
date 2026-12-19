@@ -239,6 +239,7 @@ type WorkerTask struct {
 	Attempt        int
 	Feedback       string
 	BoardURL       string
+	LiveBoardURL   string
 	Token          string
 	Model          string
 	Temperature    *float64
@@ -323,6 +324,13 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	if task.MaxTurns > 0 {
 		cmd.Env = append(cmd.Env, "AX_SWARM_MAX_TURNS="+strconv.Itoa(task.MaxTurns))
 	}
+	if task.LiveBoardURL != "" {
+		cmd.Env = append(cmd.Env,
+			"AX_SWARM_BOARD_URL="+task.LiveBoardURL,
+			"AX_SWARM_BOARD_TOKEN="+task.Token,
+			"AX_SWARM_WORKER_ID="+task.WorkerID,
+		)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -376,6 +384,9 @@ type Config struct {
 	ThinkingBudget      *int
 	ThinkingLevel       string
 	Board               board.Store
+	LiveBoardURL        string
+	BoardAdminURL       string
+	BoardAdminToken     string
 	Backend             WorkerBackend
 	Subtasks            []SubtaskSpec
 	Env                 []string
@@ -458,14 +469,49 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		defer cancel()
 	}
 
-	b := o.cfg.Board
+	origBoard := o.cfg.Board
 	ownsBoard := false
-	if b == nil {
-		b = board.NewMemoryStore()
+	if origBoard == nil {
+		origBoard = board.NewMemoryStore()
 		ownsBoard = true
 	}
 	if ownsBoard {
-		defer b.Close()
+		defer origBoard.Close()
+	}
+
+	token, err := randomToken()
+	if err != nil {
+		res.Error = fmt.Sprintf("generate token: %v", err)
+		res.Duration = time.Since(start)
+		return res
+	}
+
+	b := origBoard
+	var liveWorkerBoardURL string
+	if liveBase := strings.TrimRight(strings.TrimSpace(o.cfg.LiveBoardURL), "/"); liveBase != "" && strat != StrategySingle {
+		swarmID, idErr := randomSwarmID()
+		if idErr != nil {
+			res.Error = fmt.Sprintf("generate swarm id: %v", idErr)
+			res.Duration = time.Since(start)
+			return res
+		}
+		adminBase := strings.TrimRight(strings.TrimSpace(o.cfg.BoardAdminURL), "/")
+		if adminBase == "" {
+			adminBase = liveBase
+		}
+		adminClient := mcp.NewSwarmAdminClient(adminBase, o.cfg.BoardAdminToken)
+		if rerr := adminClient.CreateSwarm(ctx, swarmID, token); rerr != nil {
+			res.Error = fmt.Sprintf("register live board: %v", rerr)
+			res.Duration = time.Since(start)
+			return res
+		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = adminClient.DeleteSwarm(cleanCtx, swarmID, token)
+		}()
+		b = newMirrorBoardStore(origBoard, adminClient.SwarmClient(swarmID, token, "orchestrator"))
+		liveWorkerBoardURL = liveBase + "/swarms/" + swarmID
 	}
 
 	gateMode := gate.ModeCollaborative
@@ -493,13 +539,6 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	budget := NewBudgetTracker(o.cfg.MaxTokens, o.cfg.MaxWallClock)
 	stall := NewStallDetector(o.cfg.StallTimeout, o.cfg.StallMaxRepeats)
 
-	token, err := randomToken()
-	if err != nil {
-		res.Error = fmt.Sprintf("generate token: %v", err)
-		res.Duration = time.Since(start)
-		return res
-	}
-
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		res.Error = fmt.Sprintf("listen: %v", err)
@@ -517,11 +556,11 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	switch strat {
 	case StrategySpeculative:
-		o.runSpeculative(ctx, b, g, budget, stall, boardURL, token, &res)
+		o.runSpeculative(ctx, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
 	case StrategySingle:
-		o.runCollab(ctx, b, g, budget, stall, boardURL, token, &res, true)
+		o.runCollab(ctx, b, g, budget, stall, boardURL, "", token, &res, true)
 	default:
-		o.runCollab(ctx, b, g, budget, stall, boardURL, token, &res, false)
+		o.runCollab(ctx, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res, false)
 	}
 
 	res.BaseSHA = g.BaseSHA()
@@ -538,7 +577,7 @@ func (o *Orchestrator) runCollab(
 	g *gate.Gate,
 	budget *BudgetTracker,
 	stall *StallDetector,
-	boardURL, token string,
+	boardURL, liveBoardURL, token string,
 	res *RunResult,
 	singleOnly bool,
 ) {
@@ -601,7 +640,7 @@ func (o *Orchestrator) runCollab(
 	for waveIdx, wave := range waves {
 		starterSection := FormatStarterFiles(o.cfg.RepoDir)
 		if waveIdx == 0 && withTestWriter {
-			twCh = o.startTestWriter(twCtx, g, budget, boardURL, token, starterSection, sharedTypes, committedPath, subtasks)
+			twCh = o.startTestWriter(twCtx, g, budget, boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath, subtasks)
 		}
 		deferVerify := len(wave) > 1 && len(o.cfg.VerifyCmd) > 0
 		var (
@@ -670,6 +709,7 @@ func (o *Orchestrator) runCollab(
 						Attempt:        attempt,
 						Feedback:       feedback,
 						BoardURL:       boardURL,
+						LiveBoardURL:   liveBoardURL,
 						Token:          token,
 						Model:          o.cfg.ModelWorker,
 						Temperature:    o.cfg.Temperature,
@@ -724,6 +764,7 @@ func (o *Orchestrator) runCollab(
 						merged.Add(1)
 						waveMerged.Add(1)
 						stall.RecordProgress(spec.WorkerID)
+						postBoardFinding(ctx, b, formatMergedPatchSummary(spec.WorkerID, spec.OwnedPaths, wres.Summary))
 						return
 					}
 					rejected.Add(1)
@@ -747,7 +788,7 @@ func (o *Orchestrator) runCollab(
 				vres := g.Verify(ctx)
 				if !vres.Accepted {
 					waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
-					if o.runWaveIntegrator(ctx, g, budget, boardURL, token, waveIdx, waveVerifyErr) {
+					if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, waveIdx, waveVerifyErr) {
 						merged.Add(1)
 						waveVerifyErr = ""
 					}
@@ -765,7 +806,7 @@ func (o *Orchestrator) runCollab(
 			twOut := <-twCh
 			twCh = nil
 			if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
-				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, b, g, budget, boardURL, token, twOut.content, &merged)
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, b, g, budget, boardURL, liveBoardURL, token, twOut.content, &merged)
 				if fallbackErr != "" {
 					waveVerifyErr = fallbackErr
 				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
@@ -783,7 +824,7 @@ func (o *Orchestrator) runCollab(
 						vres := g.Verify(ctx)
 						if !vres.Accepted {
 							waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
-							if o.runWaveIntegrator(ctx, g, budget, boardURL, token, lastWaveIdx, waveVerifyErr) {
+							if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, lastWaveIdx, waveVerifyErr) {
 								merged.Add(1)
 								waveVerifyErr = ""
 							}
@@ -824,7 +865,7 @@ func (o *Orchestrator) runSpeculative(
 	g *gate.Gate,
 	budget *BudgetTracker,
 	stall *StallDetector,
-	boardURL, token string,
+	boardURL, liveBoardURL, token string,
 	res *RunResult,
 ) {
 	var (
@@ -893,6 +934,7 @@ func (o *Orchestrator) runSpeculative(
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
 				BoardURL:       boardURL,
+				LiveBoardURL:   liveBoardURL,
 				Token:          token,
 				Model:          o.cfg.ModelWorker,
 				Temperature:    o.cfg.Temperature,
@@ -1015,6 +1057,7 @@ func (o *Orchestrator) runSpeculative(
 			WorkDir:        wt,
 			BaseSHA:        origSHA,
 			BoardURL:       boardURL,
+			LiveBoardURL:   liveBoardURL,
 			Token:          token,
 			Model:          o.cfg.ModelWorker,
 			Temperature:    o.cfg.Temperature,
@@ -1347,7 +1390,7 @@ func (o *Orchestrator) runWaveIntegrator(
 	ctx context.Context,
 	g *gate.Gate,
 	budget *BudgetTracker,
-	boardURL, token string,
+	boardURL, liveBoardURL, token string,
 	waveIdx int,
 	verifyErr string,
 ) bool {
@@ -1382,6 +1425,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		BaseSHA:        baseSHA,
 		BasePatch:      basePatch,
 		BoardURL:       boardURL,
+		LiveBoardURL:   liveBoardURL,
 		Token:          token,
 		Model:          o.cfg.ModelWorker,
 		Temperature:    o.cfg.Temperature,

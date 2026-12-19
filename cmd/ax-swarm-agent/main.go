@@ -74,6 +74,9 @@ func main() {
 	cmdTimeout := flag.Duration("cmd-timeout", 30*time.Second, "per-command execution timeout")
 	baseURL := flag.String("base-url", defaultEnv("GEMINI_BASE_URL", fastagent.DefaultBaseURL), "Gemini REST API base URL")
 	systemPrompt := flag.String("system-prompt", "", "optional system prompt override")
+	boardURL := flag.String("board-url", os.Getenv("AX_SWARM_BOARD_URL"), "optional live swarm board URL (env: AX_SWARM_BOARD_URL)")
+	boardToken := flag.String("board-token", os.Getenv("AX_SWARM_BOARD_TOKEN"), "bearer token for the live swarm board (env: AX_SWARM_BOARD_TOKEN)")
+	workerID := flag.String("worker-id", defaultEnv("AX_SWARM_WORKER_ID", os.Getenv("AX_SWARM_WORKER")), "worker identifier for live swarm board attribution (env: AX_SWARM_WORKER_ID)")
 	flag.Parse()
 
 	promptText, err := loadPrompt(*prompt, *promptFile)
@@ -111,6 +114,9 @@ func main() {
 		MaxTokens:       *maxTokens,
 		MaxContextChars: *maxContextChars,
 		AllowTextOnly:   *allowTextOnly,
+		BoardURL:        strings.TrimSpace(*boardURL),
+		BoardToken:      strings.TrimSpace(*boardToken),
+		WorkerID:        strings.TrimSpace(*workerID),
 		Log:             os.Stderr,
 	})
 	if err != nil {

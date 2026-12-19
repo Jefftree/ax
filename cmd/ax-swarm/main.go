@@ -205,6 +205,9 @@ func runSwarm(ctx context.Context, args []string) error {
 	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
 	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
+	liveBoardURL := fs.String("live-board-url", os.Getenv("AX_SWARM_LIVE_BOARD_URL"), "optional in-cluster live swarm board base URL passed to workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090)")
+	boardAdminURL := fs.String("board-admin-url", os.Getenv("AX_SWARM_BOARD_ADMIN_URL"), "optional local/admin URL for registering swarm boards (e.g. http://127.0.0.1:18090; defaults to --live-board-url)")
+	boardAdminToken := fs.String("board-admin-token", os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"), "optional admin bearer token for swarm board registration")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -439,6 +442,9 @@ func runSwarm(ctx context.Context, args []string) error {
 		Temperature:         tempPtr,
 		ThinkingBudget:      thinkingBudgetPtr,
 		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
+		LiveBoardURL:        strings.TrimSpace(*liveBoardURL),
+		BoardAdminURL:       strings.TrimSpace(*boardAdminURL),
+		BoardAdminToken:     strings.TrimSpace(*boardAdminToken),
 		Backend:             backend,
 	})
 	if err != nil {

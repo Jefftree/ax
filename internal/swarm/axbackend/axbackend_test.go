@@ -42,6 +42,7 @@ type mockExecCall struct {
 	command   []string
 	cwd       string
 	stdin     string
+	env       map[string]string
 }
 
 type mockAXServer struct {
@@ -206,11 +207,16 @@ func (m *mockAXServer) StreamEvents(req *v1alpha1.StreamEventsRequest, stream gr
 func (m *mockAXServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	envCopy := make(map[string]string, len(req.GetEnv()))
+	for k, v := range req.GetEnv() {
+		envCopy[k] = v
+	}
 	m.execCalls = append(m.execCalls, mockExecCall{
 		sessionID: req.GetSessionId(),
 		command:   append([]string(nil), req.GetCommand()...),
 		cwd:       req.GetCwd(),
 		stdin:     string(req.GetStdin()),
+		env:       envCopy,
 	})
 	joined := strings.Join(req.GetCommand(), " ")
 	if strings.Contains(joined, "ax-swarm-agent") && m.fastAgentStdout != "" {
@@ -687,4 +693,53 @@ func TestAXBackendNoBasePatchDoubleApply(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAXBackendFastAgentLiveBoardEnvOptIn(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"ok\",\"tokens\":20}\n"
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644)
+	b, err := New(Config{
+		AXClient:    axClient,
+		AgentClient: agentClient,
+		Agent:       "fast",
+		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without LiveBoardURL, ExecSession must NOT pass AX_SWARM_BOARD_* env vars.
+	if _, err := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+		WorkerID: "w-off",
+		Role:     "worker",
+		Prompt:   "work",
+		WorkDir:  dir,
+		BoardURL: "http://127.0.0.1:9999",
+		Token:    "local-tok",
+	}); err != nil {
+		t.Fatalf("RunWorker off: %v", err)
+	}
+	if len(mock.execCalls[0].env) != 0 {
+		t.Fatalf("expected empty ExecSession env when LiveBoardURL is unset, got %v", mock.execCalls[0].env)
+	}
+
+	// With LiveBoardURL, ExecSession passes AX_SWARM_BOARD_URL, AX_SWARM_BOARD_TOKEN, AX_SWARM_WORKER_ID.
+	const liveURL = "http://ax-swarm-board.ax-system.svc.cluster.local:8090/swarms/swarm-abc"
+	if _, err := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+		WorkerID:     "w-on",
+		Role:         "worker",
+		Prompt:       "work",
+		WorkDir:      dir,
+		LiveBoardURL: liveURL,
+		Token:        "live-tok",
+	}); err != nil {
+		t.Fatalf("RunWorker on: %v", err)
+	}
+	gotEnv := mock.execCalls[2].env
+	if gotEnv["AX_SWARM_BOARD_URL"] != liveURL || gotEnv["AX_SWARM_BOARD_TOKEN"] != "live-tok" || gotEnv["AX_SWARM_WORKER_ID"] != "w-on" {
+		t.Fatalf("unexpected live board ExecSession env: %v", gotEnv)
+	}
 }

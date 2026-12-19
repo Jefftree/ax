@@ -552,12 +552,22 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		cmd = append([]string{"sh", "-c", fastAgentExecScript, "_"}, args...)
 	}
 
+	var execEnv map[string]string
+	if task.LiveBoardURL != "" {
+		execEnv = map[string]string{
+			"AX_SWARM_BOARD_URL":   task.LiveBoardURL,
+			"AX_SWARM_BOARD_TOKEN": task.Token,
+			"AX_SWARM_WORKER_ID":   task.WorkerID,
+		}
+	}
+
 	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
 		Atespace:  b.cfg.Atespace,
 		SessionId: sessionID,
 		Command:   cmd,
 		Cwd:       v1alpha1.DefaultWorkspacePath,
 		Stdin:     []byte(task.Prompt),
+		Env:       execEnv,
 	})
 	if err != nil {
 		return "", tokenUsage{}, err
