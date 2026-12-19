@@ -28,5 +28,11 @@ func ValidateCreateSessionRequest(ctx context.Context, req *v1alpha1.CreateSessi
 	if space := req.GetAtespace(); space != "" && space != v1alpha1.DefaultAtespace {
 		errs = append(errs, field.NotSupported(field.NewPath("atespace"), space, []string{v1alpha1.DefaultAtespace}))
 	}
+	if req.GetBudgetTokens() < 0 {
+		errs = append(errs, field.Invalid(field.NewPath("budget_tokens"), req.GetBudgetTokens(), "must be non-negative"))
+	}
+	if f := req.GetSnapshotFidelity(); f < 0 || f > 3 {
+		errs = append(errs, field.Invalid(field.NewPath("snapshot_fidelity"), f, "unsupported snapshot fidelity"))
+	}
 	return errs
 }

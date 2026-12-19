@@ -23,12 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/guest"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
 	uharness "github.com/google/ax/internal/uniharness/harness"
 	userver "github.com/google/ax/internal/uniharness/server"
 	usession "github.com/google/ax/internal/uniharness/session"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -243,9 +245,11 @@ func TestUniharnessServer_Lifecycle(t *testing.T) {
 		t.Errorf("resumed = %d, want 2", tasks.resumed[taskKey])
 	}
 	idleEvents(t, srv, sess.Id)
-	if tasks.suspended[taskKey] != 2 {
-		t.Fatalf("suspended = %d, want 2", tasks.suspended[taskKey])
-	}
+	waitFor(t, 2*time.Second, func() bool {
+		tasks.mu.Lock()
+		defer tasks.mu.Unlock()
+		return tasks.suspended[taskKey] == 2
+	}, "task suspended twice")
 
 	// DeleteSession deletes the backing Task and removes the session.
 	if _, err := srv.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{SessionId: sess.GetId()}); err != nil {
@@ -404,9 +408,11 @@ func TestCompactThenSend(t *testing.T) {
 	if len(events) != 10 || !events[4].GetState().GetCompaction() || !events[5].GetState().GetCompaction() || events[8].GetOutput().GetText() != "echo:second" {
 		t.Fatalf("events: %v", events)
 	}
-	if got := tasks.suspended["default/"+SessionTaskName(id)]; got != 3 {
-		t.Fatalf("suspends=%d, want 3", got)
-	}
+	waitFor(t, 2*time.Second, func() bool {
+		tasks.mu.Lock()
+		defer tasks.mu.Unlock()
+		return tasks.suspended["default/"+SessionTaskName(id)] == 3
+	}, "task suspended 3 times")
 }
 
 func TestBusyCompaction(t *testing.T) {
@@ -640,4 +646,379 @@ func TestRejectedCompaction(t *testing.T) {
 	if events := idleEvents(t, srv, id); len(events) != 4 || events[2].GetOutput().GetText() != "echo:first" {
 		t.Fatalf("events: %v", events)
 	}
+}
+
+func (f *fakeTaskLifecycle) SnapshotTask(_ context.Context, atespace, name, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := atespace + "/" + name
+	if f.tasks[key] == nil {
+		return status.Error(codes.NotFound, "task not found")
+	}
+	f.states[key] = v1alpha1.TaskState_TASK_STATE_SUSPENDED
+	f.suspended[key]++
+	return nil
+}
+
+func TestH1_IdempotencyAndQueue(t *testing.T) {
+	srv, tasks := newTestServer(t)
+	srv.idleSuspendGrace = time.Minute
+	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	ctx := t.Context()
+
+	// Send with idempotency key while running + duplicate concurrent send.
+	if _, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId:      id,
+		IdempotencyKey: "k1",
+		Event:          &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "block"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId:      id,
+		IdempotencyKey: "k1",
+		Event:          &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "block"}},
+	}); err != nil {
+		t.Fatalf("duplicate send: %v", err)
+	}
+	// Enqueue two distinct inputs while running.
+	if sess, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId:      id,
+		IdempotencyKey: "k2",
+		Event:          &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "second"}},
+	}); err != nil || sess.GetQueuedInputs() != 1 {
+		t.Fatalf("enqueue 1: sess=%v err=%v", sess, err)
+	}
+	if sess, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId:      id,
+		IdempotencyKey: "k3",
+		Event:          &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "third"}},
+	}); err != nil || sess.GetQueuedInputs() != 2 {
+		t.Fatalf("enqueue 2: sess=%v err=%v", sess, err)
+	}
+	// Duplicate queued key should not increase queue depth.
+	if sess, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId:      id,
+		IdempotencyKey: "k2",
+		Event:          &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "second"}},
+	}); err != nil || sess.GetQueuedInputs() != 2 {
+		t.Fatalf("duplicate queued key: sess=%v err=%v", sess, err)
+	}
+
+	// Cancel the blocking first turn; queued inputs should drain in FIFO order.
+	if _, err := srv.CancelSession(ctx, &v1alpha1.CancelSessionRequest{SessionId: id}); err != nil {
+		t.Fatal(err)
+	}
+	var outputs []string
+	waitFor(t, 5*time.Second, func() bool {
+		rec, err := srv.store.GetSession(ctx, "default", id)
+		if err != nil || rec.Session.State != v1alpha1.SessionState_SESSION_STATE_IDLE || rec.Session.QueuedInputs != 0 {
+			return false
+		}
+		evs, _ := srv.store.ListSessionEvents(ctx, "default", id, 0)
+		outputs = outputs[:0]
+		for _, ev := range evs {
+			if out := ev.GetOutput(); out != nil {
+				outputs = append(outputs, out.GetText())
+			}
+		}
+		return len(outputs) == 2
+	}, "queued inputs to drain")
+	if outputs[0] != "echo:second" || outputs[1] != "echo:third" {
+		t.Fatalf("outputs = %v, want [echo:second echo:third]", outputs)
+	}
+	// With 60s grace period, task should not have been suspended.
+	key := "default/" + SessionTaskName(id)
+	tasks.mu.Lock()
+	susp := tasks.suspended[key]
+	tasks.mu.Unlock()
+	if susp != 0 {
+		t.Fatalf("suspended = %d, want 0 during grace period", susp)
+	}
+}
+
+func TestH1_SafeCancelAndAnswerPermission(t *testing.T) {
+	srv, _ := newTestServer(t)
+	var dialed atomic.Bool
+	origDial := srv.dial
+	srv.dial = func(ctx context.Context, space, name string) (v1alpha1.AgentServiceClient, func(), error) {
+		dialed.Store(true)
+		return origDial(ctx, space, name)
+	}
+	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	if _, err := srv.CancelSession(t.Context(), &v1alpha1.CancelSessionRequest{SessionId: id}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("cancel idle: %v", err)
+	}
+	if _, err := srv.AnswerPermission(t.Context(), &v1alpha1.AnswerPermissionRequest{SessionId: id, Id: "p1"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("answer idle: %v", err)
+	}
+	if dialed.Load() {
+		t.Fatal("CancelSession/AnswerPermission dialed actor while session was idle")
+	}
+}
+
+func TestH1_BudgetListForkAndAllowBypass(t *testing.T) {
+	srv, tasks := newTestServer(t)
+	srv.allowBypass = true
+	ctx := t.Context()
+
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+		BudgetTokens: 200,
+		Labels:       map[string]string{"role": "worker"},
+		Workspace:    &v1alpha1.WorkspaceRef{Name: "repo"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := tasks.tasks["default/"+SessionTaskName(sess.Id)]
+	if err := srv.store.SaveTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	var sawBypass bool
+	for _, arg := range task.GetSpec().GetCommands() {
+		if arg == "-allow-bypass" {
+			sawBypass = true
+		}
+	}
+	if !sawBypass {
+		t.Fatalf("expected -allow-bypass in commands: %v", task.GetSpec().GetCommands())
+	}
+	if _, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId:       sess.Id,
+		EstimatedTokens: 250,
+		Event:           &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "too big"}},
+	}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted, got %v", err)
+	}
+
+	forked, err := srv.ForkSession(ctx, &v1alpha1.ForkSessionRequest{
+		SourceSessionId: sess.Id,
+		Labels:          map[string]string{"role": "fork"},
+	})
+	if err != nil {
+		t.Fatalf("ForkSession: %v", err)
+	}
+	if forked.GetParentSessionId() != sess.Id {
+		t.Fatalf("parent = %q, want %q", forked.GetParentSessionId(), sess.Id)
+	}
+	forkTask := tasks.tasks["default/"+SessionTaskName(forked.Id)]
+	if forkTask.GetSpec().GetSourceTag() == "" || forkTask.GetSpec().GetWorkspace().GetName() != "repo" {
+		t.Fatalf("fork task spec missing source_tag or workspace: %+v", forkTask.GetSpec())
+	}
+
+	list, err := srv.ListSessions(ctx, &v1alpha1.ListSessionsRequest{
+		LabelSelector: map[string]string{"role": "fork"},
+	})
+	if err != nil || len(list.GetSessions()) != 1 || list.GetSessions()[0].GetId() != forked.Id {
+		t.Fatalf("ListSessions = %v, err=%v", list, err)
+	}
+}
+
+func TestExecSessionAndDefaultFidelity(t *testing.T) {
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	var gotOpts guest.ExecOptions
+	var gotStdin string
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:                   "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		AllowExec:               true,
+		DefaultSnapshotFidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		IdleSuspendGrace:        -time.Second,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+		ExecActor: func(_ context.Context, _, _ string, opts guest.ExecOptions) (int, error) {
+			gotOpts = opts
+			if opts.Stdin != nil {
+				b, _ := io.ReadAll(opts.Stdin)
+				gotStdin = string(b)
+			}
+			_, _ = opts.Stdout.Write([]byte("diff-out"))
+			return 0, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := t.Context()
+	// Non-debug session must reject ExecSession.
+	plain, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession plain: %v", err)
+	}
+	plainTask := tasks.tasks["default/"+SessionTaskName(plain.Id)]
+	if plainTask.GetSpec().GetProfile().GetSnapshotFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		t.Fatalf("default fidelity = %v, want MEMORY", plainTask.GetSpec().GetProfile().GetSnapshotFidelity())
+	}
+	if err := st.SaveTask(ctx, plainTask); err != nil {
+		t.Fatalf("SaveTask plain: %v", err)
+	}
+	if _, err := srv.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		SessionId: plain.Id,
+		Command:   []string{"true"},
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for non-debug session, got %v", err)
+	}
+
+	// Debug session executes command, resumes suspended task, and propagates stdin/stdout.
+	dbg, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Debug: true})
+	if err != nil {
+		t.Fatalf("CreateSession debug: %v", err)
+	}
+	dbgTask := tasks.tasks["default/"+SessionTaskName(dbg.Id)]
+	if !dbgTask.GetSpec().GetDebug() {
+		t.Fatal("expected Debug=true on backing task")
+	}
+	if err := st.SaveTask(ctx, dbgTask); err != nil {
+		t.Fatalf("SaveTask debug: %v", err)
+	}
+	resp, err := srv.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		SessionId: dbg.Id,
+		Command:   []string{"sh", "-c", "git apply -"},
+		Stdin:     []byte("patch-data"),
+	})
+	if err != nil {
+		t.Fatalf("ExecSession: %v", err)
+	}
+	if resp.GetExitCode() != 0 || string(resp.GetStdout()) != "diff-out" {
+		t.Fatalf("unexpected ExecSession response: %+v", resp)
+	}
+	if gotOpts.Cwd != v1alpha1.DefaultWorkspacePath || gotStdin != "patch-data" {
+		t.Fatalf("unexpected exec opts: cwd=%q stdin=%q", gotOpts.Cwd, gotStdin)
+	}
+	if tasks.resumed["default/"+SessionTaskName(dbg.Id)] != 1 {
+		t.Fatalf("expected suspended task to be resumed once, got %d", tasks.resumed["default/"+SessionTaskName(dbg.Id)])
+	}
+}
+
+type countingSnapshotter struct {
+	*fakeTaskLifecycle
+	calls     atomic.Int32
+	snapDelay time.Duration
+}
+
+func (c *countingSnapshotter) SnapshotTask(ctx context.Context, atespace, name, tagName string) error {
+	c.calls.Add(1)
+	if c.snapDelay > 0 {
+		time.Sleep(c.snapDelay)
+	}
+	return c.fakeTaskLifecycle.SnapshotTask(ctx, atespace, name, tagName)
+}
+
+func TestForkSessionSingleflightAndInvalidation(t *testing.T) {
+	st := memory.NewStore()
+	baseTasks := newFakeTaskLifecycle()
+	tasks := &countingSnapshotter{fakeTaskLifecycle: baseTasks, snapDelay: 40 * time.Millisecond}
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:            "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		AllowExec:        true,
+		IdleSuspendGrace: -time.Second,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+		ExecActor: func(context.Context, string, string, guest.ExecOptions) (int, error) {
+			return 0, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := t.Context()
+	src, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Debug: true, TtlSeconds: 120})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	srcTask := baseTasks.tasks["default/"+SessionTaskName(src.Id)]
+	if err := st.SaveTask(ctx, srcTask); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	const children = 4
+	tags := make([]string, children)
+	errs := make([]error, children)
+	var wg sync.WaitGroup
+	for i := range children {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			child, ferr := srv.ForkSession(ctx, &v1alpha1.ForkSessionRequest{SourceSessionId: src.Id})
+			if ferr != nil {
+				errs[idx] = ferr
+				return
+			}
+			baseTasks.mu.Lock()
+			tags[idx] = baseTasks.tasks["default/"+SessionTaskName(child.Id)].GetSpec().GetSourceTag()
+			baseTasks.mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	for i, ferr := range errs {
+		if ferr != nil {
+			t.Fatalf("child %d ForkSession: %v", i, ferr)
+		}
+		if tags[i] == "" || tags[i] != tags[0] {
+			t.Fatalf("child %d tag = %q, want %q", i, tags[i], tags[0])
+		}
+	}
+	if got := tasks.calls.Load(); got != 1 {
+		t.Fatalf("SnapshotTask calls = %d, want 1", got)
+	}
+
+	// ExecSession invalidates cached fork tag.
+	if _, err := srv.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		SessionId: src.Id,
+		Command:   []string{"true"},
+	}); err != nil {
+		t.Fatalf("ExecSession: %v", err)
+	}
+	childAfter, err := srv.ForkSession(ctx, &v1alpha1.ForkSessionRequest{SourceSessionId: src.Id})
+	if err != nil {
+		t.Fatalf("ForkSession after exec: %v", err)
+	}
+	if got := tasks.calls.Load(); got != 2 {
+		t.Fatalf("SnapshotTask calls after exec = %d, want 2", got)
+	}
+	baseTasks.mu.Lock()
+	afterTag := baseTasks.tasks["default/"+SessionTaskName(childAfter.Id)].GetSpec().GetSourceTag()
+	baseTasks.mu.Unlock()
+	if afterTag == tags[0] {
+		t.Fatalf("expected new tag after ExecSession, still got %q", afterTag)
+	}
+}
+
+func TestSessionTTLReaper(t *testing.T) {
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:            "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		IdleSuspendGrace: -time.Second,
+		ReapInterval:     20 * time.Millisecond,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := t.Context()
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{TtlSeconds: 1})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// Backdate expiry so the test finishes quickly without sleeping a full second.
+	srv.mu.Lock()
+	srv.sessionTTLs[sessionKey("default", sess.Id)].expiresAt = time.Now().Add(-time.Millisecond)
+	srv.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := srv.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: sess.Id}); status.Code(err) == codes.NotFound {
+			tasks.mu.Lock()
+			deleted := tasks.deleted["default/"+SessionTaskName(sess.Id)]
+			tasks.mu.Unlock()
+			if deleted != 1 {
+				t.Fatalf("expected backing task deleted once, got %d", deleted)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expired session %s was not reaped", sess.Id)
 }

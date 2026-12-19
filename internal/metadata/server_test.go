@@ -449,3 +449,86 @@ func TestMetadataServer_PushesOffByDefault(t *testing.T) {
 		t.Fatalf("task push without OnTask: got %d, want it refused", resp.StatusCode)
 	}
 }
+
+func TestMetadataServer_ForkReassignTaskPush(t *testing.T) {
+	var taskCalls int
+	var srv *Server
+	srv = NewServer(0, nil, nil, ServerOptions{
+		OnTask: func(task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+			taskCalls++
+			srv.UpdateState(task, ws)
+			return nil
+		},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+
+	post := func(body string, headers map[string]string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, "http://"+srv.probeAddr+v1alpha1.RunnerTaskPath, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/yaml")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(b))
+	}
+
+	parentYAML := "metadata: {atespace: default, name: parent, uid: u1}\nspec: {}\n"
+	if code, body := post(parentYAML, nil); code != http.StatusOK {
+		t.Fatalf("parent push: got %d (%s), want 200", code, body)
+	}
+	if taskCalls != 1 {
+		t.Fatalf("taskCalls = %d, want 1", taskCalls)
+	}
+
+	// Normal mismatched task push must still return 409 without calling OnTask.
+	otherYAML := "metadata: {atespace: default, name: other, uid: u2}\nspec: {}\n"
+	if code, body := post(otherYAML, nil); code != http.StatusConflict {
+		t.Fatalf("mismatched push: got %d (%s), want 409", code, body)
+	}
+
+	// Forked task push with sourceTag updates served identity in place without re-running OnTask.
+	forkYAML := "metadata: {atespace: default, name: fork-1, uid: u3}\nspec: {sourceTag: snap-1}\n"
+	if code, body := post(forkYAML, nil); code != http.StatusOK {
+		t.Fatalf("fork push (sourceTag): got %d (%s), want 200", code, body)
+	}
+	if taskCalls != 1 {
+		t.Fatalf("fork push re-ran OnTask: taskCalls = %d, want 1", taskCalls)
+	}
+
+	resp, err := http.Get(srv.MetadataURL() + "/metadata/v1alpha1/ax/task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(metaBody), "name: fork-1") || !strings.Contains(string(metaBody), "uid: u3") {
+		t.Fatalf("metadata /task not updated after fork push:\n%s", string(metaBody))
+	}
+
+	// Subsequent retry of the reassigned fork succeeds without sourceTag or header.
+	retryYAML := "metadata: {atespace: default, name: fork-1, uid: u3}\nspec: {}\n"
+	if code, body := post(retryYAML, nil); code != http.StatusOK {
+		t.Fatalf("fork retry push: got %d (%s), want 200", code, body)
+	}
+
+	// Reassignment also works via explicit X-AX-Allow-Reassign header.
+	fork2YAML := "metadata: {atespace: default, name: fork-2, uid: u4}\nspec: {}\n"
+	if code, body := post(fork2YAML, map[string]string{HeaderAllowReassign: "true"}); code != http.StatusOK {
+		t.Fatalf("fork push (header): got %d (%s), want 200", code, body)
+	}
+	if taskCalls != 1 {
+		t.Fatalf("header fork push re-ran OnTask: taskCalls = %d, want 1", taskCalls)
+	}
+}

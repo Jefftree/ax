@@ -531,6 +531,25 @@ func (s *MemoryStore) GetSession(ctx context.Context, atespace, id string) (*sto
 	return cloneSessionRecord(&stored.rec), nil
 }
 
+// ListSessions implements store.Store.
+func (s *MemoryStore) ListSessions(ctx context.Context, atespace string) ([]*store.SessionRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if atespace == "" {
+		atespace = v1alpha1.DefaultAtespace
+	}
+	var out []*store.SessionRecord
+	for _, stored := range s.sessions {
+		if atespace == "*" || stored.rec.Session.GetAtespace() == atespace {
+			out = append(out, cloneSessionRecord(&stored.rec))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Session.GetId() < out[j].Session.GetId()
+	})
+	return out, nil
+}
+
 // UpdateSession implements store.Store.
 func (s *MemoryStore) UpdateSession(ctx context.Context, rec *store.SessionRecord, events []*v1alpha1.Event, state []byte) error {
 	s.mu.Lock()

@@ -239,7 +239,12 @@ type TaskSpec struct {
 	Gateway *GatewayRef `protobuf:"bytes,8,opt,name=gateway,proto3" json:"gateway,omitempty"`
 	// Logical multi-turn session / conversation thread ID. Defaults to
 	// metadata.uid on CreateTask if unset.
-	SessionId     string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Optional Substrate snapshot tag name used to seed the task's actor
+	// (for example when forking a session).
+	//
+	// +k8s:optional
+	SourceTag     string `protobuf:"bytes,10,opt,name=source_tag,json=sourceTag,proto3" json:"source_tag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -333,6 +338,13 @@ func (x *TaskSpec) GetGateway() *GatewayRef {
 func (x *TaskSpec) GetSessionId() string {
 	if x != nil {
 		return x.SessionId
+	}
+	return ""
+}
+
+func (x *TaskSpec) GetSourceTag() string {
+	if x != nil {
+		return x.SourceTag
 	}
 	return ""
 }
@@ -909,7 +921,7 @@ const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x123\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x17.ax.v1alpha1.ObjectMetaR\bmetadata\x12)\n" +
 	"\x04spec\x18\x04 \x01(\v2\x15.ax.v1alpha1.TaskSpecR\x04spec\x12/\n" +
-	"\x06status\x18\x05 \x01(\v2\x17.ax.v1alpha1.TaskStatusR\x06status\"\xf6\x02\n" +
+	"\x06status\x18\x05 \x01(\v2\x17.ax.v1alpha1.TaskStatusR\x06status\"\x95\x03\n" +
 	"\bTaskSpec\x12.\n" +
 	"\aprofile\x18\x01 \x01(\v2\x14.ax.v1alpha1.ProfileR\aprofile\x12\x1a\n" +
 	"\bcommands\x18\x02 \x03(\tR\bcommands\x12%\n" +
@@ -920,7 +932,10 @@ const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\x04goal\x18\a \x01(\v2\x11.ax.v1alpha1.GoalR\x04goal\x121\n" +
 	"\agateway\x18\b \x01(\v2\x17.ax.v1alpha1.GatewayRefR\agateway\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\t \x01(\tR\tsessionId\"2\n" +
+	"session_id\x18\t \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"source_tag\x18\n" +
+	" \x01(\tR\tsourceTag\"2\n" +
 	"\x06EnvVar\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\"\x1a\n" +

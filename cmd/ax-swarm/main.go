@@ -1,0 +1,486 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command ax-swarm runs the modular swarm coordination server, the in-sandbox
+// MCP tool bridge, or a full local swarm run compatible with bench/tier2.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/google/ax/internal/swarm/axbackend"
+	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/gate"
+	"github.com/google/ax/internal/swarm/mcp"
+	"github.com/google/ax/internal/swarm/orchestrator"
+	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		err = runServe(ctx, os.Args[2:])
+	case "mcp":
+		err = runMCP(ctx, os.Args[2:])
+	case "run":
+		err = runSwarm(ctx, os.Args[2:])
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ax-swarm %s: %v\n", os.Args[1], err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: ax-swarm <serve|mcp|run> [flags]")
+}
+
+func runServe(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	listen := fs.String("listen", "127.0.0.1:0", "listen address")
+	repoDir := fs.String("repo", ".", "git repository directory")
+	mode := fs.String("mode", string(gate.ModeCollaborative), "gate mode: collaborative or speculative")
+	verifyCmd := fs.String("verify", "", "verify command (executed via bash -c)")
+	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
+	tokenEnv := fs.String("token-env", "AX_SWARM_TOKEN", "env var holding bearer token")
+	tokenFile := fs.String("token-file", "", "file holding bearer token")
+	postgresURL := fs.String("postgres-url", "", "optional PostgreSQL URL for persistent board store")
+	swarmID := fs.String("swarm-id", "default", "swarm namespace in PostgreSQL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	token, err := mcp.LoadToken(*tokenEnv, *tokenFile)
+	if err != nil {
+		var buf [32]byte
+		if _, rerr := rand.Read(buf[:]); rerr != nil {
+			return rerr
+		}
+		token = hex.EncodeToString(buf[:])
+		fmt.Fprintln(os.Stderr, "warning: no bearer token supplied; generated ephemeral token (set --token-env or --token-file to share with workers)")
+	}
+
+	var b board.Store
+	if *postgresURL != "" {
+		pool, err := pgxpool.New(ctx, *postgresURL)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		b, err = board.NewPostgresStore(ctx, pool, *swarmID)
+		if err != nil {
+			return err
+		}
+	} else {
+		b = board.NewMemoryStore()
+	}
+	defer b.Close()
+
+	g, err := gate.New(ctx, gate.Config{
+		RepoDir:   *repoDir,
+		Mode:      gate.Mode(*mode),
+		FastCheck: shellArgv(*fastCheck),
+		VerifyCmd: shellArgv(*verifyCmd),
+		Board:     b,
+	})
+	if err != nil {
+		return err
+	}
+
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: mcp.NewHTTPServer(b, g, token, nil)}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+	fmt.Fprintf(os.Stdout, "http://%s\n", ln.Addr().String())
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func runMCP(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	serverURL := fs.String("url", os.Getenv("AX_SWARM_URL"), "swarm HTTP server URL")
+	worker := fs.String("worker", os.Getenv("AX_SWARM_WORKER"), "worker identifier")
+	workDir := fs.String("workdir", defaultEnv("AX_SWARM_WORKDIR", "."), "worker git repository directory")
+	tokenEnv := fs.String("token-env", "AX_SWARM_TOKEN", "env var holding bearer token")
+	tokenFile := fs.String("token-file", "", "file holding bearer token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *serverURL == "" {
+		return fmt.Errorf("--url or AX_SWARM_URL is required")
+	}
+	if *worker == "" {
+		return fmt.Errorf("--worker or AX_SWARM_WORKER is required")
+	}
+	token, err := mcp.LoadToken(*tokenEnv, *tokenFile)
+	if err != nil {
+		return err
+	}
+	client := mcp.NewClient(*serverURL, token, *worker)
+	srv := mcp.NewServer(client, *workDir)
+	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+}
+
+func runSwarm(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	taskDir := fs.String("task-dir", defaultEnv("WORKDIR", "."), "target repository or Tier 2 task directory")
+	promptPath := fs.String("prompt", os.Getenv("PROMPT"), "path to PROMPT.md (defaults to <task-dir>/PROMPT.md)")
+	strategy := fs.String("strategy", string(orchestrator.StrategyAuto), "strategy: auto, collab, speculative")
+	mode := fs.String("mode", "", "execution mode: auto, collab, speculative, single (overrides --strategy)")
+	workers := fs.Int("workers", 3, "number of parallel workers")
+	maxRetries := fs.Int("max-retries", 1, "max retries per worker on gate rejection")
+	backendKind := fs.String("backend", "subprocess", "worker backend: subprocess or ax")
+	workerCmd := fs.String("worker-cmd", os.Getenv("AX_SWARM_WORKER_CMD"), "shell command to execute each worker (subprocess backend)")
+	axServer := fs.String("ax-server", defaultEnv("AX_SERVER", "127.0.0.1:8080"), "ax-server gRPC address (ax backend)")
+	atespace := fs.String("atespace", v1alpha1.DefaultAtespace, "AX atespace (ax backend)")
+	gateway := fs.String("gateway", "gemini-gw", "AX egress gateway name (ax backend)")
+	agentName := fs.String("agent", "agy", "agent harness name: agy, claude, codex, or fast (ax backend)")
+	modelName := fs.String("model", "", "optional model override (ax backend)")
+	modelCoordinator := fs.String("model-coordinator", "", "optional model override for coordinator turns")
+	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
+	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
+	image := fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image for creating cached workspaces (ax backend)")
+	workspaceName := fs.String("workspace", "", "optional pre-created AX Workspace name (ax backend)")
+	useFork := fs.Bool("fork", true, "spawn workers via ForkSession from a shared base session (ax backend)")
+	fidelity := fs.String("fidelity", "memory", "snapshot fidelity: memory, rootfs, or volumes (ax backend)")
+	idleGrace := fs.Int("idle-grace", 60, "session idle-suspend grace period in seconds (ax backend)")
+	verifyCmd := fs.String("verify", "", "verify command (executed via bash -c; defaults to 'go test ./...' if go.mod exists)")
+	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
+	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
+	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	effectiveMode := strings.ToLower(strings.TrimSpace(*mode))
+	if effectiveMode == "" {
+		effectiveMode = strings.ToLower(strings.TrimSpace(*strategy))
+	}
+	switch effectiveMode {
+	case "auto", "collab", "speculative", "single":
+	default:
+		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, or single)", effectiveMode)
+	}
+
+	absDir, err := filepath.Abs(*taskDir)
+	if err != nil {
+		return err
+	}
+	pp := *promptPath
+	if pp == "" {
+		pp = filepath.Join(absDir, "PROMPT.md")
+	}
+	promptBytes, err := os.ReadFile(pp)
+	if err != nil {
+		return fmt.Errorf("read prompt %s: %w", pp, err)
+	}
+
+	var tempPtr *float64
+	if *temp >= 0 {
+		t := *temp
+		tempPtr = &t
+	}
+	coordModel := *modelCoordinator
+	if coordModel == "" {
+		coordModel = *modelName
+	}
+	workerModel := *modelWorker
+	if workerModel == "" {
+		workerModel = *modelName
+	}
+
+	var backend orchestrator.WorkerBackend
+	switch strings.ToLower(strings.TrimSpace(*backendKind)) {
+	case "subprocess":
+		backend = &orchestrator.SubprocessBackend{Command: *workerCmd}
+	case "ax":
+		parsedFidelity, ferr := axbackend.ParseSnapshotFidelity(*fidelity)
+		if ferr != nil {
+			return ferr
+		}
+		target := strings.TrimPrefix(*axServer, "http://")
+		conn, derr := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if derr != nil {
+			return fmt.Errorf("dial ax-server %s: %w", *axServer, derr)
+		}
+		defer conn.Close()
+		var extraEnv map[string]string
+		if *modelName != "" && *agentName == "agy" {
+			extraEnv = map[string]string{"AGY_MODEL": *modelName}
+		}
+		axb, berr := axbackend.New(axbackend.Config{
+			AXClient:         v1alpha1.NewAXClient(conn),
+			AgentClient:      v1alpha1.NewAgentServiceClient(conn),
+			Atespace:         *atespace,
+			Gateway:          *gateway,
+			Agent:            *agentName,
+			Model:            *modelName,
+			ModelCoordinator: coordModel,
+			ModelWorker:      workerModel,
+			Temperature:      tempPtr,
+			Image:            *image,
+			WorkspaceName:    *workspaceName,
+			UseFork:          *useFork && effectiveMode != "single",
+			SnapshotFidelity: parsedFidelity,
+			IdleGraceSeconds: int32(*idleGrace),
+			Env:              extraEnv,
+		})
+		if berr != nil {
+			return berr
+		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = axb.Close(cleanCtx)
+		}()
+		backend = axb
+	default:
+		return fmt.Errorf("unsupported backend %q (want subprocess or ax)", *backendKind)
+	}
+
+	if effectiveMode == "single" {
+		runCtx := ctx
+		if *timeout > 0 {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeout(ctx, *timeout)
+			defer cancel()
+		}
+		basePrompt := string(promptBytes) + "\n\n" + orchestrator.InPlaceEditRule
+		if starter := orchestrator.FormatStarterFiles(absDir); starter != "" {
+			basePrompt += "\n\n" + starter
+		}
+		retries := max(0, *maxRetries)
+		var (
+			totalTokens   int64
+			promptTokens  int64
+			outputTokens  int64
+			cachedTokens  int64
+			thoughtTokens int64
+			feedback      string
+			merged        int
+			errMsg        string
+			werr          error
+		)
+		for attempt := 0; attempt <= retries; attempt++ {
+			prompt := basePrompt
+			if feedback != "" {
+				prompt += "\n\nPrevious attempt was rejected:\n" + feedback + "\nPlease fix it in place."
+			}
+			var wres orchestrator.WorkerResult
+			wres, werr = backend.RunWorker(runCtx, orchestrator.WorkerTask{
+				WorkerID:    "single-1",
+				Role:        "single",
+				Prompt:      prompt,
+				WorkDir:     absDir,
+				Attempt:     attempt,
+				Feedback:    feedback,
+				Model:       workerModel,
+				Temperature: tempPtr,
+			})
+			totalTokens += wres.Tokens
+			promptTokens += wres.PromptTokens
+			outputTokens += wres.OutputTokens
+			cachedTokens += wres.CachedTokens
+			thoughtTokens += wres.ThoughtTokens
+			errMsg = wres.Error
+			if werr != nil {
+				if errMsg == "" {
+					errMsg = werr.Error()
+				}
+				break
+			}
+			if strings.TrimSpace(wres.Patch) == "" {
+				merged = 1
+				break
+			}
+			if verr := gate.ValidatePatchForRepo(wres.Patch, absDir); verr != nil {
+				feedback = verr.Error()
+				errMsg = verr.Error()
+				werr = verr
+				continue
+			}
+			if aerr := applyPatch(runCtx, absDir, wres.Patch); aerr != nil {
+				errMsg = aerr.Error()
+				werr = aerr
+			} else {
+				merged = 1
+			}
+			break
+		}
+		emitRunJSON(runJSON{
+			Tokens:        totalTokens,
+			PromptTokens:  promptTokens,
+			OutputTokens:  outputTokens,
+			CachedTokens:  cachedTokens,
+			ThoughtTokens: thoughtTokens,
+			Error:         errMsg,
+			Strategy:      "single",
+			Merged:        merged,
+		})
+		if werr != nil {
+			return fmt.Errorf("single worker failed: %w", werr)
+		}
+		return nil
+	}
+
+	vCmd := *verifyCmd
+	if vCmd == "" {
+		if _, err := os.Stat(filepath.Join(absDir, "go.mod")); err == nil {
+			vCmd = "GOTOOLCHAIN=local go test ./..."
+		}
+	}
+
+	// Tier 2 copies task fixtures into a plain directory without .git; initialize
+	// a temporary baseline commit if needed and clean .git up on exit.
+	cleanupGit, err := ensureGitRepo(ctx, absDir)
+	if err != nil {
+		return err
+	}
+	defer cleanupGit()
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		RepoDir:          absDir,
+		Prompt:           string(promptBytes),
+		Strategy:         orchestrator.Strategy(effectiveMode),
+		Workers:          *workers,
+		MaxRetries:       *maxRetries,
+		FastCheck:        shellArgv(*fastCheck),
+		VerifyCmd:        shellArgv(vCmd),
+		VerifyTimeout:    2 * time.Minute,
+		MaxTokens:        *maxTokens,
+		MaxWallClock:     *timeout,
+		ModelCoordinator: coordModel,
+		ModelWorker:      workerModel,
+		Temperature:      tempPtr,
+		Backend:          backend,
+	})
+	if err != nil {
+		return err
+	}
+
+	res := orch.Run(ctx)
+	emitRunJSON(runJSON{
+		Tokens:        res.TokensUsed,
+		PromptTokens:  res.PromptTokens,
+		OutputTokens:  res.OutputTokens,
+		CachedTokens:  res.CachedTokens,
+		ThoughtTokens: res.ThoughtTokens,
+		Error:         res.Error,
+		Strategy:      string(res.Strategy),
+		Merged:        res.Merged,
+	})
+	if !res.Success {
+		return fmt.Errorf("swarm did not succeed: %s", res.Error)
+	}
+	return nil
+}
+
+type runJSON struct {
+	Tokens        int64  `json:"tokens"`
+	PromptTokens  int64  `json:"prompt_tokens,omitempty"`
+	OutputTokens  int64  `json:"output_tokens,omitempty"`
+	CachedTokens  int64  `json:"cached_tokens,omitempty"`
+	ThoughtTokens int64  `json:"thought_tokens,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Strategy      string `json:"strategy"`
+	Merged        int    `json:"merged"`
+}
+
+func emitRunJSON(resp runJSON) {
+	// Emit Tier 2 runner's expected final JSON line: {"tokens": N, "error": "..."}.
+	raw, _ := json.Marshal(resp)
+	fmt.Println(string(raw))
+}
+
+func applyPatch(ctx context.Context, dir, patch string) error {
+	cmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(patch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func ensureGitRepo(ctx context.Context, dir string) (func(), error) {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		return func() {}, nil
+	}
+	steps := [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "ax-swarm"},
+		{"config", "user.email", "ax-swarm@local"},
+		{"add", "-A"},
+		{"commit", "-m", "baseline"},
+	}
+	for _, args := range steps {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	return func() { _ = os.RemoveAll(filepath.Join(dir, ".git")) }, nil
+}
+
+func shellArgv(cmd string) []string {
+	if strings.TrimSpace(cmd) == "" {
+		return nil
+	}
+	return []string{"bash", "-c", cmd}
+}
+
+func defaultEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

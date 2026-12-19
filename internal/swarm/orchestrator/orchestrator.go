@@ -1,0 +1,818 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package orchestrator coordinates parallel swarm workers across collaborative
+// (file-scoped decomposition + serialized merge gate) and speculative
+// (diverse parallel hypotheses + leaderboard selection) strategies.
+package orchestrator
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/gate"
+	"github.com/google/ax/internal/swarm/mcp"
+)
+
+// Strategy determines how the orchestrator decomposes and integrates work.
+type Strategy string
+
+const (
+	StrategyAuto        Strategy = "auto"
+	StrategyCollab      Strategy = "collab"
+	StrategySpeculative Strategy = "speculative"
+)
+
+// InPlaceEditRule instructs workers to modify existing root files rather than
+// creating nested Go modules or duplicate packages.
+const InPlaceEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing."
+
+var (
+	goTestRaceFlagRe = regexp.MustCompile("(?i)`?go\\s+test[^`\\n]*-race[^`\\n]*`?")
+	fixVerbRe        = regexp.MustCompile(`(?i)\b(fix|debug|resolve|eliminate|diagnose|repair)\b`)
+	fixTargetRe      = regexp.MustCompile(`(?i)\b(bugs?|races?|data\s+race|deadlocks?|leaks?|goroutine\s+leak|stale|concurrency\s+bugs?)\b`)
+	optimizeRe       = regexp.MustCompile(`(?i)\b(optimi[sz]e|optimi[sz]ation|speed\s+up|faster\s+than|performance\s+target|improve\s+benchmark|beat\s+(the\s+)?benchmark|benchmark\s+target|reduce\s+latency|reduce\s+allocations?|maximum\s+throughput|throughput)\b`)
+)
+
+var hypothesisAngles = []string{
+	"Focus on the smallest, most surgical fix preserving existing structure.",
+	"Focus on a clean structural or algorithmic redesign targeting the root cause.",
+	"Focus on low-allocation, minimal-contention concurrency and fast-path execution.",
+	"Focus on a defensive implementation with strict invariants and edge-case coverage.",
+}
+
+// SelectStrategy resolves StrategyAuto from prompt intent.
+func SelectStrategy(prompt string, requested Strategy) Strategy {
+	return SelectStrategyForRepo(prompt, "", requested)
+}
+
+// SelectStrategyForRepo resolves StrategyAuto from prompt intent and starter
+// .go files in repoDir (excluding verify/). It selects StrategySpeculative only
+// when the prompt explicitly asks to fix existing bugs/races/deadlocks/leaks or
+// optimize existing code, and (for Go repos) non-stub starter .go files exist.
+func SelectStrategyForRepo(prompt, repoDir string, requested Strategy) Strategy {
+	if requested == StrategyCollab || requested == StrategySpeculative {
+		return requested
+	}
+	if !promptWantsSpeculative(prompt) {
+		return StrategyCollab
+	}
+	if repoDir != "" && !hasNonStubGoFiles(repoDir) {
+		return StrategyCollab
+	}
+	return StrategySpeculative
+}
+
+func promptWantsSpeculative(prompt string) bool {
+	cleaned := goTestRaceFlagRe.ReplaceAllString(prompt, " ")
+	if optimizeRe.MatchString(cleaned) {
+		return true
+	}
+	return fixVerbRe.MatchString(cleaned) && fixTargetRe.MatchString(cleaned)
+}
+
+func hasNonStubGoFiles(repoDir string) bool {
+	var (
+		hasGoMod    bool
+		goFiles     int
+		hasRealFunc bool
+		fset        = token.NewFileSet()
+	)
+	hasStub := false
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", ".ax", ".uniharness", "verify", "vendor":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "go.mod" {
+			hasGoMod = true
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		goFiles++
+		src, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		lower := strings.ToLower(string(src))
+		if strings.Contains(lower, "not implemented") || strings.Contains(lower, "errnotimplemented") {
+			hasStub = true
+			return filepath.SkipAll
+		}
+		file, perr := parser.ParseFile(fset, p, src, parser.ParseComments)
+		if perr != nil {
+			return nil
+		}
+		for _, cg := range file.Comments {
+			if strings.Contains(strings.ToUpper(cg.Text()), "TODO") {
+				hasStub = true
+				return filepath.SkipAll
+			}
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && len(fn.Body.List) >= 2 {
+				hasRealFunc = true
+			}
+		}
+		return nil
+	})
+	if hasStub {
+		return false
+	}
+	if goFiles == 0 {
+		return !hasGoMod
+	}
+	return hasRealFunc
+}
+
+// WorkerTask describes a single worker execution unit.
+type WorkerTask struct {
+	WorkerID    string
+	Role        string // "coordinator", "worker", "speculative", or "single"
+	Prompt      string
+	WorkDir     string
+	BaseSHA     string
+	BasePatch   string
+	OwnedPaths  []string
+	Attempt     int
+	Feedback    string
+	BoardURL    string
+	Token       string
+	Model       string
+	Temperature *float64
+}
+
+// WorkerResult summarizes the outcome of a single RunWorker invocation.
+type WorkerResult struct {
+	Summary       string `json:"summary,omitempty"`
+	Tokens        int64  `json:"tokens,omitempty"`
+	PromptTokens  int64  `json:"prompt_tokens,omitempty"`
+	OutputTokens  int64  `json:"output_tokens,omitempty"`
+	CachedTokens  int64  `json:"cached_tokens,omitempty"`
+	ThoughtTokens int64  `json:"thought_tokens,omitempty"`
+	Submitted     bool   `json:"submitted,omitempty"`
+	Patch         string `json:"patch,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// WorkerBackend executes an isolated worker task.
+//
+// Integration point with H1: implement WorkerBackend with an adapter wrapping
+// AgentServiceClient.CreateSession / ForkSession / SendEvents / StreamEvents,
+// passing task.BoardURL and task.Token into the worker sandbox's MCP config.
+type WorkerBackend interface {
+	RunWorker(ctx context.Context, task WorkerTask) (WorkerResult, error)
+}
+
+// SubprocessBackend runs each worker by executing a shell command with task
+// metadata provided via AX_SWARM_* environment variables.
+type SubprocessBackend struct {
+	Command string
+}
+
+// RunWorker executes SubprocessBackend.Command in task.WorkDir.
+func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+	if strings.TrimSpace(b.Command) == "" {
+		return WorkerResult{}, fmt.Errorf("subprocess command is required")
+	}
+	promptFile, err := os.CreateTemp("", "ax-swarm-prompt-*.md")
+	if err != nil {
+		return WorkerResult{}, err
+	}
+	promptPath := promptFile.Name()
+	_, werr := promptFile.WriteString(task.Prompt)
+	_ = promptFile.Close()
+	defer os.Remove(promptPath)
+	if werr != nil {
+		return WorkerResult{}, werr
+	}
+
+	cmd := exec.CommandContext(ctx, "bash", "-c", b.Command)
+	cmd.Dir = task.WorkDir
+	cmd.Env = append(os.Environ(),
+		"AX_SWARM_WORKER="+task.WorkerID,
+		"AX_SWARM_URL="+task.BoardURL,
+		"AX_SWARM_TOKEN="+task.Token,
+		"AX_SWARM_WORKDIR="+task.WorkDir,
+		"AX_SWARM_PROMPT="+promptPath,
+		"AX_SWARM_BASE_SHA="+task.BaseSHA,
+		"AX_SWARM_ATTEMPT="+strconv.Itoa(task.Attempt),
+		"AX_SWARM_FEEDBACK="+task.Feedback,
+		"AX_SWARM_PATHS="+strings.Join(task.OwnedPaths, ","),
+	)
+	if task.Role != "" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_ROLE="+task.Role)
+	}
+	if task.Model != "" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_MODEL="+task.Model)
+	}
+	if task.Temperature != nil {
+		cmd.Env = append(cmd.Env, "AX_SWARM_TEMP="+strconv.FormatFloat(*task.Temperature, 'f', -1, 64))
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+
+	var res WorkerResult
+	if lines := strings.Split(strings.TrimSpace(stdout.String()), "\n"); len(lines) > 0 {
+		_ = json.Unmarshal([]byte(lines[len(lines)-1]), &res)
+	}
+	if runErr != nil {
+		if res.Error == "" {
+			res.Error = strings.TrimSpace(stderr.String())
+		}
+		return res, fmt.Errorf("worker %s: %w (%s)", task.WorkerID, runErr, res.Error)
+	}
+	return res, nil
+}
+
+// SubtaskSpec allows callers to override automatic file decomposition in collab mode.
+type SubtaskSpec struct {
+	WorkerID   string
+	Prompt     string
+	OwnedPaths []string
+	DependsOn  []string
+}
+
+// Config configures an Orchestrator run.
+type Config struct {
+	RepoDir          string
+	Prompt           string
+	Strategy         Strategy
+	Workers          int
+	MaxRetries       int
+	FastCheck        []string
+	VerifyCmd        []string
+	VerifyTimeout    time.Duration
+	MaxTokens        int64
+	MaxWallClock     time.Duration
+	StallTimeout     time.Duration
+	StallMaxRepeats  int
+	ClaimTTL         time.Duration
+	ContractFirst    *bool
+	ModelCoordinator string
+	ModelWorker      string
+	Temperature      *float64
+	Board            board.Store
+	Backend          WorkerBackend
+	Subtasks         []SubtaskSpec
+	Env              []string
+}
+
+// RunResult summarizes a completed swarm run.
+type RunResult struct {
+	Strategy       Strategy      `json:"strategy"`
+	Success        bool          `json:"success"`
+	BaseSHA        string        `json:"base_sha,omitempty"`
+	BestWorker     string        `json:"best_worker,omitempty"`
+	BestScore      float64       `json:"best_score,omitempty"`
+	TokensUsed     int64         `json:"tokens_used"`
+	PromptTokens   int64         `json:"prompt_tokens,omitempty"`
+	OutputTokens   int64         `json:"output_tokens,omitempty"`
+	CachedTokens   int64         `json:"cached_tokens,omitempty"`
+	ThoughtTokens  int64         `json:"thought_tokens,omitempty"`
+	Merged         int           `json:"merged"`
+	Rejected       int           `json:"rejected"`
+	StalledWorkers []string      `json:"stalled_workers,omitempty"`
+	Duration       time.Duration `json:"duration"`
+	Error          string        `json:"error,omitempty"`
+}
+
+// Orchestrator runs a swarm against a single git repository.
+type Orchestrator struct {
+	cfg Config
+}
+
+// New creates an Orchestrator with sensible defaults applied.
+func New(cfg Config) (*Orchestrator, error) {
+	if cfg.RepoDir == "" {
+		return nil, fmt.Errorf("repo dir is required")
+	}
+	if cfg.Backend == nil {
+		return nil, fmt.Errorf("worker backend is required")
+	}
+	if cfg.Workers <= 0 {
+		cfg.Workers = 3
+	}
+	if cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
+	}
+	if cfg.ClaimTTL <= 0 {
+		cfg.ClaimTTL = 5 * time.Minute
+	}
+	if cfg.StallMaxRepeats <= 0 {
+		cfg.StallMaxRepeats = 2
+	}
+	return &Orchestrator{cfg: cfg}, nil
+}
+
+// Run executes the configured swarm strategy and returns the final RunResult.
+func (o *Orchestrator) Run(ctx context.Context) RunResult {
+	start := time.Now()
+	strat := SelectStrategyForRepo(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy)
+	res := RunResult{Strategy: strat}
+
+	if o.cfg.MaxWallClock > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, o.cfg.MaxWallClock)
+		defer cancel()
+	}
+
+	b := o.cfg.Board
+	ownsBoard := false
+	if b == nil {
+		b = board.NewMemoryStore()
+		ownsBoard = true
+	}
+	if ownsBoard {
+		defer b.Close()
+	}
+
+	gateMode := gate.ModeCollaborative
+	if strat == StrategySpeculative {
+		gateMode = gate.ModeSpeculative
+	}
+	g, err := gate.New(ctx, gate.Config{
+		RepoDir:       o.cfg.RepoDir,
+		Mode:          gateMode,
+		FastCheck:     o.cfg.FastCheck,
+		VerifyCmd:     o.cfg.VerifyCmd,
+		VerifyTimeout: o.cfg.VerifyTimeout,
+		Board:         b,
+		Env:           o.cfg.Env,
+	})
+	if err != nil {
+		res.Error = fmt.Sprintf("init gate: %v", err)
+		res.Duration = time.Since(start)
+		return res
+	}
+
+	budget := NewBudgetTracker(o.cfg.MaxTokens, o.cfg.MaxWallClock)
+	stall := NewStallDetector(o.cfg.StallTimeout, o.cfg.StallMaxRepeats)
+
+	token, err := randomToken()
+	if err != nil {
+		res.Error = fmt.Sprintf("generate token: %v", err)
+		res.Duration = time.Since(start)
+		return res
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		res.Error = fmt.Sprintf("listen: %v", err)
+		res.Duration = time.Since(start)
+		return res
+	}
+	httpSrv := &http.Server{Handler: mcp.NewHTTPServer(b, g, token, budget.Snapshot)}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+	boardURL := "http://" + ln.Addr().String()
+
+	if strat == StrategySpeculative {
+		o.runSpeculative(ctx, b, g, budget, stall, boardURL, token, &res)
+	} else {
+		o.runCollab(ctx, b, g, budget, stall, boardURL, token, &res)
+	}
+
+	res.BaseSHA = g.BaseSHA()
+	res.TokensUsed = budget.TokensUsed()
+	res.PromptTokens, res.OutputTokens, res.CachedTokens, res.ThoughtTokens = budget.Breakdown()
+	res.StalledWorkers = stall.StalledWorkers()
+	res.Duration = time.Since(start)
+	return res
+}
+
+func (o *Orchestrator) runCollab(
+	ctx context.Context,
+	b board.Store,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	stall *StallDetector,
+	boardURL, token string,
+	res *RunResult,
+) {
+	subtasks := o.cfg.Subtasks
+	if len(subtasks) == 0 && o.useContractFirst() {
+		subtasks = o.planContractFirst(ctx, b, g, budget, boardURL, token)
+	}
+	if len(subtasks) == 0 {
+		subtasks = decomposeFiles(o.cfg.RepoDir, o.cfg.Prompt, o.cfg.Workers)
+	}
+	if len(subtasks) == 0 {
+		subtasks = []SubtaskSpec{{WorkerID: "worker-1", Prompt: o.cfg.Prompt}}
+	}
+
+	var (
+		merged   atomic.Int64
+		rejected atomic.Int64
+	)
+
+	starterSection := FormatStarterFiles(o.cfg.RepoDir)
+	for _, wave := range buildWaves(subtasks) {
+		var wg sync.WaitGroup
+		for _, st := range wave {
+			wg.Add(1)
+			go func(spec SubtaskSpec) {
+				defer wg.Done()
+				wt, err := createWorktree(ctx, o.cfg.RepoDir, g.BaseSHA())
+				if err != nil {
+					stall.RecordError(spec.WorkerID, err.Error())
+					return
+				}
+				defer removeWorktree(o.cfg.RepoDir, wt)
+
+				if len(spec.OwnedPaths) > 0 {
+					if _, err := b.Claim(ctx, spec.WorkerID, spec.OwnedPaths, o.cfg.ClaimTTL); err != nil {
+						_, _ = b.Post(ctx, board.Entry{
+							Kind: board.KindMessage,
+							From: "orchestrator",
+							To:   "@" + spec.WorkerID,
+							Body: "claim conflict: " + err.Error(),
+						})
+						stall.RecordError(spec.WorkerID, err.Error())
+						return
+					}
+					defer func() { _ = b.Release(context.Background(), spec.WorkerID, nil) }()
+				}
+
+				var feedback string
+				for attempt := 0; attempt <= o.cfg.MaxRetries; attempt++ {
+					if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
+						return
+					}
+					baseSHA := g.BaseSHA()
+					if attempt > 0 {
+						if err := resetWorktree(ctx, wt, baseSHA); err != nil {
+							stall.RecordError(spec.WorkerID, err.Error())
+							return
+						}
+					}
+					var basePatch string
+					if baseSHA != g.OrigBaseSHA() {
+						if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
+							basePatch = p
+						}
+					}
+					task := WorkerTask{
+						WorkerID:    spec.WorkerID,
+						Role:        "worker",
+						Prompt:      buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback),
+						WorkDir:     wt,
+						BaseSHA:     baseSHA,
+						BasePatch:   basePatch,
+						OwnedPaths:  spec.OwnedPaths,
+						Attempt:     attempt,
+						Feedback:    feedback,
+						BoardURL:    boardURL,
+						Token:       token,
+						Model:       o.cfg.ModelWorker,
+						Temperature: o.cfg.Temperature,
+					}
+					wres, err := o.cfg.Backend.RunWorker(ctx, task)
+					budget.AddResult(wres)
+					if err != nil {
+						feedback = err.Error()
+						rejected.Add(1)
+						if stall.RecordError(spec.WorkerID, feedback) {
+							return
+						}
+						continue
+					}
+					if wres.Submitted {
+						merged.Add(1)
+						stall.RecordProgress(spec.WorkerID)
+						return
+					}
+					patch := wres.Patch
+					if patch == "" {
+						var perr error
+						patch, perr = gate.CaptureDiff(ctx, wt)
+						if perr != nil {
+							feedback = perr.Error()
+							if stall.RecordError(spec.WorkerID, feedback) {
+								return
+							}
+							continue
+						}
+					}
+					if strings.TrimSpace(patch) == "" {
+						return
+					}
+					gres := g.Submit(ctx, gate.Submission{
+						Worker:  spec.WorkerID,
+						BaseSHA: baseSHA,
+						Patch:   patch,
+						Summary: wres.Summary,
+					})
+					if gres.Accepted {
+						merged.Add(1)
+						stall.RecordProgress(spec.WorkerID)
+						return
+					}
+					rejected.Add(1)
+					feedback = strings.TrimSpace(gres.Error + "\n" + gres.Output)
+					if stall.RecordError(spec.WorkerID, feedback) {
+						return
+					}
+				}
+			}(st)
+		}
+		wg.Wait()
+	}
+
+	res.Merged = int(merged.Load())
+	res.Rejected = int(rejected.Load())
+	res.Success = res.Merged > 0
+}
+
+func (o *Orchestrator) runSpeculative(
+	ctx context.Context,
+	b board.Store,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	stall *StallDetector,
+	boardURL, token string,
+	res *RunResult,
+) {
+	var (
+		wg       sync.WaitGroup
+		accepted atomic.Int64
+		rejected atomic.Int64
+	)
+
+	origSHA := g.OrigBaseSHA()
+	starterSection := FormatStarterFiles(o.cfg.RepoDir)
+	for i := 0; i < o.cfg.Workers; i++ {
+		workerID := fmt.Sprintf("spec-%d", i+1)
+		angle := hypothesisAngles[i%len(hypothesisAngles)]
+		wg.Add(1)
+		go func(id, hint string) {
+			defer wg.Done()
+			if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
+				return
+			}
+			wt, err := createWorktree(ctx, o.cfg.RepoDir, origSHA)
+			if err != nil {
+				stall.RecordError(id, err.Error())
+				return
+			}
+			defer removeWorktree(o.cfg.RepoDir, wt)
+
+			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, hint)
+			wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+				WorkerID:    id,
+				Role:        "speculative",
+				Prompt:      prompt,
+				WorkDir:     wt,
+				BaseSHA:     origSHA,
+				BoardURL:    boardURL,
+				Token:       token,
+				Model:       o.cfg.ModelWorker,
+				Temperature: o.cfg.Temperature,
+			})
+			budget.AddResult(wres)
+			if err != nil {
+				rejected.Add(1)
+				stall.RecordError(id, err.Error())
+				_, _ = b.Post(ctx, board.Entry{
+					Kind: board.KindFinding,
+					From: id,
+					To:   "@all",
+					Body: "worker error: " + err.Error(),
+				})
+				return
+			}
+			if wres.Submitted {
+				accepted.Add(1)
+				stall.RecordProgress(id)
+				return
+			}
+			patch := wres.Patch
+			if patch == "" {
+				var perr error
+				patch, perr = gate.CaptureDiff(ctx, wt)
+				if perr != nil {
+					return
+				}
+			}
+			if strings.TrimSpace(patch) == "" {
+				return
+			}
+			gres := g.Submit(ctx, gate.Submission{
+				Worker:  id,
+				BaseSHA: origSHA,
+				Patch:   patch,
+				Summary: wres.Summary,
+			})
+			if gres.Accepted {
+				accepted.Add(1)
+				stall.RecordProgress(id)
+			} else {
+				rejected.Add(1)
+				stall.RecordError(id, gres.Error)
+			}
+		}(workerID, angle)
+	}
+	wg.Wait()
+
+	res.Rejected = int(rejected.Load())
+	if best, err := g.ApplyBest(ctx); err == nil {
+		res.Success = true
+		res.Merged = 1
+		res.BestWorker = best.Worker
+		res.BestScore = best.Score
+	} else {
+		res.Error = err.Error()
+	}
+}
+
+func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback string) string {
+	var sb strings.Builder
+	if spec.Prompt != "" {
+		sb.WriteString(spec.Prompt)
+	} else {
+		sb.WriteString(rootPrompt)
+	}
+	fmt.Fprintf(&sb, "\n\n%s", InPlaceEditRule)
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n\n%s", starterSection)
+	}
+	if len(spec.OwnedPaths) > 0 {
+		fmt.Fprintf(&sb, "\n\nAssigned file scope: %s", strings.Join(spec.OwnedPaths, ", "))
+	}
+	if feedback != "" {
+		fmt.Fprintf(&sb, "\n\nPrevious submission was rejected with:\n%s\nPlease rebase mentally on the latest tree and fix.", feedback)
+	}
+	return sb.String()
+}
+
+// FormatStarterFiles returns a sorted listing of existing starter files under
+// repoDir formatted as /workspace/<rel> paths for inclusion in worker prompts.
+func FormatStarterFiles(repoDir string) string {
+	if repoDir == "" {
+		return ""
+	}
+	var files []string
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if p == repoDir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(repoDir, p)
+		if rerr != nil {
+			return nil
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if len(files) == 0 {
+		return ""
+	}
+	sort.Strings(files)
+	var sb strings.Builder
+	sb.WriteString("Existing starter files in /workspace:\n")
+	for _, f := range files {
+		sb.WriteString("- /workspace/")
+		sb.WriteString(f)
+		sb.WriteByte('\n')
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func listRepoFiles(repoDir string) []string {
+	var files []string
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(repoDir, p)
+		if err != nil {
+			return nil
+		}
+		if strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go") {
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}
+
+func decomposeFiles(repoDir, prompt string, maxWorkers int) []SubtaskSpec {
+	files := listRepoFiles(repoDir)
+	if len(files) == 0 {
+		return nil
+	}
+	n := min(len(files), maxWorkers)
+	buckets := make([][]string, n)
+	for i, f := range files {
+		buckets[i%n] = append(buckets[i%n], f)
+	}
+	out := make([]SubtaskSpec, n)
+	for i, paths := range buckets {
+		out[i] = SubtaskSpec{
+			WorkerID:   fmt.Sprintf("worker-%d", i+1),
+			Prompt:     prompt,
+			OwnedPaths: paths,
+		}
+	}
+	return out
+}
+
+func createWorktree(ctx context.Context, repoDir, sha string) (string, error) {
+	return gate.CreateWorktree(ctx, repoDir, sha)
+}
+
+func resetWorktree(ctx context.Context, wt, sha string) error {
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "reset", "--hard", sha).CombinedOutput(); err != nil {
+		return fmt.Errorf("git reset: %v (%s)", err, string(out))
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "clean", "-fd").CombinedOutput(); err != nil {
+		return fmt.Errorf("git clean: %v (%s)", err, string(out))
+	}
+	return nil
+}
+
+func removeWorktree(repoDir, wt string) {
+	gate.RemoveWorktree(repoDir, wt)
+}
+
+func gitDiffBetween(ctx context.Context, repoDir, fromSHA, toSHA string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "diff", fromSHA, toSHA).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func randomToken() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}

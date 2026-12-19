@@ -1,0 +1,157 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command ax-swarm-agent runs a minimal, zero-external-dependency Go agent loop
+// directly against the Gemini REST API and emits a single JSON result line.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/google/ax/internal/swarm/fastagent"
+)
+
+const thinkingBudgetUnset = -2
+
+func main() {
+	defaultTemp := 0.0
+	if raw := strings.TrimSpace(os.Getenv("AX_SWARM_TEMP")); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil {
+			defaultTemp = v
+		}
+	}
+
+	workDir := flag.String("workdir", defaultEnv("AX_SWARM_WORKDIR", "."), "workspace root directory")
+	prompt := flag.String("prompt", "", "task prompt text")
+	promptFile := flag.String("prompt-file", "", "path to prompt file, or '-' for stdin (defaults to AX_SWARM_PROMPT env)")
+	model := flag.String("model", defaultEnv("AX_SWARM_MODEL", fastagent.DefaultModel), "Gemini model name")
+	temp := flag.Float64("temp", defaultTemp, "sampling temperature")
+	thinkingBudget := flag.Int("thinking-budget", thinkingBudgetUnset, "optional Gemini thinking budget (0 disables, -1 dynamic)")
+	maxOutputTokens := flag.Int("max-output-tokens", fastagent.DefaultMaxOutputTokens, "max output tokens per request")
+	maxTurns := flag.Int("max-turns", fastagent.DefaultMaxTurns, "max model turns")
+	maxTokens := flag.Int64("max-tokens", 0, "optional total token budget (0 = unlimited)")
+	maxContextChars := flag.Int("max-context-chars", fastagent.DefaultMaxContextChars, "prune older tool outputs above this serialized size")
+	preflight := flag.String("preflight", "", "optional shell command that must pass before done() succeeds")
+	timeout := flag.Duration("timeout", 10*time.Minute, "overall run timeout (0 = unlimited)")
+	reqTimeout := flag.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request HTTP timeout")
+	cmdTimeout := flag.Duration("cmd-timeout", 30*time.Second, "per-command execution timeout")
+	baseURL := flag.String("base-url", defaultEnv("GEMINI_BASE_URL", fastagent.DefaultBaseURL), "Gemini REST API base URL")
+	systemPrompt := flag.String("system-prompt", "", "optional system prompt override")
+	flag.Parse()
+
+	promptText, err := loadPrompt(*prompt, *promptFile)
+	if err != nil {
+		emitAndExit(fastagent.Result{Error: err.Error()}, 1)
+	}
+
+	var budgetPtr *int
+	if *thinkingBudget != thinkingBudgetUnset {
+		b := *thinkingBudget
+		budgetPtr = &b
+	}
+	t := *temp
+
+	client, err := fastagent.NewClient(fastagent.ClientConfig{
+		BaseURL:         *baseURL,
+		Model:           *model,
+		ThinkingBudget:  budgetPtr,
+		MaxOutputTokens: *maxOutputTokens,
+		Temperature:     &t,
+		Timeout:         *reqTimeout,
+	})
+	if err != nil {
+		emitAndExit(fastagent.Result{Error: err.Error()}, 1)
+	}
+
+	agent, err := fastagent.New(fastagent.Config{
+		Client:          client,
+		WorkDir:         *workDir,
+		SystemPrompt:    *systemPrompt,
+		PreflightCmd:    *preflight,
+		CmdTimeout:      *cmdTimeout,
+		MaxTurns:        *maxTurns,
+		MaxTokens:       *maxTokens,
+		MaxContextChars: *maxContextChars,
+	})
+	if err != nil {
+		emitAndExit(fastagent.Result{Error: err.Error()}, 1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if *timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *timeout)
+		defer cancel()
+	}
+
+	res, runErr := agent.Run(ctx, promptText)
+	if runErr != nil {
+		if res.Error == "" {
+			res.Error = runErr.Error()
+		}
+		emitAndExit(res, 1)
+	}
+	emitAndExit(res, 0)
+}
+
+func loadPrompt(inline, filePath string) (string, error) {
+	if inline != "" {
+		return inline, nil
+	}
+	if filePath == "" {
+		filePath = os.Getenv("AX_SWARM_PROMPT")
+	}
+	if filePath == "-" {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return "", fmt.Errorf("read prompt from stdin: %w", err)
+		}
+		if len(data) == 0 {
+			return "", fmt.Errorf("prompt from stdin is empty")
+		}
+		return string(data), nil
+	}
+	if filePath == "" {
+		return "", fmt.Errorf("--prompt, --prompt-file, or AX_SWARM_PROMPT is required")
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("read prompt %s: %w", filePath, err)
+	}
+	return string(data), nil
+}
+
+func emitAndExit(res fastagent.Result, code int) {
+	raw, _ := json.Marshal(res)
+	fmt.Println(string(raw))
+	os.Exit(code)
+}
+
+func defaultEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

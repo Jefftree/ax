@@ -592,6 +592,37 @@ func (s *Store) GetSession(ctx context.Context, atespace, id string) (*store.Ses
 	return rec, nil
 }
 
+// ListSessions implements store.Store.
+func (s *Store) ListSessions(ctx context.Context, atespace string) ([]*store.SessionRecord, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if atespace == "*" {
+		rows, err = s.pool.Query(ctx, `SELECT data, version, last_seq FROM sessions ORDER BY id`)
+	} else {
+		rows, err = s.pool.Query(ctx, `SELECT data, version, last_seq FROM sessions WHERE atespace = $1 ORDER BY id`, defaultAtespace(atespace))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("listing sessions: %w", err)
+	}
+	recs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*store.SessionRecord, error) {
+		var data []byte
+		rec := &store.SessionRecord{Session: &v1alpha1.Session{}}
+		if err := row.Scan(&data, &rec.Version, &rec.LastSeq); err != nil {
+			return nil, err
+		}
+		if err := unmarshalOpts.Unmarshal(data, rec.Session); err != nil {
+			return nil, fmt.Errorf("unmarshaling session: %w", err)
+		}
+		return rec, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading sessions: %w", err)
+	}
+	return recs, nil
+}
+
 // UpdateSession implements store.Store.
 func (s *Store) UpdateSession(ctx context.Context, rec *store.SessionRecord, events []*v1alpha1.Event, state []byte) error {
 	data, err := protojson.Marshal(rec.Session)

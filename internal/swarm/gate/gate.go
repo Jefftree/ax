@@ -1,0 +1,664 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package gate implements a serialized verifier and merge/select gate for git
+// patch submissions in collaborative and speculative swarm modes.
+package gate
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/ax/internal/swarm/board"
+)
+
+// Mode controls how accepted patches are integrated.
+type Mode string
+
+const (
+	// ModeCollaborative merges passing patches sequentially onto the staging
+	// branch, advancing baseSHA on each accepted submission.
+	ModeCollaborative Mode = "collaborative"
+	// ModeSpeculative evaluates every patch independently against origBaseSHA
+	// and tracks the highest-scoring passing patch on a leaderboard.
+	ModeSpeculative Mode = "speculative"
+)
+
+const maxBoardOutputBytes = 4096
+
+// Config configures a Gate.
+type Config struct {
+	RepoDir        string
+	Mode           Mode
+	FastCheck      []string
+	VerifyCmd      []string
+	FastTimeout    time.Duration
+	VerifyTimeout  time.Duration
+	Board          board.Store
+	Env            []string
+	GitAuthorName  string
+	GitAuthorEmail string
+}
+
+// Submission is a single worker patch submitted to the gate.
+type Submission struct {
+	Worker   string            `json:"worker"`
+	BaseSHA  string            `json:"base_sha,omitempty"`
+	Patch    string            `json:"patch"`
+	Summary  string            `json:"summary,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// Result describes the outcome of verifying and (if collaborative) merging a
+// submission.
+type Result struct {
+	Accepted    bool          `json:"accepted"`
+	NewBaseSHA  string        `json:"new_base_sha,omitempty"`
+	Score       float64       `json:"score"`
+	Stage       string        `json:"stage"`
+	Output      string        `json:"output,omitempty"`
+	Error       string        `json:"error,omitempty"`
+	Duration    time.Duration `json:"duration"`
+	SubmittedAt time.Time     `json:"submitted_at"`
+}
+
+// LeaderEntry records a passing speculative submission.
+type LeaderEntry struct {
+	Worker      string    `json:"worker"`
+	Summary     string    `json:"summary,omitempty"`
+	Score       float64   `json:"score"`
+	Patch       string    `json:"-"`
+	BaseSHA     string    `json:"base_sha"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
+// Gate serializes patch verification and integration against a git repository.
+type Gate struct {
+	cfg Config
+
+	mu          sync.Mutex
+	origBaseSHA string
+	baseSHA     string
+	leaderboard []LeaderEntry
+}
+
+// New creates a Gate rooted at cfg.RepoDir.
+func New(ctx context.Context, cfg Config) (*Gate, error) {
+	if cfg.RepoDir == "" {
+		return nil, fmt.Errorf("repo dir is required")
+	}
+	if cfg.Mode == "" {
+		cfg.Mode = ModeCollaborative
+	}
+	if cfg.Mode != ModeCollaborative && cfg.Mode != ModeSpeculative {
+		return nil, fmt.Errorf("invalid gate mode %q", cfg.Mode)
+	}
+	if cfg.FastTimeout <= 0 {
+		cfg.FastTimeout = 30 * time.Second
+	}
+	if cfg.VerifyTimeout <= 0 {
+		cfg.VerifyTimeout = 2 * time.Minute
+	}
+	if cfg.GitAuthorName == "" {
+		cfg.GitAuthorName = "ax-swarm"
+	}
+	if cfg.GitAuthorEmail == "" {
+		cfg.GitAuthorEmail = "ax-swarm@local"
+	}
+
+	head, err := gitOutput(ctx, cfg.RepoDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("resolve HEAD in %s: %w", cfg.RepoDir, err)
+	}
+	sha := strings.TrimSpace(head)
+	return &Gate{
+		cfg:         cfg,
+		origBaseSHA: sha,
+		baseSHA:     sha,
+	}, nil
+}
+
+// BaseSHA returns the current accepted base commit SHA.
+func (g *Gate) BaseSHA() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.baseSHA
+}
+
+// OrigBaseSHA returns the initial commit SHA when the gate was created.
+func (g *Gate) OrigBaseSHA() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.origBaseSHA
+}
+
+// Leaderboard returns a snapshot of passing speculative submissions ordered by
+// descending score.
+func (g *Gate) Leaderboard() []LeaderEntry {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]LeaderEntry, len(g.leaderboard))
+	copy(out, g.leaderboard)
+	return out
+}
+
+// Best returns the highest-scoring passing speculative entry, or nil if none.
+func (g *Gate) Best() *LeaderEntry {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.leaderboard) == 0 {
+		return nil
+	}
+	best := g.leaderboard[0]
+	return &best
+}
+
+// Submit verifies a patch in an isolated temporary git worktree. Calls are
+// strictly serialized so collaborative merges remain deterministic.
+func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
+	start := time.Now().UTC()
+	res := Result{SubmittedAt: start, Stage: "none"}
+	if sub.Worker == "" {
+		res.Error = "worker is required"
+		res.Duration = time.Since(start)
+		return res
+	}
+	if strings.TrimSpace(sub.Patch) == "" {
+		res.Error = "empty patch"
+		res.Duration = time.Since(start)
+		return res
+	}
+	if err := ValidatePatchForRepo(sub.Patch, g.cfg.RepoDir); err != nil {
+		res.Stage = "validate"
+		res.Error = err.Error()
+		res.Duration = time.Since(start)
+		g.postRejection(ctx, sub, res)
+		return res
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	targetSHA := g.baseSHA
+	if g.cfg.Mode == ModeSpeculative {
+		targetSHA = g.origBaseSHA
+	}
+
+	tmpDir, err := CreateWorktree(ctx, g.cfg.RepoDir, targetSHA)
+	if err != nil {
+		res.Stage = "apply"
+		res.Error = err.Error()
+		res.Duration = time.Since(start)
+		return res
+	}
+	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
+
+	// Stage 1: apply patch.
+	res.Stage = "apply"
+	if out, err := applyPatch(ctx, tmpDir, sub.Patch); err != nil {
+		res.Output = out
+		res.Error = fmt.Sprintf("patch apply failed: %v", err)
+		res.Duration = time.Since(start)
+		g.postRejection(ctx, sub, res)
+		return res
+	}
+
+	// Stage 2: optional fast check.
+	if len(g.cfg.FastCheck) > 0 {
+		res.Stage = "fast_check"
+		fctx, cancel := context.WithTimeout(ctx, g.cfg.FastTimeout)
+		out, err := runCmd(fctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
+		cancel()
+		if err != nil {
+			res.Output = out
+			res.Error = fmt.Sprintf("fast check failed: %v", err)
+			res.Duration = time.Since(start)
+			g.postRejection(ctx, sub, res)
+			return res
+		}
+	}
+
+	// Stage 3: deterministic verify command.
+	if len(g.cfg.VerifyCmd) > 0 {
+		res.Stage = "verify"
+		vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
+		out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+		cancel()
+		res.Output = out
+		if score, ok := ParseScore(out); ok {
+			res.Score = score
+		}
+		if err != nil {
+			res.Error = fmt.Sprintf("verify failed: %v", err)
+			res.Duration = time.Since(start)
+			g.postRejection(ctx, sub, res)
+			return res
+		}
+	}
+	if res.Score == 0 {
+		if _, ok := ParseScore(res.Output); !ok {
+			res.Score = 1.0
+		}
+	}
+
+	if g.cfg.Mode == ModeCollaborative {
+		res.Stage = "commit"
+		newSHA, out, err := g.commitAndAdvance(ctx, tmpDir, sub)
+		if err != nil {
+			res.Output = out
+			res.Error = fmt.Sprintf("commit failed: %v", err)
+			res.Duration = time.Since(start)
+			g.postRejection(ctx, sub, res)
+			return res
+		}
+		g.baseSHA = newSHA
+		res.Accepted = true
+		res.NewBaseSHA = newSHA
+		res.Duration = time.Since(start)
+		g.postCollabAccepted(ctx, sub, res)
+		return res
+	}
+
+	// Speculative mode: record on leaderboard.
+	entry := LeaderEntry{
+		Worker:      sub.Worker,
+		Summary:     sub.Summary,
+		Score:       res.Score,
+		Patch:       sub.Patch,
+		BaseSHA:     targetSHA,
+		SubmittedAt: start,
+	}
+	prevBest := -1e308
+	if len(g.leaderboard) > 0 {
+		prevBest = g.leaderboard[0].Score
+	}
+	g.leaderboard = append(g.leaderboard, entry)
+	sort.Slice(g.leaderboard, func(i, j int) bool {
+		if g.leaderboard[i].Score != g.leaderboard[j].Score {
+			return g.leaderboard[i].Score > g.leaderboard[j].Score
+		}
+		return g.leaderboard[i].SubmittedAt.Before(g.leaderboard[j].SubmittedAt)
+	})
+	isNewLeader := len(g.leaderboard) == 1 || entry.Score > prevBest
+
+	res.Accepted = true
+	res.Duration = time.Since(start)
+	g.postSpeculativeResult(ctx, sub, res, isNewLeader)
+	return res
+}
+
+// ApplyBest applies the highest-scoring passing speculative patch onto RepoDir
+// and commits it, advancing BaseSHA.
+func (g *Gate) ApplyBest(ctx context.Context) (*LeaderEntry, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if len(g.leaderboard) == 0 {
+		return nil, fmt.Errorf("no passing speculative submissions")
+	}
+	best := g.leaderboard[0]
+	if g.baseSHA != g.origBaseSHA {
+		if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "reset", "--hard", g.origBaseSHA); err != nil {
+			return nil, fmt.Errorf("reset to orig base: %v (%s)", err, out)
+		}
+	}
+	if out, err := applyPatch(ctx, g.cfg.RepoDir, best.Patch); err != nil {
+		return nil, fmt.Errorf("apply best patch from %s: %v (%s)", best.Worker, err, out)
+	}
+	if _, err := gitOutput(ctx, g.cfg.RepoDir, nil, "add", "-A"); err != nil {
+		return nil, fmt.Errorf("git add: %w", err)
+	}
+	msg := fmt.Sprintf("swarm(%s): %s (score=%.4f)", best.Worker, fallbackSummary(best.Summary), best.Score)
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, g.gitAuthorEnv(), "commit", "-m", msg); err != nil {
+		return nil, fmt.Errorf("git commit: %v (%s)", err, out)
+	}
+	sha, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	g.baseSHA = strings.TrimSpace(sha)
+	return &best, nil
+}
+
+// CommitBaseFile writes relPath to RepoDir (if it does not already exist),
+// commits it, and advances BaseSHA. Used to seed coordinator shared types
+// before wave 0 workers launch.
+func (g *Gate) CommitBaseFile(ctx context.Context, relPath, content, message string) (string, error) {
+	clean := filepath.Clean(relPath)
+	if filepath.IsAbs(clean) || clean == "." || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	full := filepath.Join(g.cfg.RepoDir, clean)
+	if _, err := os.Stat(full); err == nil {
+		return "", fmt.Errorf("file %q already exists", clean)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "add", "--", clean); err != nil {
+		_ = os.Remove(full)
+		return "", fmt.Errorf("git add %s: %v (%s)", clean, err, out)
+	}
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, g.gitAuthorEnv(), "commit", "-m", message); err != nil {
+		_, _ = gitOutput(context.Background(), g.cfg.RepoDir, nil, "reset", "--", clean)
+		_ = os.Remove(full)
+		return "", fmt.Errorf("git commit %s: %v (%s)", clean, err, out)
+	}
+	sha, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	g.baseSHA = strings.TrimSpace(sha)
+	return g.baseSHA, nil
+}
+
+var repoWorktreeLocks sync.Map // clean repoDir -> *sync.Mutex
+
+func lockRepoWorktree(repoDir string) func() {
+	key := filepath.Clean(repoDir)
+	v, _ := repoWorktreeLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// CreateWorktree adds a detached git worktree at sha, serialized per repository
+// so concurrent workers and gate submissions do not race on .git/worktrees.
+func CreateWorktree(ctx context.Context, repoDir, sha string) (string, error) {
+	dir, err := os.MkdirTemp("", "ax-swarm-wt-*")
+	if err != nil {
+		return "", err
+	}
+	_ = os.RemoveAll(dir)
+	unlock := lockRepoWorktree(repoDir)
+	defer unlock()
+	if out, err := gitOutput(ctx, repoDir, nil, "worktree", "add", "--detach", dir, sha); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("git worktree add: %v (%s)", err, out)
+	}
+	return dir, nil
+}
+
+// RemoveWorktree removes a detached git worktree, serialized per repository.
+func RemoveWorktree(repoDir, wt string) {
+	unlock := lockRepoWorktree(repoDir)
+	defer unlock()
+	_, _ = gitOutput(context.Background(), repoDir, nil, "worktree", "remove", "--force", wt)
+	_ = os.RemoveAll(wt)
+}
+
+func (g *Gate) commitAndAdvance(ctx context.Context, tmpDir string, sub Submission) (string, string, error) {
+	if out, err := gitOutput(ctx, tmpDir, nil, "add", "-A"); err != nil {
+		return "", out, err
+	}
+	msg := fmt.Sprintf("swarm(%s): %s", sub.Worker, fallbackSummary(sub.Summary))
+	if out, err := gitOutput(ctx, tmpDir, g.gitAuthorEnv(), "commit", "-m", msg); err != nil {
+		return "", out, err
+	}
+	shaOut, err := gitOutput(ctx, tmpDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return "", shaOut, err
+	}
+	newSHA := strings.TrimSpace(shaOut)
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "merge", "--ff-only", newSHA); err != nil {
+		return "", out, fmt.Errorf("fast-forward %s: %w", newSHA, err)
+	}
+	return newSHA, "", nil
+}
+
+func (g *Gate) gitAuthorEnv() []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + g.cfg.GitAuthorName,
+		"GIT_AUTHOR_EMAIL=" + g.cfg.GitAuthorEmail,
+		"GIT_COMMITTER_NAME=" + g.cfg.GitAuthorName,
+		"GIT_COMMITTER_EMAIL=" + g.cfg.GitAuthorEmail,
+	}
+}
+
+func (g *Gate) postCollabAccepted(ctx context.Context, sub Submission, res Result) {
+	if g.cfg.Board == nil {
+		return
+	}
+	_, _ = g.cfg.Board.Post(ctx, board.Entry{
+		Kind: board.KindArtifact,
+		From: "gate",
+		To:   "@all",
+		Body: fmt.Sprintf("merged patch from %s -> %s (%s)", sub.Worker, shortSHA(res.NewBaseSHA), fallbackSummary(sub.Summary)),
+		Metadata: map[string]string{
+			"worker":       sub.Worker,
+			"new_base_sha": res.NewBaseSHA,
+			"score":        strconv.FormatFloat(res.Score, 'f', 4, 64),
+		},
+	})
+}
+
+func (g *Gate) postSpeculativeResult(ctx context.Context, sub Submission, res Result, isLeader bool) {
+	if g.cfg.Board == nil {
+		return
+	}
+	tag := ""
+	if isLeader {
+		tag = " [NEW LEADER]"
+	}
+	_, _ = g.cfg.Board.Post(ctx, board.Entry{
+		Kind: board.KindFinding,
+		From: "gate",
+		To:   "@all",
+		Body: fmt.Sprintf("speculative PASS from %s: SCORE=%.4f%s (%s)", sub.Worker, res.Score, tag, fallbackSummary(sub.Summary)),
+		Metadata: map[string]string{
+			"worker": sub.Worker,
+			"status": "pass",
+			"score":  strconv.FormatFloat(res.Score, 'f', 4, 64),
+			"leader": strconv.FormatBool(isLeader),
+		},
+	})
+}
+
+func (g *Gate) postRejection(ctx context.Context, sub Submission, res Result) {
+	if g.cfg.Board == nil {
+		return
+	}
+	snippet := truncate(strings.TrimSpace(res.Output), maxBoardOutputBytes)
+	body := fmt.Sprintf("submission rejected at stage=%s: %s", res.Stage, res.Error)
+	if snippet != "" {
+		body += "\n" + snippet
+	}
+	if g.cfg.Mode == ModeSpeculative {
+		_, _ = g.cfg.Board.Post(ctx, board.Entry{
+			Kind: board.KindFinding,
+			From: "gate",
+			To:   "@all",
+			Body: fmt.Sprintf("speculative FAIL from %s (SCORE=%.4f): %s", sub.Worker, res.Score, body),
+			Metadata: map[string]string{
+				"worker": sub.Worker,
+				"status": "fail",
+				"stage":  res.Stage,
+				"score":  strconv.FormatFloat(res.Score, 'f', 4, 64),
+			},
+		})
+		return
+	}
+	_, _ = g.cfg.Board.Post(ctx, board.Entry{
+		Kind: board.KindMessage,
+		From: "gate",
+		To:   "@" + board.NormalizeTarget(sub.Worker),
+		Body: body,
+		Metadata: map[string]string{
+			"worker":   sub.Worker,
+			"status":   "rejected",
+			"stage":    res.Stage,
+			"base_sha": g.baseSHA,
+		},
+	})
+}
+
+// ValidatePatchForRepo checks patch against in-place edit rules for repoDir,
+// requiring at least one touched .go file when repoDir contains a root go.mod.
+func ValidatePatchForRepo(patch, repoDir string) error {
+	requireGo := false
+	if repoDir != "" {
+		if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
+			requireGo = true
+		}
+	}
+	return ValidatePatch(patch, requireGo)
+}
+
+// ValidatePatch rejects patches that add a nested go.mod (outside root go.mod)
+// or, when requireGoFiles is true, touch zero .go files.
+func ValidatePatch(patch string, requireGoFiles bool) error {
+	var (
+		hasGoFile bool
+		isNewFile bool
+		curPath   string
+	)
+	recordPath := func(p string, added bool) error {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "/dev/null" {
+			return nil
+		}
+		p = strings.TrimPrefix(p, "a/")
+		p = strings.TrimPrefix(p, "b/")
+		p = filepath.ToSlash(filepath.Clean(p))
+		if added && p != "go.mod" && filepath.Base(p) == "go.mod" {
+			return fmt.Errorf("rejected: do not create nested go.mod; edit existing root .go files in place")
+		}
+		if strings.HasSuffix(p, ".go") {
+			hasGoFile = true
+		}
+		return nil
+	}
+	for _, line := range strings.Split(patch, "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			isNewFile = false
+			curPath = ""
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				curPath = fields[3]
+			}
+		case strings.HasPrefix(line, "new file mode "):
+			isNewFile = true
+		case line == "--- /dev/null":
+			isNewFile = true
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			if idx := strings.IndexByte(p, '\t'); idx != -1 {
+				p = p[:idx]
+			}
+			if p == "/dev/null" {
+				if err := recordPath(curPath, false); err != nil {
+					return err
+				}
+			} else if err := recordPath(p, isNewFile); err != nil {
+				return err
+			}
+		}
+	}
+	if requireGoFiles && !hasGoFile {
+		return fmt.Errorf("rejected: patch touches zero .go files; edit existing root .go files in place")
+	}
+	return nil
+}
+
+// ParseScore extracts the last numeric SCORE=<float> line from command output.
+func ParseScore(output string) (float64, bool) {
+	var (
+		score float64
+		found bool
+	)
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if after, ok := strings.CutPrefix(trimmed, "SCORE="); ok {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(after), 64); err == nil {
+				score = v
+				found = true
+			}
+		}
+	}
+	return score, found
+}
+
+func applyPatch(ctx context.Context, dir, patch string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "apply", "--3way", "--whitespace=nowarn", "-")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(patch)
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return buf.String(), err
+}
+
+func gitOutput(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return buf.String(), err
+}
+
+func runCmd(ctx context.Context, dir string, extraEnv, argv []string) (string, error) {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return buf.String(), err
+}
+
+func fallbackSummary(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "update"
+	}
+	return s
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 8 {
+		return sha[:8]
+	}
+	return sha
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "\n... (truncated)"
+}

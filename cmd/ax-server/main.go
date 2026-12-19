@@ -38,6 +38,7 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/jackc/pgx/v5/pgconn"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 )
 
@@ -66,18 +67,22 @@ func main() {
 	}
 
 	var (
-		listenAddr           string
-		metricsAddr          string
-		storeURL             string
-		substrateEndpoint    string
-		substrateAuthority   string
-		substrateTokenFile   string
-		substrateCAFile      string
-		substrateInsecureTLS bool
-		substratePlaintext   bool
-		routerURL            string
-		runnerVolumeImage    string
-		uniharnessImage      string
+		listenAddr              string
+		metricsAddr             string
+		storeURL                string
+		substrateEndpoint       string
+		substrateAuthority      string
+		substrateTokenFile      string
+		substrateCAFile         string
+		substrateInsecureTLS    bool
+		substratePlaintext      bool
+		routerURL               string
+		runnerVolumeImage       string
+		uniharnessImage         string
+		idleSuspendGrace        time.Duration
+		uniharnessAllowBypass   bool
+		uniharnessAllowExec     bool
+		defaultSnapshotFidelity string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -92,6 +97,10 @@ func main() {
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
+	flag.DurationVar(&idleSuspendGrace, "idle-suspend-grace", 60*time.Second, "Grace period before suspending an idle AgentService session task (0 = immediate, negative = disabled)")
+	flag.BoolVar(&uniharnessAllowBypass, "uniharness-allow-bypass", true, "Pass -allow-bypass when launching uniharness inside session tasks")
+	flag.BoolVar(&uniharnessAllowExec, "uniharness-allow-exec", true, "Allow ExecSession RPC on debug-enabled AgentService sessions")
+	flag.StringVar(&defaultSnapshotFidelity, "default-snapshot-fidelity", "memory", "Default Substrate snapshot fidelity for AgentService session tasks (memory, rootfs, volumes)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -125,6 +134,11 @@ func main() {
 	}
 	if err := validateRouterURL(routerURL); err != nil {
 		slog.Error("invalid router URL", "error", err)
+		os.Exit(1)
+	}
+	parsedFidelity, err := parseSnapshotFidelity(defaultSnapshotFidelity)
+	if err != nil {
+		slog.Error("invalid default snapshot fidelity", "error", err)
 		os.Exit(1)
 	}
 
@@ -193,10 +207,14 @@ func main() {
 		WorkspaceManager: workspaces,
 	})
 	agents := defaultagent.NewUniharnessServer(backend, srv, defaultagent.UniharnessOptions{
-		Locker:    backend,
-		Image:     uniharnessImage,
-		RouterURL: routerURL,
-		RouterTLS: controller.RouterTLSConfig(),
+		Locker:                  backend,
+		Image:                   uniharnessImage,
+		RouterURL:               routerURL,
+		RouterTLS:               controller.RouterTLSConfig(),
+		IdleSuspendGrace:        idleSuspendGrace,
+		AllowBypass:             uniharnessAllowBypass,
+		AllowExec:               uniharnessAllowExec,
+		DefaultSnapshotFidelity: parsedFidelity,
 	})
 	defer agents.Close()
 	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), agents)
@@ -267,6 +285,19 @@ func validateRouterURL(routerURL string) error {
 		return fmt.Errorf("%q must be an http:// or https:// URL", routerURL)
 	}
 	return nil
+}
+
+func parseSnapshotFidelity(v string) (ateapipb.SnapshotFidelity, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "memory":
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, nil
+	case "rootfs":
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, nil
+	case "volumes":
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES, nil
+	default:
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED, fmt.Errorf("%q must be memory, rootfs, or volumes", v)
+	}
 }
 
 // describeStore summarizes a store connection string for logs. It parses the

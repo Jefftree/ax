@@ -16,6 +16,7 @@ syntax = "proto3";
 
 package ax.v1alpha1;
 
+import "api/ateapi/v1/ateapi.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
@@ -95,6 +96,12 @@ message Profile {
   // +k8s:zeroOrOneOfMember
   // +k8s:dependentForbidden(resources)
   ObjectRef ate_template = 3;
+  // Optional preferred Substrate snapshot fidelity for AX-managed templates.
+  // When unset, defaults to SNAPSHOT_FIDELITY_ROOTFS.
+  //
+  // +k8s:optional
+  // +k8s:opaqueType
+  substrate.ateapi.v1.SnapshotFidelity snapshot_fidelity = 4;
 }
 
 // ObjectRef names another resource, optionally in a different atespace.
