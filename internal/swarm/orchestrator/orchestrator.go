@@ -1054,7 +1054,13 @@ func (o *Orchestrator) runSpeculative(
 
 	rounds := max(1, o.cfg.Rounds)
 	isOpt := isOptimizationPrompt(o.cfg.Prompt)
-	stopOnFirst := (o.cfg.StopOnFirstPass == nil || *o.cfg.StopOnFirstPass) && !isOpt
+	// When a non-optimization repo has zero starter *_test.go files and uses
+	// plain `go test` (or no verifier), `go test ./...` passes trivially with
+	// `[no test files]` for any compiling patch. Skip StopOnFirstPass so all
+	// divergent debug personas complete, and let Round 2 synthesize the union
+	// of their fixes.
+	testFreeDebug := !isOpt && len(g.OrigTestFiles()) == 0 && (len(o.cfg.VerifyCmd) == 0 || isPlainGoTestVerify(o.cfg.VerifyCmd))
+	stopOnFirst := (o.cfg.StopOnFirstPass == nil || *o.cfg.StopOnFirstPass) && !isOpt && !testFreeDebug
 	var (
 		roundCtx    context.Context
 		cancelRound context.CancelFunc
@@ -1225,10 +1231,16 @@ func (o *Orchestrator) runSpeculative(
 		if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
 			break
 		}
-		if best := g.Best(); best != nil && best.Score >= 1.0 {
-			break
+		if !testFreeDebug {
+			if best := g.Best(); best != nil && best.Score >= 1.0 {
+				break
+			}
 		}
-		top := topSpecAttempts(attempts, 2)
+		topK := 2
+		if testFreeDebug && o.cfg.Workers > topK {
+			topK = o.cfg.Workers
+		}
+		top := topSpecAttempts(attempts, topK)
 		if len(top) == 0 {
 			break
 		}
@@ -1237,7 +1249,7 @@ func (o *Orchestrator) runSpeculative(
 		if err != nil {
 			break
 		}
-		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt)
+		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt, testFreeDebug)
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       synthID,
 			Role:           "speculative",
@@ -1277,10 +1289,11 @@ func (o *Orchestrator) runSpeculative(
 			continue
 		}
 		gres := g.Submit(ctx, gate.Submission{
-			Worker:  synthID,
-			BaseSHA: origSHA,
-			Patch:   patch,
-			Summary: wres.Summary,
+			Worker:   synthID,
+			BaseSHA:  origSHA,
+			Patch:    patch,
+			Summary:  wres.Summary,
+			Priority: round,
 		})
 		recordAttempt(specAttempt{
 			worker:         synthID,
@@ -1337,7 +1350,7 @@ func topSpecAttempts(attempts []specAttempt, k int) []specAttempt {
 	return valid
 }
 
-func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt, isOpt bool) string {
+func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt, isOpt, testFreeDebug bool) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
@@ -1358,6 +1371,9 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 		}
 		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below, use the benchmark/profile hotspots to eliminate remaining CPU and allocation bottlenecks, and optimize further.\n")
 		sb.WriteString(optimizationBenchmarkHint + "\n")
+	} else if testFreeDebug {
+		fmt.Fprintf(&sb, "\nRound %d synthesis (test-free debug): this repository has no starter tests, so each Round 1 persona audited a different bug class. ", round)
+		sb.WriteString("Inspect ALL Round 1 diffs below, synthesize the UNION of every valid bug fix (deadlocks/lock ordering, data races, channel/goroutine leaks, ring-buffer/condvar/TTL/dedup invariants), write a thorough temporary -race test suite covering every requirement in PROMPT.md, run `go test -race -timeout 30s ./...` until every test passes cleanly, and call done.\n")
 	} else {
 		fmt.Fprintf(&sb, "\nRound %d synthesis: previous attempts did not reach SCORE >= 1.0. ", round)
 		sb.WriteString("Combine the best parts of the top attempts below and fix all remaining verifier errors.\n")
