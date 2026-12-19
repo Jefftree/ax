@@ -33,6 +33,7 @@ const (
 	auditorMinRemainingFloor      = 45 * time.Second
 	auditorBudgetFloor            = 30 * time.Second
 	auditorBudgetCap              = 90 * time.Second
+	minOptSynthR3Remaining        = 100 * time.Second
 	minBudgetForHardPhaseMin      = 120 * time.Second
 )
 
