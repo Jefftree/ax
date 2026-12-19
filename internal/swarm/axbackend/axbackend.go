@@ -54,6 +54,9 @@ const (
 	auditorFastMaxTurns           = 4
 	defaultIntegratorFastMaxTurns = 30
 	partialDiffSalvageTimeout     = 10 * time.Second
+	crashSessionDeleteTimeout     = 10 * time.Second
+	crashRetryGoMemLimit          = "3GiB"
+	crashRetryGoMaxProcs          = "2"
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
@@ -189,74 +192,129 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
 	}
 
-	needsSync := task.Attempt > 0 || (task.BasePatch != "" && !ws.workspaceHasBase)
-	if needsSync {
-		patchToApply := task.BasePatch
-		if ws.workspaceHasBase {
-			// Workspace root already contains the initial BasePatch; only reset on retry.
-			patchToApply = ""
-		}
-		if err := b.syncBasePatch(ctx, ws.id, patchToApply); err != nil {
-			return orchestrator.WorkerResult{}, fmt.Errorf("syncing base patch for %s: %w", task.WorkerID, err)
-		}
-	}
-
 	var (
-		summary string
-		usage   tokenUsage
-		turnErr error
+		totalUsage tokenUsage
+		extraEnv   map[string]string
 	)
-	if agentName == "fast" {
-		summary, usage, turnErr = b.runFastWorker(ctx, ws.id, task)
-	} else {
-		summary, usage, turnErr = b.runSessionWorker(ctx, ws, task)
-	}
-	if turnErr != nil {
-		res := orchestrator.WorkerResult{
-			Summary:       summary,
-			Tokens:        usage.total,
-			PromptTokens:  usage.prompt,
-			OutputTokens:  usage.output,
-			CachedTokens:  usage.cached,
-			ThoughtTokens: usage.thought,
-			Error:         turnErr.Error(),
-		}
-		if shouldSalvagePartialDiff(task) {
-			salvageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialDiffSalvageTimeout)
-			patch, serr := b.captureDiff(salvageCtx, ws.id, task.Role)
-			cancel()
-			if serr == nil && strings.TrimSpace(patch) != "" {
-				res.Patch = patch
-				res.Partial = true
-				b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] salvaged=true bytes=%d err=%q\n", len(patch), turnErr.Error())))
-				return res, fmt.Errorf("worker %s turn failed (salvaged=true): %w", task.WorkerID, turnErr)
+	for crashAttempt := 0; ; crashAttempt++ {
+		needsSync := task.Attempt > 0 || (task.BasePatch != "" && !ws.workspaceHasBase)
+		if needsSync {
+			patchToApply := task.BasePatch
+			if ws.workspaceHasBase {
+				// Workspace root already contains the initial BasePatch; only reset on retry.
+				patchToApply = ""
+			}
+			if syncErr := b.syncBasePatch(ctx, ws.id, patchToApply); syncErr != nil {
+				if crashAttempt == 0 && isTransientSandboxCrash(ctx, syncErr) {
+					extraEnv = crashRetryEnv()
+					b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] sandbox crashed (%s); retrying worker %s with GOMAXPROCS=2\n", syncErr.Error(), task.WorkerID)))
+					nextWS, rerr := b.replaceCrashedSession(ctx, task.WorkerID, ws.id, wsName, agentName, modelName, wsHasBase, extraEnv)
+					if rerr != nil {
+						return orchestrator.WorkerResult{}, fmt.Errorf("recreating crashed session for %s: %w", task.WorkerID, rerr)
+					}
+					ws = nextWS
+					continue
+				}
+				return orchestrator.WorkerResult{}, fmt.Errorf("syncing base patch for %s: %w", task.WorkerID, syncErr)
 			}
 		}
-		return res, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
-	}
 
-	patch, err := b.captureDiff(ctx, ws.id, task.Role)
-	if err != nil {
+		var (
+			summary string
+			usage   tokenUsage
+			turnErr error
+		)
+		if agentName == "fast" {
+			summary, usage, turnErr = b.runFastWorker(ctx, ws.id, task, extraEnv)
+		} else {
+			summary, usage, turnErr = b.runSessionWorker(ctx, ws, task, crashAttempt)
+		}
+		totalUsage.add(usage)
+
+		if turnErr != nil {
+			if crashAttempt == 0 && isTransientSandboxCrash(ctx, turnErr) {
+				extraEnv = crashRetryEnv()
+				b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] sandbox crashed (%s); retrying worker %s with GOMAXPROCS=2\n", turnErr.Error(), task.WorkerID)))
+				nextWS, rerr := b.replaceCrashedSession(ctx, task.WorkerID, ws.id, wsName, agentName, modelName, wsHasBase, extraEnv)
+				if rerr != nil {
+					return orchestrator.WorkerResult{
+						Summary:       summary,
+						Tokens:        totalUsage.total,
+						PromptTokens:  totalUsage.prompt,
+						OutputTokens:  totalUsage.output,
+						CachedTokens:  totalUsage.cached,
+						ThoughtTokens: totalUsage.thought,
+						Error:         rerr.Error(),
+					}, fmt.Errorf("recreating crashed session for %s: %w", task.WorkerID, rerr)
+				}
+				ws = nextWS
+				continue
+			}
+
+			res := orchestrator.WorkerResult{
+				Summary:       summary,
+				Tokens:        totalUsage.total,
+				PromptTokens:  totalUsage.prompt,
+				OutputTokens:  totalUsage.output,
+				CachedTokens:  totalUsage.cached,
+				ThoughtTokens: totalUsage.thought,
+				Error:         turnErr.Error(),
+			}
+			if shouldSalvagePartialDiff(task) {
+				salvageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialDiffSalvageTimeout)
+				patch, serr := b.captureDiff(salvageCtx, ws.id, task.Role)
+				cancel()
+				if serr == nil && strings.TrimSpace(patch) != "" {
+					res.Patch = patch
+					res.Partial = true
+					b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] salvaged=true bytes=%d err=%q\n", len(patch), turnErr.Error())))
+					return res, fmt.Errorf("worker %s turn failed (salvaged=true): %w", task.WorkerID, turnErr)
+				}
+			}
+			return res, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
+		}
+
+		patch, err := b.captureDiff(ctx, ws.id, task.Role)
+		if err != nil {
+			if crashAttempt == 0 && isTransientSandboxCrash(ctx, err) {
+				extraEnv = crashRetryEnv()
+				b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] sandbox crashed (%s); retrying worker %s with GOMAXPROCS=2\n", err.Error(), task.WorkerID)))
+				nextWS, rerr := b.replaceCrashedSession(ctx, task.WorkerID, ws.id, wsName, agentName, modelName, wsHasBase, extraEnv)
+				if rerr != nil {
+					return orchestrator.WorkerResult{
+						Summary:       summary,
+						Tokens:        totalUsage.total,
+						PromptTokens:  totalUsage.prompt,
+						OutputTokens:  totalUsage.output,
+						CachedTokens:  totalUsage.cached,
+						ThoughtTokens: totalUsage.thought,
+						Error:         rerr.Error(),
+					}, fmt.Errorf("recreating crashed session for %s: %w", task.WorkerID, rerr)
+				}
+				ws = nextWS
+				continue
+			}
+			return orchestrator.WorkerResult{
+				Summary:       summary,
+				Tokens:        totalUsage.total,
+				PromptTokens:  totalUsage.prompt,
+				OutputTokens:  totalUsage.output,
+				CachedTokens:  totalUsage.cached,
+				ThoughtTokens: totalUsage.thought,
+				Error:         err.Error(),
+			}, fmt.Errorf("capturing diff for %s: %w", task.WorkerID, err)
+		}
+
 		return orchestrator.WorkerResult{
 			Summary:       summary,
-			Tokens:        usage.total,
-			PromptTokens:  usage.prompt,
-			OutputTokens:  usage.output,
-			CachedTokens:  usage.cached,
-			ThoughtTokens: usage.thought,
-			Error:         err.Error(),
-		}, fmt.Errorf("capturing diff for %s: %w", task.WorkerID, err)
+			Tokens:        totalUsage.total,
+			PromptTokens:  totalUsage.prompt,
+			OutputTokens:  totalUsage.output,
+			CachedTokens:  totalUsage.cached,
+			ThoughtTokens: totalUsage.thought,
+			Patch:         patch,
+		}, nil
 	}
-
-	return orchestrator.WorkerResult{
-		Summary:       summary,
-		Tokens:        usage.total,
-		PromptTokens:  usage.prompt,
-		OutputTokens:  usage.output,
-		CachedTokens:  usage.cached,
-		ThoughtTokens: usage.thought,
-		Patch:         patch,
-	}, nil
 }
 
 // Close deletes all worker and cached base sessions created by this backend.
@@ -479,6 +537,54 @@ func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, w
 	return ws, nil
 }
 
+func (b *AXBackend) replaceCrashedSession(
+	ctx context.Context,
+	workerID, crashedSessionID, wsName, agentName, modelName string,
+	wsHasBase bool,
+	extraEnv map[string]string,
+) (*workerSession, error) {
+	b.mu.Lock()
+	if cur, ok := b.sessions[workerID]; ok && cur.id == crashedSessionID {
+		delete(b.sessions, workerID)
+	}
+	b.mu.Unlock()
+
+	if crashedSessionID != "" {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), crashSessionDeleteTimeout)
+		_, _ = b.cfg.AgentClient.DeleteSession(delCtx, &v1alpha1.DeleteSessionRequest{
+			Atespace:  b.cfg.Atespace,
+			SessionId: crashedSessionID,
+		})
+		cancel()
+	}
+
+	labels := map[string]string{
+		"ax-swarm/role":   "worker",
+		"ax-swarm/run":    b.runID,
+		"ax-swarm/worker": workerID,
+		"ax-swarm/agent":  agentName,
+	}
+	sess, err := b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequestWithEnv(wsName, agentName, modelName, labels, extraEnv))
+	if err != nil {
+		return nil, err
+	}
+
+	ws := &workerSession{
+		id:               sess.GetId(),
+		agent:            agentName,
+		model:            strings.TrimSpace(modelName),
+		lastSeq:          sess.GetLastSeq(),
+		workspaceHasBase: wsHasBase,
+	}
+	b.mu.Lock()
+	if prev, ok := b.sessions[workerID]; ok && prev.id != ws.id {
+		b.retiredSessions = append(b.retiredSessions, prev.id)
+	}
+	b.sessions[workerID] = ws
+	b.mu.Unlock()
+	return ws, nil
+}
+
 func (b *AXBackend) resolveAgent(task orchestrator.WorkerTask) string {
 	if a := strings.ToLower(strings.TrimSpace(task.Agent)); a != "" {
 		return a
@@ -486,8 +592,11 @@ func (b *AXBackend) resolveAgent(task orchestrator.WorkerTask) string {
 	return strings.ToLower(strings.TrimSpace(b.cfg.Agent))
 }
 
-func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, task orchestrator.WorkerTask) (string, tokenUsage, error) {
+func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, task orchestrator.WorkerTask, crashAttempt int) (string, tokenUsage, error) {
 	idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
+	if crashAttempt > 0 {
+		idemKey = fmt.Sprintf("%s-r%d", idemKey, crashAttempt)
+	}
 	sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
 		Atespace:       b.cfg.Atespace,
 		SessionId:      ws.id,
@@ -594,6 +703,14 @@ type tokenUsage struct {
 	thought int64
 }
 
+func (u *tokenUsage) add(other tokenUsage) {
+	u.total += other.total
+	u.prompt += other.prompt
+	u.output += other.output
+	u.cached += other.cached
+	u.thought += other.thought
+}
+
 func (b *AXBackend) resolveThinkingLevel(task orchestrator.WorkerTask) string {
 	if tl := strings.TrimSpace(task.ThinkingLevel); tl != "" {
 		return tl
@@ -609,7 +726,7 @@ func (b *AXBackend) resolveThinkingLevel(task orchestrator.WorkerTask) string {
 	}
 }
 
-func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask) (string, tokenUsage, error) {
+func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask, extraEnv map[string]string) (string, tokenUsage, error) {
 	args := []string{
 		"--workdir", v1alpha1.DefaultWorkspacePath,
 		"--prompt-file", "-",
@@ -697,14 +814,18 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	}
 
 	var execEnv map[string]string
-	if task.LiveBoardURL != "" {
-		execEnv = map[string]string{
-			"AX_SWARM_BOARD_URL":   task.LiveBoardURL,
-			"AX_SWARM_BOARD_TOKEN": task.Token,
-			"AX_SWARM_WORKER_ID":   task.WorkerID,
+	if task.LiveBoardURL != "" || len(extraEnv) > 0 {
+		execEnv = make(map[string]string, len(extraEnv)+4)
+		for k, v := range extraEnv {
+			execEnv[k] = v
 		}
-		if task.Role == "integrator" {
-			execEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] = "1"
+		if task.LiveBoardURL != "" {
+			execEnv["AX_SWARM_BOARD_URL"] = task.LiveBoardURL
+			execEnv["AX_SWARM_BOARD_TOKEN"] = task.Token
+			execEnv["AX_SWARM_WORKER_ID"] = task.WorkerID
+			if task.Role == "integrator" {
+				execEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] = "1"
+			}
 		}
 	}
 
@@ -789,6 +910,10 @@ func (b *AXBackend) forwardWorkerStderr(workerID string, stderr []byte) {
 }
 
 func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
+	return b.newCreateSessionRequestWithEnv(wsName, agentName, modelName, labels, nil)
+}
+
+func (b *AXBackend) newCreateSessionRequestWithEnv(wsName, agentName, modelName string, labels, extraEnv map[string]string) *v1alpha1.CreateSessionRequest {
 	idle := b.cfg.IdleGraceSeconds
 	sessionAgent := strings.ToLower(strings.TrimSpace(agentName))
 	if sessionAgent == "" {
@@ -816,8 +941,11 @@ func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string,
 	if b.cfg.Gateway != "" {
 		req.Gateway = &v1alpha1.GatewayRef{Name: b.cfg.Gateway}
 	}
-	envMap := make(map[string]string, len(b.cfg.Env)+1)
+	envMap := make(map[string]string, len(b.cfg.Env)+len(extraEnv)+1)
 	for k, v := range b.cfg.Env {
+		envMap[k] = v
+	}
+	for k, v := range extraEnv {
 		envMap[k] = v
 	}
 	if sessionAgent == "agy" {
@@ -973,6 +1101,28 @@ func extractUsage(u *v1alpha1.Usage) tokenUsage {
 		output: u.GetOutputTokens(),
 		cached: u.GetCachedTokens(),
 	}
+}
+
+func crashRetryEnv() map[string]string {
+	return map[string]string{
+		"GOMEMLIMIT": crashRetryGoMemLimit,
+		"GOMAXPROCS": crashRetryGoMaxProcs,
+	}
+}
+
+func isTransientSandboxCrash(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if status.Code(err) == codes.Unavailable {
+		return true
+	}
+	msg := err.Error()
+	upper := strings.ToUpper(msg)
+	return strings.Contains(upper, "TASK_STATE_CRASHED") ||
+		strings.Contains(upper, "RST_STREAM") ||
+		strings.Contains(upper, "INTERNAL_ERROR") ||
+		strings.Contains(strings.ToLower(msg), "transport is closing")
 }
 
 func isRetryableStreamErr(ctx context.Context, err error) bool {

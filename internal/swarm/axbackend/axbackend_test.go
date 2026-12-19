@@ -1310,6 +1310,222 @@ func TestAXBackendBuilderExcludesLiveOraclesAndIntegratorDisablesOracle(t *testi
 	}
 }
 
+func TestAXBackendSandboxCrashRetry(t *testing.T) {
+	t.Run("recovers from RST_STREAM INTERNAL_ERROR with fresh non-forked session, GOMAXPROCS=2, and BasePatch resync", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		mock.fastAgentStdout = `{"summary":"recovered ok","tokens":420,"prompt_tokens":300,"output_tokens":120}` + "\n"
+		var logBuf bytes.Buffer
+		dir := makeStarterDir(t)
+
+		b, err := New(Config{
+			AXClient:           axClient,
+			AgentClient:        agentClient,
+			Agent:              "fast",
+			Image:              "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+			UseFork:            true,
+			Log:                &logBuf,
+			ReconnectBaseDelay: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx := context.Background()
+		// Seed origWSName via a normal builder call with empty BasePatch so synth-r2
+		// must sync its BasePatch onto the workspace session.
+		if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+			WorkerID: "b1",
+			Role:     "builder",
+			Prompt:   "seed",
+			WorkDir:  dir,
+		}); err != nil {
+			t.Fatalf("seed b1: %v", err)
+		}
+
+		var (
+			hookMu           sync.Mutex
+			synthAgentCalls  int
+			crashedSessionID string
+			retrySessionID   string
+			retryEnv         map[string]string
+			syncSessions     []string
+			syncPatches      []string
+		)
+		mock.mu.Lock()
+		mock.execHook = func(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+			joined := strings.Join(req.GetCommand(), " ")
+			if strings.Contains(joined, "git apply --whitespace=nowarn") {
+				hookMu.Lock()
+				syncSessions = append(syncSessions, req.GetSessionId())
+				syncPatches = append(syncPatches, string(req.GetStdin()))
+				hookMu.Unlock()
+				return &v1alpha1.ExecSessionResponse{ExitCode: 0}, nil
+			}
+			if strings.Contains(joined, "ax-swarm-agent") && string(req.GetStdin()) == "repair failing test" {
+				hookMu.Lock()
+				synthAgentCalls++
+				attempt := synthAgentCalls
+				if attempt == 1 {
+					crashedSessionID = req.GetSessionId()
+					hookMu.Unlock()
+					return nil, status.Error(codes.Internal, "stream terminated by RST_STREAM with error code: INTERNAL_ERROR")
+				}
+				retrySessionID = req.GetSessionId()
+				retryEnv = make(map[string]string, len(req.GetEnv()))
+				for k, v := range req.GetEnv() {
+					retryEnv[k] = v
+				}
+				hookMu.Unlock()
+				return nil, nil // fall through to default fastAgentStdout success
+			}
+			return nil, nil
+		}
+		mock.mu.Unlock()
+
+		basePatch := "diff --git a/main.go b/main.go\n+base-winner-change\n"
+		res, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+			WorkerID:     "synth-r2",
+			Role:         "integrator",
+			Prompt:       "repair failing test",
+			WorkDir:      dir,
+			BasePatch:    basePatch,
+			LiveBoardURL: "http://ax-swarm-board:8090/swarms/s1",
+			Token:        "tok",
+		})
+		if err != nil {
+			t.Fatalf("expected crash retry to succeed, got err: %v", err)
+		}
+		if res.Summary != "recovered ok" || res.Tokens != 420 || !strings.Contains(res.Patch, "+edited") {
+			t.Fatalf("unexpected recovered result: %+v", res)
+		}
+
+		hookMu.Lock()
+		gotCalls := synthAgentCalls
+		gotCrashed := crashedSessionID
+		gotRetry := retrySessionID
+		gotEnv := retryEnv
+		gotSyncSessions := append([]string(nil), syncSessions...)
+		gotSyncPatches := append([]string(nil), syncPatches...)
+		hookMu.Unlock()
+
+		if gotCalls != 2 {
+			t.Fatalf("expected 2 fast-agent attempts (crash + 1 retry), got %d", gotCalls)
+		}
+		if gotCrashed == "" || gotRetry == "" || gotCrashed == gotRetry {
+			t.Fatalf("expected fresh replacement session ID: crashed=%q retry=%q", gotCrashed, gotRetry)
+		}
+		if gotEnv["GOMAXPROCS"] != "2" || gotEnv["GOMEMLIMIT"] != "3GiB" {
+			t.Fatalf("expected GOMAXPROCS=2 and GOMEMLIMIT=3GiB in retry ExecSession.Env, got %v", gotEnv)
+		}
+		if gotEnv["AX_SWARM_BOARD_URL"] != "http://ax-swarm-board:8090/swarms/s1" {
+			t.Fatalf("expected LiveBoardURL env preserved on retry, got %v", gotEnv)
+		}
+		if len(gotSyncSessions) != 2 || gotSyncSessions[0] != gotCrashed || gotSyncSessions[1] != gotRetry {
+			t.Fatalf("expected BasePatch synced on both crashed and retry sessions, got sessions=%v (crashed=%q retry=%q)", gotSyncSessions, gotCrashed, gotRetry)
+		}
+		if gotSyncPatches[1] != basePatch {
+			t.Fatalf("expected exact BasePatch resynced on retry, got %q", gotSyncPatches[1])
+		}
+
+		mock.mu.Lock()
+		deleted := append([]string(nil), mock.deletedSessions...)
+		createReqs := append([]*v1alpha1.CreateSessionRequest(nil), mock.createReqs...)
+		forkReqs := append([]*v1alpha1.ForkSessionRequest(nil), mock.forkReqs...)
+		mock.mu.Unlock()
+
+		// Crashed session must have been deleted cleanly.
+		sawDeleted := false
+		for _, id := range deleted {
+			if id == gotCrashed {
+				sawDeleted = true
+				break
+			}
+		}
+		if !sawDeleted {
+			t.Fatalf("expected crashed session %q to be deleted, deletedSessions=%v", gotCrashed, deleted)
+		}
+		// Replacement session must be non-forked (CreateSession, not ForkSession).
+		// Expect 2 CreateSessions total: 1 warm base + 1 fresh non-forked replacement for synth-r2.
+		// Expect 2 ForkSessions total: b1 + initial synth-r2 (never a 3rd fork).
+		if len(createReqs) != 2 || len(forkReqs) != 2 {
+			t.Fatalf("expected 2 CreateSession (base + fresh non-forked retry) and 2 ForkSession, got create=%d fork=%d", len(createReqs), len(forkReqs))
+		}
+		if createReqs[1].GetSessionId() != gotRetry {
+			t.Fatalf("expected 2nd CreateSession to be retry session %q, got %q", gotRetry, createReqs[1].GetSessionId())
+		}
+		if !strings.Contains(logBuf.String(), "[axbackend] sandbox crashed (") || !strings.Contains(logBuf.String(), "; retrying worker synth-r2 with GOMAXPROCS=2") {
+			t.Fatalf("expected crash retry log line, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("caps crash retries at 1 when replacement sandbox also crashes", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		dir := makeStarterDir(t)
+
+		b, err := New(Config{
+			AXClient:    axClient,
+			AgentClient: agentClient,
+			Agent:       "fast",
+			Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu    sync.Mutex
+			calls int
+		)
+		mock.mu.Lock()
+		mock.execHook = func(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+			if strings.Contains(strings.Join(req.GetCommand(), " "), "ax-swarm-agent") {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				return nil, status.Error(codes.Unavailable, "TASK_STATE_CRASHED: transport is closing")
+			}
+			return nil, nil
+		}
+		mock.mu.Unlock()
+
+		_, werr := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+			WorkerID: "b1",
+			Role:     "builder",
+			Prompt:   "crash twice",
+			WorkDir:  dir,
+		})
+		if werr == nil {
+			t.Fatal("expected error after exhausting 1 crash retry")
+		}
+		mu.Lock()
+		gotCalls := calls
+		mu.Unlock()
+		if gotCalls != 2 {
+			t.Fatalf("expected exactly 2 attempts (initial + 1 retry), got %d", gotCalls)
+		}
+	})
+
+	t.Run("does not retry when context is cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if isTransientSandboxCrash(ctx, status.Error(codes.Internal, "RST_STREAM INTERNAL_ERROR")) {
+			t.Fatal("expected false when ctx is already cancelled")
+		}
+		if !isTransientSandboxCrash(context.Background(), status.Error(codes.Internal, "RST_STREAM INTERNAL_ERROR")) {
+			t.Fatal("expected true for RST_STREAM INTERNAL_ERROR with live ctx")
+		}
+		if !isTransientSandboxCrash(context.Background(), status.Error(codes.Unknown, "actor entered TASK_STATE_CRASHED")) {
+			t.Fatal("expected true for TASK_STATE_CRASHED with live ctx")
+		}
+		if !isTransientSandboxCrash(context.Background(), status.Error(codes.Unavailable, "transport is closing")) {
+			t.Fatal("expected true for Unavailable transport is closing with live ctx")
+		}
+		if isTransientSandboxCrash(context.Background(), status.Error(codes.InvalidArgument, "bad prompt")) {
+			t.Fatal("expected false for non-crash InvalidArgument")
+		}
+	})
+}
+
 func TestAXBackendAgyACPModelGuard(t *testing.T) {
 	cases := []struct {
 		agent string

@@ -1,0 +1,715 @@
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AX Swarm Board (Read-Only)</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #161a23;
+    --panel-alt: #1c2230;
+    --border: #2a3245;
+    --text: #e6ebf5;
+    --muted: #8e9bb3;
+    --accent: #60a5fa;
+    --green: #34d399;
+    --red: #f87171;
+    --amber: #fbbf24;
+    --purple: #c084fc;
+    --cyan: #22d3ee;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    color: var(--muted);
+  }
+  .pill-ro { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); background: rgba(34, 211, 238, 0.08); }
+  .pill-running { color: var(--accent); border-color: rgba(96, 165, 250, 0.45); background: rgba(96, 165, 250, 0.12); }
+  .pill-succeeded { color: var(--green); border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.12); }
+  .pill-failed { color: var(--red); border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.12); }
+  .pill-cancelled, .pill-pending, .pill-archived { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.1); }
+  .pill-oracle { color: var(--purple); border-color: rgba(192, 132, 252, 0.45); background: rgba(192, 132, 252, 0.12); }
+  .pill-matrix { color: var(--green); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); }
+  .pill-audit { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.1); }
+  .pill-escalation { color: var(--red); border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.12); }
+  .pill-finding { color: var(--accent); border-color: rgba(96, 165, 250, 0.35); background: rgba(96, 165, 250, 0.08); }
+  .pill-message { color: var(--cyan); border-color: rgba(34, 211, 238, 0.35); background: rgba(34, 211, 238, 0.08); }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  button, input {
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.active { background: rgba(96, 165, 250, 0.18); border-color: var(--accent); color: var(--text); }
+  .auth-bar {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 18px;
+    background: rgba(251, 191, 36, 0.08);
+    border-bottom: 1px solid rgba(251, 191, 36, 0.3);
+    font-size: 12px;
+  }
+  .auth-bar.visible { display: flex; }
+  .auth-bar input { width: 280px; font-family: var(--mono); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    padding: 14px 18px 8px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .kpi-value {
+    font-size: 20px;
+    font-weight: 700;
+    font-family: var(--mono);
+    margin-top: 2px;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+    font-family: var(--mono);
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(320px, 420px) 1fr;
+    gap: 14px;
+    padding: 10px 18px 18px;
+    min-height: calc(100vh - 155px);
+  }
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .pane {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .pane-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-alt);
+  }
+  .pane-title { font-weight: 600; font-size: 13px; }
+  .filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .filter-row input { flex: 1; min-width: 140px; }
+  .swarm-list {
+    overflow-y: auto;
+    max-height: calc(100vh - 260px);
+  }
+  .swarm-card {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+  .swarm-card:hover { background: rgba(96, 165, 250, 0.06); }
+  .swarm-card.selected { background: rgba(96, 165, 250, 0.13); border-left: 3px solid var(--accent); padding-left: 11px; }
+  .swarm-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .swarm-id {
+    font-family: var(--mono);
+    font-weight: 600;
+    font-size: 12.5px;
+    word-break: break-all;
+  }
+  .swarm-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .detail-body {
+    padding: 14px;
+    overflow-y: auto;
+    max-height: calc(100vh - 215px);
+  }
+  .detail-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .metric-box {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  .metric-box .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; }
+  .metric-box .v { font-family: var(--mono); font-size: 13px; font-weight: 600; margin-top: 2px; }
+  .err-banner {
+    background: rgba(248, 113, 113, 0.1);
+    border: 1px solid rgba(248, 113, 113, 0.4);
+    color: var(--red);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-bottom: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .claims-box {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-bottom: 12px;
+  }
+  .claims-title { font-size: 11px; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
+  .claims-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .claim-chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+  }
+  .timeline { display: flex; flex-direction: column; gap: 8px; }
+  .entry {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 9px 11px;
+  }
+  .entry-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 6px;
+    font-size: 11.5px;
+  }
+  .entry-seq { font-family: var(--mono); color: var(--muted); font-weight: 600; }
+  .entry-actor { font-family: var(--mono); color: var(--text); }
+  .entry-time { margin-left: auto; font-family: var(--mono); color: var(--muted); font-size: 11px; }
+  .entry-body {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+  }
+  .entry-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  details summary {
+    cursor: pointer;
+    color: var(--purple);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    margin-bottom: 6px;
+  }
+  .empty {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--muted);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    display: inline-block;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>AX Swarm Live Board</h1>
+    <span class="pill pill-ro">READ-ONLY · LOOPBACK VIEW</span>
+  </div>
+  <div class="controls">
+    <span id="status-text">Idle</span>
+    <button id="toggle-poll" class="active" type="button">Auto-refresh: ON</button>
+    <button id="refresh-now" type="button">Refresh</button>
+  </div>
+</header>
+
+<div id="auth-bar" class="auth-bar">
+  <span>Admin token required for read-only dashboard API:</span>
+  <input id="admin-token" type="password" placeholder="Bearer admin token (in-memory only)" autocomplete="off">
+  <button id="apply-token" type="button">Apply</button>
+</div>
+
+<section class="kpi-grid">
+  <div class="kpi">
+    <div class="kpi-label">Swarms (Active / Total)</div>
+    <div class="kpi-value" id="kpi-swarms">0 / 0</div>
+    <div class="kpi-sub" id="kpi-updated">Waiting for poll</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Total Tokens</div>
+    <div class="kpi-value" id="kpi-tokens">0</div>
+    <div class="kpi-sub" id="kpi-noncached">Non-cached: 0</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Estimated Cost (USD)</div>
+    <div class="kpi-value" id="kpi-cost">$0.0000</div>
+    <div class="kpi-sub" id="kpi-escalated">Escalated runs: 0</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Oracle Injections</div>
+    <div class="kpi-value" id="kpi-oracles">0</div>
+    <div class="kpi-sub">Read-only live contract oracles</div>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="pane">
+    <div class="pane-header">
+      <span class="pane-title">Swarms</span>
+      <span id="swarm-count" class="pill">0</span>
+    </div>
+    <div class="filter-row">
+      <button type="button" class="state-btn active" data-state="all">All</button>
+      <button type="button" class="state-btn" data-state="active">Active</button>
+      <button type="button" class="state-btn" data-state="succeeded">Succeeded</button>
+      <button type="button" class="state-btn" data-state="failed">Failed</button>
+      <input id="swarm-search" type="search" placeholder="Filter ID / strategy...">
+    </div>
+    <div id="swarm-list" class="swarm-list">
+      <div class="empty">Loading swarms...</div>
+    </div>
+  </section>
+
+  <section class="pane">
+    <div class="pane-header">
+      <span class="pane-title" id="detail-title">Board Timeline</span>
+      <span id="detail-badge" class="pill">Select a swarm</span>
+    </div>
+    <div class="filter-row" id="cat-filters">
+      <button type="button" class="cat-btn active" data-cat="all">All</button>
+      <button type="button" class="cat-btn" data-cat="oracle">Oracle</button>
+      <button type="button" class="cat-btn" data-cat="matrix">Matrix</button>
+      <button type="button" class="cat-btn" data-cat="audit">Audit</button>
+      <button type="button" class="cat-btn" data-cat="escalation">Escalation</button>
+      <button type="button" class="cat-btn" data-cat="finding">Findings</button>
+      <button type="button" class="cat-btn" data-cat="message">Messages</button>
+    </div>
+    <div id="detail-body" class="detail-body">
+      <div class="empty">Click a swarm on the left to inspect its live board findings, oracle injections, matrix scores, audit gaps, and claims.</div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function() {
+  "use strict";
+  const POLL_MS = 2500;
+  let autoPoll = true;
+  let pollTimer = null;
+  let adminToken = "";
+  let swarms = [];
+  let selectedId = "";
+  let selectedBoard = null;
+  let stateFilter = "all";
+  let catFilter = "all";
+  let searchQuery = "";
+
+  const el = (id) => document.getElementById(id);
+  const mk = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  };
+
+  function fmtInt(n) {
+    return Number(n || 0).toLocaleString("en-US");
+  }
+  function fmtUSD(v) {
+    return "$" + Number(v || 0).toFixed(4);
+  }
+  function fmtTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleTimeString([], { hour12: false });
+  }
+  function stateClass(st) {
+    const s = String(st || "").toLowerCase();
+    if (s === "running") return "pill-running";
+    if (s === "succeeded") return "pill-succeeded";
+    if (s === "failed") return "pill-failed";
+    if (s === "cancelled") return "pill-cancelled";
+    if (s === "pending") return "pill-pending";
+    return "pill-archived";
+  }
+  function catClass(cat) {
+    switch (cat) {
+      case "oracle": return "pill-oracle";
+      case "matrix": return "pill-matrix";
+      case "audit": return "pill-audit";
+      case "escalation": return "pill-escalation";
+      case "message": return "pill-message";
+      default: return "pill-finding";
+    }
+  }
+  function apiHeaders() {
+    const h = { "Accept": "application/json" };
+    if (adminToken) h["Authorization"] = "Bearer " + adminToken;
+    return h;
+  }
+
+  async function fetchJSON(url) {
+    const resp = await fetch(url, { headers: apiHeaders(), cache: "no-store" });
+    if (resp.status === 401) {
+      el("auth-bar").classList.add("visible");
+      throw new Error("401 Unauthorized (enter admin token)");
+    }
+    if (!resp.ok) {
+      throw new Error("HTTP " + resp.status);
+    }
+    el("auth-bar").classList.remove("visible");
+    return await resp.json();
+  }
+
+  async function refreshAll() {
+    try {
+      const data = await fetchJSON("/v1/ui/swarms");
+      swarms = Array.isArray(data.swarms) ? data.swarms : [];
+      el("kpi-swarms").textContent = fmtInt(data.active_swarms) + " / " + fmtInt(data.total_swarms);
+      el("kpi-tokens").textContent = fmtInt(data.total_tokens);
+      el("kpi-noncached").textContent = "Non-cached: " + fmtInt(data.total_non_cached_tokens);
+      el("kpi-cost").textContent = fmtUSD(data.total_estimated_cost_usd);
+      el("kpi-escalated").textContent = "Escalated runs: " + fmtInt(data.escalated_swarms);
+      el("kpi-oracles").textContent = fmtInt(data.total_oracle_injections);
+      el("kpi-updated").textContent = "Updated " + fmtTime(data.generated_at || new Date().toISOString());
+      el("status-text").textContent = "Live · " + fmtTime(new Date().toISOString());
+
+      if (!selectedId && swarms.length > 0) {
+        selectedId = swarms[0].id;
+      }
+      renderSwarmList();
+      if (selectedId) {
+        await refreshSelectedBoard();
+      } else {
+        renderDetail();
+      }
+    } catch (err) {
+      el("status-text").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function refreshSelectedBoard() {
+    if (!selectedId) return;
+    try {
+      selectedBoard = await fetchJSON("/v1/ui/swarms/" + encodeURIComponent(selectedId) + "/board");
+    } catch (err) {
+      selectedBoard = { error: err.message, entries: [], claims: [] };
+    }
+    renderDetail();
+  }
+
+  function filteredSwarms() {
+    const q = searchQuery.trim().toLowerCase();
+    return swarms.filter((s) => {
+      const st = String(s.state || "").toLowerCase();
+      if (stateFilter === "active" && st !== "running" && st !== "pending") return false;
+      if (stateFilter === "succeeded" && st !== "succeeded") return false;
+      if (stateFilter === "failed" && st !== "failed" && st !== "cancelled") return false;
+      if (q) {
+        const hay = [s.id, s.strategy, s.mode, s.state, s.best_worker].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderSwarmList() {
+    const list = el("swarm-list");
+    const items = filteredSwarms();
+    el("swarm-count").textContent = String(items.length);
+    list.textContent = "";
+    if (items.length === 0) {
+      list.appendChild(mk("div", "empty", "No swarms match the current filter."));
+      return;
+    }
+    for (const s of items) {
+      const card = mk("div", "swarm-card" + (s.id === selectedId ? " selected" : ""));
+      card.addEventListener("click", () => {
+        selectedId = s.id;
+        renderSwarmList();
+        refreshSelectedBoard();
+      });
+
+      const top = mk("div", "swarm-row-top");
+      top.appendChild(mk("span", "swarm-id", s.id));
+      const badge = mk("span", "pill " + stateClass(s.state));
+      badge.appendChild(mk("span", "dot"));
+      badge.appendChild(document.createTextNode(s.state || "unknown"));
+      top.appendChild(badge);
+      card.appendChild(top);
+
+      const meta = mk("div", "swarm-meta");
+      const strat = s.strategy || s.mode || "board";
+      meta.appendChild(mk("span", "", strat));
+      meta.appendChild(mk("span", "", fmtInt(s.tokens) + " tok"));
+      meta.appendChild(mk("span", "", fmtUSD(s.estimated_cost_usd)));
+      meta.appendChild(mk("span", "", fmtInt(s.board_entry_count) + " entries"));
+      if (s.oracle_injections > 0) {
+        meta.appendChild(mk("span", "pill pill-oracle", s.oracle_injections + " oracle" + (s.oracle_injections > 1 ? "s" : "")));
+      }
+      if (s.escalated) {
+        meta.appendChild(mk("span", "pill pill-escalation", s.escalation_improved ? "escalated+" : "escalated"));
+      }
+      card.appendChild(meta);
+      list.appendChild(card);
+    }
+  }
+
+  function renderDetail() {
+    const body = el("detail-body");
+    body.textContent = "";
+    const sw = swarms.find((x) => x.id === selectedId);
+    if (!sw) {
+      el("detail-title").textContent = "Board Timeline";
+      el("detail-badge").textContent = "Select a swarm";
+      el("detail-badge").className = "pill";
+      body.appendChild(mk("div", "empty", "Select a swarm to inspect its board timeline."));
+      return;
+    }
+    el("detail-title").textContent = sw.id;
+    el("detail-badge").textContent = sw.state || "unknown";
+    el("detail-badge").className = "pill " + stateClass(sw.state);
+
+    if (sw.error) {
+      body.appendChild(mk("div", "err-banner", "Error: " + sw.error));
+    }
+
+    const grid = mk("div", "detail-grid");
+    const addMetric = (k, v) => {
+      const box = mk("div", "metric-box");
+      box.appendChild(mk("div", "k", k));
+      box.appendChild(mk("div", "v", v));
+      grid.appendChild(box);
+    };
+    addMetric("Strategy / Mode", (sw.strategy || "-") + " / " + (sw.mode || "-"));
+    addMetric("Tokens (Non-Cached)", fmtInt(sw.tokens) + " (" + fmtInt(sw.non_cached_tokens) + ")");
+    addMetric("Est. Cost / Budget", fmtUSD(sw.estimated_cost_usd) + (sw.budget_usd > 0 ? " / " + fmtUSD(sw.budget_usd) : ""));
+    addMetric("Best Worker / Score", (sw.best_worker || "-") + (sw.best_score ? " (" + Number(sw.best_score).toFixed(2) + ")" : ""));
+    addMetric("Merged / Rejected", fmtInt(sw.merged) + " / " + fmtInt(sw.rejected));
+    addMetric("Board / Oracles", fmtInt(sw.board_entry_count) + " / " + fmtInt(sw.oracle_injections));
+    body.appendChild(grid);
+
+    if (selectedBoard && selectedBoard.error) {
+      body.appendChild(mk("div", "err-banner", "Board fetch error: " + selectedBoard.error));
+      return;
+    }
+
+    const claims = (selectedBoard && Array.isArray(selectedBoard.claims)) ? selectedBoard.claims : [];
+    const claimsBox = mk("div", "claims-box");
+    claimsBox.appendChild(mk("div", "claims-title", "Active File Claims (" + claims.length + ")"));
+    if (claims.length === 0) {
+      claimsBox.appendChild(mk("span", "", "No active file leases."));
+    } else {
+      const clist = mk("div", "claims-list");
+      for (const c of claims) {
+        clist.appendChild(mk("span", "claim-chip", (c.owner || "?") + " -> " + (c.path || "")));
+      }
+      claimsBox.appendChild(clist);
+    }
+    body.appendChild(claimsBox);
+
+    const allEntries = (selectedBoard && Array.isArray(selectedBoard.entries)) ? selectedBoard.entries : [];
+    const entries = allEntries.filter((e) => catFilter === "all" || e.category === catFilter);
+    if (entries.length === 0) {
+      body.appendChild(mk("div", "empty", allEntries.length === 0 ? "No board entries recorded yet." : "No board entries match this category filter."));
+      return;
+    }
+
+    const tl = mk("div", "timeline");
+    for (const e of entries) {
+      const card = mk("div", "entry");
+      const head = mk("div", "entry-head");
+      head.appendChild(mk("span", "entry-seq", "#" + e.seq));
+      head.appendChild(mk("span", "pill " + catClass(e.category), e.category || e.kind));
+      const actor = (e.from || "unknown") + (e.to ? " -> " + e.to : "");
+      head.appendChild(mk("span", "entry-actor", actor));
+      head.appendChild(mk("span", "entry-time", fmtTime(e.created_at)));
+      card.appendChild(head);
+
+      const text = String(e.body || "");
+      if (e.category === "oracle" || text.length > 480) {
+        const det = document.createElement("details");
+        const fileLabel = (e.metadata && e.metadata.oracle_file) ? e.metadata.oracle_file + " (" + text.length + " chars)" : "Expand payload (" + text.length + " chars)";
+        det.appendChild(mk("summary", "", fileLabel));
+        det.appendChild(mk("pre", "entry-body", text + (e.body_truncated ? "\n... (truncated)" : "")));
+        card.appendChild(det);
+      } else {
+        card.appendChild(mk("pre", "entry-body", text + (e.body_truncated ? "\n... (truncated)" : "")));
+      }
+
+      if (e.metadata && Object.keys(e.metadata).length > 0) {
+        const mrow = mk("div", "entry-meta");
+        for (const k of Object.keys(e.metadata).sort()) {
+          let val = String(e.metadata[k]);
+          if (k === "oracle_sha256" && val.length > 12) val = val.slice(0, 12);
+          mrow.appendChild(mk("span", "pill", k + "=" + val));
+        }
+        card.appendChild(mrow);
+      }
+      tl.appendChild(card);
+    }
+    body.appendChild(tl);
+  }
+
+  function schedulePoll() {
+    if (pollTimer) clearInterval(pollTimer);
+    if (autoPoll) {
+      pollTimer = setInterval(refreshAll, POLL_MS);
+    }
+  }
+
+  el("toggle-poll").addEventListener("click", () => {
+    autoPoll = !autoPoll;
+    el("toggle-poll").textContent = "Auto-refresh: " + (autoPoll ? "ON" : "OFF");
+    el("toggle-poll").classList.toggle("active", autoPoll);
+    schedulePoll();
+  });
+  el("refresh-now").addEventListener("click", refreshAll);
+  el("apply-token").addEventListener("click", () => {
+    adminToken = el("admin-token").value.trim();
+    refreshAll();
+  });
+  el("admin-token").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      adminToken = el("admin-token").value.trim();
+      refreshAll();
+    }
+  });
+  el("swarm-search").addEventListener("input", (ev) => {
+    searchQuery = ev.target.value || "";
+    renderSwarmList();
+  });
+  document.querySelectorAll(".state-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      stateFilter = btn.getAttribute("data-state") || "all";
+      document.querySelectorAll(".state-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderSwarmList();
+    });
+  });
+  document.querySelectorAll(".cat-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      catFilter = btn.getAttribute("data-cat") || "all";
+      document.querySelectorAll(".cat-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderDetail();
+    });
+  });
+
+  refreshAll();
+  schedulePoll();
+})();
+</script>
+</body>
+</html>

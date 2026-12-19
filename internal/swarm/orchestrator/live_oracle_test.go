@@ -41,6 +41,8 @@ func F3() int { return 0 }
 func F4() int { return 0 }
 func F5() int { return 0 }
 func F6() int { return 0 }
+func F7() int { return 0 }
+func F8() int { return 0 }
 `,
 	})
 	origSHAOut, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
@@ -56,14 +58,16 @@ import "testing"
 func TestSpec_F1(t *testing.T) { if F1() != 1 { t.Fatal("F1") } }
 func TestSpec_F2(t *testing.T) { if F2() != 2 { t.Fatal("F2") } }
 func TestSpec_F3(t *testing.T) { if F3() != 3 { t.Fatal("F3") } }
+func TestSpec_F4(t *testing.T) { if F4() != 4 { t.Fatal("F4") } }
 `
 	chaosSrc := `package liveoracle
 
 import "testing"
 
-func TestChaos_F4(t *testing.T) { if F4() != 4 { t.Fatal("F4") } }
 func TestChaos_F5(t *testing.T) { if F5() != 5 { t.Fatal("F5") } }
 func TestChaos_F6(t *testing.T) { if F6() != 6 { t.Fatal("F6") } }
+func TestChaos_F7(t *testing.T) { if F7() != 7 { t.Fatal("F7") } }
+func TestChaos_F8(t *testing.T) { if F8() != 8 { t.Fatal("F8") } }
 `
 
 	memBoard := board.NewMemoryStore()
@@ -120,6 +124,8 @@ func F3() int { return 3 }
 func F4() int { return 4 }
 func F5() int { return 5 }
 func F6() int { return 6 }
+func F7() int { return 7 }
+func F8() int { return 8 }
 `
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(impl), 0o644); err != nil {
 				return WorkerResult{}, err
@@ -127,7 +133,7 @@ func F6() int { return 6 }
 			mu.Lock()
 			b1DoneAt = time.Now()
 			mu.Unlock()
-			return WorkerResult{Summary: "b1 all 6 passing", Tokens: 100}, nil
+			return WorkerResult{Summary: "b1 all 8 passing", Tokens: 100}, nil
 
 		case "b2":
 			select {
@@ -331,9 +337,11 @@ func F6() int { return 6 }
 				return "=== RUN   TestSpec_F1\n--- PASS: TestSpec_F1 (0.00s)\n" +
 					"=== RUN   TestSpec_F2\n--- PASS: TestSpec_F2 (0.00s)\n" +
 					"=== RUN   TestSpec_F3\n--- PASS: TestSpec_F3 (0.00s)\n" +
-					"=== RUN   TestChaos_F4\n--- PASS: TestChaos_F4 (0.00s)\n" +
+					"=== RUN   TestSpec_F4\n--- PASS: TestSpec_F4 (0.00s)\n" +
 					"=== RUN   TestChaos_F5\n--- PASS: TestChaos_F5 (0.00s)\n" +
-					"=== RUN   TestChaos_F6\n--- PASS: TestChaos_F6 (0.00s)\nPASS\n", nil
+					"=== RUN   TestChaos_F6\n--- PASS: TestChaos_F6 (0.00s)\n" +
+					"=== RUN   TestChaos_F7\n--- PASS: TestChaos_F7 (0.00s)\n" +
+					"=== RUN   TestChaos_F8\n--- PASS: TestChaos_F8 (0.00s)\nPASS\n", nil
 			}
 			return "", nil
 		}

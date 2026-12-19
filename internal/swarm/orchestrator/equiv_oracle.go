@@ -95,7 +95,7 @@ func (o *Orchestrator) startEquivOracle(
 			ThinkingLevel:  o.workerThinkingLevel(),
 			MaxTurns:       DefaultEquivOracleMaxTurns,
 		})
-		budget.AddWorkerResult("w-equiv", CostModelHint(o.cfg.ModelWorker, twAgent), wres)
+		budget.AddWorkerResult("w-equiv", o.costModelHint(o.cfg.ModelWorker, twAgent), wres)
 		if err != nil && strings.TrimSpace(wres.Patch) == "" {
 			ch <- testWriterOutcome{err: err}
 			return

@@ -309,6 +309,9 @@ func main() {
 		SandboxVerifyMode:  swarmSandboxVerify,
 	})
 	v1alpha1.RegisterSwarmServiceServer(srv.GRPCServer(), swarmSvc)
+	if swarmBoardRouter != nil {
+		swarmBoardRouter.SetDashboardProvider(swarmSvc.DashboardProvider())
+	}
 	recoverSwarmCtx, recoverSwarmCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if err := swarmSvc.Recover(recoverSwarmCtx); err != nil {
 		slog.Warn("recovering orphaned swarms", "error", err)

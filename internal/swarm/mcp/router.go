@@ -45,8 +45,12 @@ type SwarmBoardRouterOptions struct {
 	// entries, and file claims. When nil, each swarm uses an in-memory Store.
 	Pool *pgxpool.Pool
 	// AdminToken, when non-empty, requires Authorization: Bearer <AdminToken>
-	// on POST /v1/swarms (and also authorizes DELETE on any swarm).
+	// on POST /v1/swarms (and also authorizes DELETE on any swarm) as well as
+	// read-only /v1/ui/* dashboard JSON endpoints.
 	AdminToken string
+	// DashboardProvider optionally supplies persisted swarm summaries and
+	// post-mortem board history for the read-only /ui dashboard.
+	DashboardProvider DashboardProvider
 }
 
 type swarmBoardEntry struct {
@@ -64,15 +68,17 @@ type SwarmBoardRouter struct {
 	adminHash     [32]byte
 	hasAdminToken bool
 
-	mu     sync.RWMutex
-	swarms map[string]*swarmBoardEntry
+	mu                sync.RWMutex
+	swarms            map[string]*swarmBoardEntry
+	dashboardProvider DashboardProvider
 }
 
 // NewSwarmBoardRouter creates a multi-swarm board HTTP handler.
 func NewSwarmBoardRouter(opts SwarmBoardRouterOptions) *SwarmBoardRouter {
 	r := &SwarmBoardRouter{
-		pool:   opts.Pool,
-		swarms: make(map[string]*swarmBoardEntry),
+		pool:              opts.Pool,
+		swarms:            make(map[string]*swarmBoardEntry),
+		dashboardProvider: opts.DashboardProvider,
 	}
 	if opts.AdminToken != "" {
 		r.adminHash = sha256.Sum256([]byte(opts.AdminToken))
@@ -107,13 +113,22 @@ func (r *SwarmBoardRouter) Close() error {
 	return errors.Join(errs...)
 }
 
-// ServeHTTP routes /healthz, swarm lifecycle endpoints, and /swarms/{id}/...
-// board API calls.
+// ServeHTTP routes /healthz, the read-only /ui dashboard, swarm lifecycle
+// endpoints, and /swarms/{id}/... board API calls.
 func (r *SwarmBoardRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	path := req.URL.Path
 	switch {
 	case req.Method == http.MethodGet && path == "/healthz":
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	case req.Method == http.MethodGet && (path == "/ui" || path == "/ui/"):
+		r.handleDashboardUI(w, req)
+		return
+	case req.Method == http.MethodGet && (path == "/v1/ui/swarms" || path == "/v1/ui/summary"):
+		r.handleDashboardSwarms(w, req)
+		return
+	case req.Method == http.MethodGet && strings.HasPrefix(path, "/v1/ui/swarms/"):
+		r.handleDashboardSwarmSubresource(w, req, strings.TrimPrefix(path, "/v1/ui/swarms/"))
 		return
 	case req.Method == http.MethodPost && (path == "/v1/swarms" || path == "/swarms"):
 		r.handleCreateSwarm(w, req)

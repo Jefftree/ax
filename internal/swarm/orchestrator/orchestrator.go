@@ -567,14 +567,30 @@ func (o *Orchestrator) modelForIntegrator(fallback string) string {
 	if m := strings.TrimSpace(o.cfg.ModelIntegrator); m != "" {
 		return m
 	}
-	return strings.TrimSpace(fallback)
+	if m := strings.TrimSpace(fallback); m != "" {
+		return m
+	}
+	return o.primaryModel()
 }
 
 func (o *Orchestrator) modelForAuditor() string {
 	if m := strings.TrimSpace(o.cfg.ModelAuditor); m != "" {
 		return m
 	}
-	return strings.TrimSpace(o.cfg.ModelCoordinator)
+	return o.primaryModel()
+}
+
+func (o *Orchestrator) costModelHint(model, agent string) string {
+	if hint := CostModelHint(model, agent); hint != "" {
+		return hint
+	}
+	normAgent := strings.ToLower(strings.TrimSpace(agent))
+	if normAgent == "" || normAgent == "fast" {
+		if m := o.primaryModel(); m != "" {
+			return m
+		}
+	}
+	return ""
 }
 
 func (o *Orchestrator) hasEscalation() bool {
@@ -1073,7 +1089,7 @@ func (o *Orchestrator) runCollab(
 						MaxTurns:       o.maxTurnsForRole(workerRole),
 					}
 					wres, err := o.cfg.Backend.RunWorker(waveCtx, task)
-					budget.AddWorkerResult(task.WorkerID, CostModelHint(task.Model, task.Agent), wres)
+					budget.AddWorkerResult(task.WorkerID, o.costModelHint(task.Model, task.Agent), wres)
 					if err != nil {
 						feedback = err.Error()
 						recordErr(spec.WorkerID, feedback)
@@ -1407,7 +1423,7 @@ func (o *Orchestrator) runSpeculative(
 				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
 				MaxTurns:       specMaxTurns,
 			})
-			budget.AddWorkerResult(id, CostModelHint(modelName, agentName), wres)
+			budget.AddWorkerResult(id, o.costModelHint(modelName, agentName), wres)
 			salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
 			if err != nil && !salvaged {
 				if specCtx.Err() != nil && ctx.Err() == nil {
@@ -1639,7 +1655,7 @@ func (o *Orchestrator) runSpeculative(
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 			MaxTurns:       o.maxTurnsForRole("speculative"),
 		})
-		budget.AddWorkerResult(synthID, CostModelHint(synthModel, synthAgent), wres)
+		budget.AddWorkerResult(synthID, o.costModelHint(synthModel, synthAgent), wres)
 		var patch string
 		salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
 		if salvaged {
@@ -1799,23 +1815,25 @@ func (o *Orchestrator) runOptFocusedRound3(
 		return
 	}
 	synthPrompt := buildOptRound3Prompt(o.cfg.Prompt, starterSection, r2, bestAttempt, equivTestContent)
+	synthAgent := o.agentForRole("integrator")
+	synthModel := o.modelForIntegrator(o.cfg.ModelWorker)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       synthID,
 		Role:           "speculative",
-		Agent:          o.agentForRole("integrator"),
+		Agent:          synthAgent,
 		Prompt:         synthPrompt,
 		WorkDir:        wt,
 		BaseSHA:        origSHA,
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+		Model:          synthModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 		MaxTurns:       o.maxTurnsForRole("speculative"),
 	})
-	budget.AddResult(wres)
+	budget.AddWorkerResult(synthID, o.costModelHint(synthModel, synthAgent), wres)
 	var patch string
 	salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
 	if salvaged {
@@ -2299,7 +2317,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
-	budget.AddWorkerResult(workerID, CostModelHint(integModel, integAgent), wres)
+	budget.AddWorkerResult(workerID, o.costModelHint(integModel, integAgent), wres)
 	if err != nil {
 		return false
 	}
