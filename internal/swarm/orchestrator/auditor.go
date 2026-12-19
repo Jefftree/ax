@@ -33,11 +33,12 @@ import (
 )
 
 const (
-	DefaultAuditorMaxTurns   = 4
-	maxAuditDiffBytes        = 40 * 1024
-	maxAuditTestBytes        = 24 * 1024
-	maxAuditPerDualTestBytes = 16 * 1024
-	maxAuditGaps             = 5
+	DefaultAuditorMaxTurns       = 4
+	maxAuditDiffBytes            = 40 * 1024
+	maxAuditTestBytes            = 24 * 1024
+	maxAuditPerDualTestBytes     = 16 * 1024
+	maxAuditGaps                 = 5
+	auditLowThinkingRemainingCap = 120 * time.Second
 )
 
 var auditRaceVerifyCmd = []string{"go", "test", "-race", "-count=1", "-timeout", "45s", "./..."}
@@ -173,6 +174,24 @@ func (o *Orchestrator) runSpecAudit(
 			repairCtx, cancelRepair = context.WithTimeout(ctx, rem-15*time.Second)
 		}
 	}
+	auditThinkingLevel := o.thinkingLevelForRole("integrator")
+	if workerTL := o.workerThinkingLevel(); workerTL != "" {
+		var rem time.Duration
+		hasRem := false
+		if pb.enabled {
+			rem = pb.remaining(time.Now())
+			hasRem = true
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			if d := time.Until(dl); !hasRem || d < rem {
+				rem = d
+				hasRem = true
+			}
+		}
+		if hasRem && rem < auditLowThinkingRemainingCap {
+			auditThinkingLevel = workerTL
+		}
+	}
 	ires, ierr := o.cfg.Backend.RunWorker(repairCtx, WorkerTask{
 		WorkerID:       "integrator-audit",
 		Role:           "integrator",
@@ -187,7 +206,7 @@ func (o *Orchestrator) runSpecAudit(
 		Model:          integModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
+		ThinkingLevel:  auditThinkingLevel,
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
 	cancelRepair()

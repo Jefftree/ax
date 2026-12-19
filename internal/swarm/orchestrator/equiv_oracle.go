@@ -128,6 +128,7 @@ func buildEquivOraclePrompt(rootPrompt, starterSection string) string {
 	sb.WriteString("  4. Input slice immutability: clone input slices before construction/queries and assert the caller's slice is completely unmodified afterward.\n")
 	sb.WriteString("  5. Concurrent `-race` safety: invoke all exported query methods concurrently from multiple goroutines on the same instance.\n")
 	sb.WriteString("  6. Randomized / multi-seed differential checks comparing the implementation against your inline `equivRef*` reference oracle.\n")
+	sb.WriteString("- When comparing slice results in differential equivalence tests, treat nil and empty slice (len == 0) as equal — do NOT fail reflect.DeepEqual on nil vs []T{}. Also test n=0 / empty input to catch divide-by-zero.\n")
 	sb.WriteString("- Keep test datasets small-to-medium (e.g. 50-500 rows plus 0-row/1-row edge cases) so `go test -race -timeout 30s ./...` finishes in < 3s even on the slow starter reference code.\n")
 	sb.WriteString("- Run `go test -race -timeout 30s ./...` at /workspace against the starter reference code until every test passes 100% cleanly, then call done immediately.\n")
 	if starterSection != "" {
