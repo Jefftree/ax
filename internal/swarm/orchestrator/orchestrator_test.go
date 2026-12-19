@@ -17,6 +17,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/mcp"
 )
 
 type funcBackend struct {
@@ -976,5 +978,222 @@ func TestFormatStarterFiles64KB(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir70, "huge.go"), []byte(body70), 0o644)
 	if out := FormatStarterFiles(dir70); strings.Contains(out, body70) {
 		t.Fatalf("expected 70 KB repo NOT to be inlined above 64 KB cap")
+	}
+}
+
+func TestLiveBoardOrchestratorMirrorsAndCleansUp(t *testing.T) {
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	defer router.Close()
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/live\n\ngo 1.22\n",
+		"a.go":   "package live\n\nfunc A() int { return 0 }\n",
+		"b.go":   "package live\n\nfunc B() int { return 0 }\n",
+		"live_test.go": `package live
+
+import "testing"
+
+func TestAB(t *testing.T) {
+	if A() != 1 || B() != 2 {
+		t.Fatalf("got A=%d B=%d", A(), B())
+	}
+}
+`,
+	})
+
+	var (
+		mu              sync.Mutex
+		liveURLSeen     string
+		tokenSeen       string
+		coordLiveURL    string
+		w1Merged        = make(chan struct{})
+		w1MergedOnce    sync.Once
+		w2SawContract   bool
+		w2SawW1Finding  bool
+		w2SawMergedNote bool
+	)
+
+	// Use distinct LiveBoardURL vs BoardAdminURL: workers see in-cluster LiveBoardURL while
+	// our test backend connects to BoardAdminURL (srv.URL) using the swarm path extracted from LiveBoardURL.
+	const fakeClusterBase = "http://ax-swarm-board.ax-system.svc.cluster.local:8090"
+
+	backend := funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "coordinator":
+			mu.Lock()
+			coordLiveURL = task.LiveBoardURL
+			mu.Unlock()
+			plan := `{"shared_types":"","tasks":[` +
+				`{"id":"w1","files":["a.go"],"contract":"A() returns 1"},` +
+				`{"id":"w2","files":["b.go"],"contract":"B() returns 2"}` +
+				`]}`
+			return WorkerResult{Summary: plan, Tokens: 10}, nil
+		case "w1":
+			mu.Lock()
+			liveURLSeen = task.LiveBoardURL
+			tokenSeen = task.Token
+			mu.Unlock()
+			// Post a mid-turn sibling finding directly onto the live board server.
+			swarmPath := strings.TrimPrefix(task.LiveBoardURL, fakeClusterBase)
+			w1Client := mcp.NewClient(srv.URL+swarmPath, task.Token, "w1")
+			if _, err := w1Client.Post(ctx, board.KindFinding, "@all", "w1 mid-turn discovery: A() is ready"); err != nil {
+				return WorkerResult{}, err
+			}
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "a.go"), []byte("package live\n\nfunc A() int { return 1 }\n"), 0o644)
+			w1MergedOnce.Do(func() { close(w1Merged) })
+			return WorkerResult{Summary: "implement A", Tokens: 20}, nil
+		case "w2":
+			<-w1Merged
+			swarmPath := strings.TrimPrefix(task.LiveBoardURL, fakeClusterBase)
+			w2Client := mcp.NewClient(srv.URL+swarmPath, task.Token, "w2")
+			// Wait briefly for w1's gate merge + mirrored merged-patch finding.
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				entries, err := w2Client.ReadEntries(ctx, 0, board.Filter{To: "w2", ExcludeFrom: "w2"})
+				if err != nil {
+					return WorkerResult{}, err
+				}
+				mu.Lock()
+				for _, e := range entries {
+					if e.From == "coordinator" && strings.Contains(e.Body, "coordinator contract") {
+						w2SawContract = true
+					}
+					if e.From == "w1" && strings.Contains(e.Body, "w1 mid-turn discovery") {
+						w2SawW1Finding = true
+					}
+					if e.From == "orchestrator" && strings.Contains(e.Body, "merged patch from w1") {
+						w2SawMergedNote = true
+					}
+				}
+				done := w2SawContract && w2SawW1Finding && w2SawMergedNote
+				mu.Unlock()
+				if done {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "b.go"), []byte("package live\n\nfunc B() int { return 2 }\n"), 0o644)
+			return WorkerResult{Summary: "implement B", Tokens: 20}, nil
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	orch, err := New(Config{
+		RepoDir:       repo,
+		Prompt:        "Implement A()=1 and B()=2",
+		Strategy:      StrategyCollab,
+		Workers:       2,
+		VerifyCmd:     []string{"go", "test", "./..."},
+		Env:           []string{"GOTOOLCHAIN=local"},
+		LiveBoardURL:  fakeClusterBase,
+		BoardAdminURL: srv.URL,
+		Backend:       backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+
+	mu.Lock()
+	gotCoordLive := coordLiveURL
+	gotLiveURL := liveURLSeen
+	gotTok := tokenSeen
+	gotContract := w2SawContract
+	gotW1Finding := w2SawW1Finding
+	gotMergedNote := w2SawMergedNote
+	mu.Unlock()
+
+	if gotCoordLive != "" {
+		t.Fatalf("coordinator should not receive LiveBoardURL, got %q", gotCoordLive)
+	}
+	if !strings.HasPrefix(gotLiveURL, fakeClusterBase+"/swarms/swarm-") {
+		t.Fatalf("unexpected worker LiveBoardURL: %q", gotLiveURL)
+	}
+	if !gotContract || !gotW1Finding || !gotMergedNote {
+		t.Fatalf("expected w2 to see contract (%v), w1 finding (%v), and merged patch note (%v)", gotContract, gotW1Finding, gotMergedNote)
+	}
+
+	// After Run completes, swarm board must be cleanly deleted (404).
+	swarmPath := strings.TrimPrefix(gotLiveURL, fakeClusterBase)
+	afterClient := mcp.NewClient(srv.URL+swarmPath, gotTok, "w2")
+	if _, err := afterClient.ReadEntries(context.Background(), 0, board.Filter{}); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 after orchestrator cleanup, got %v", err)
+	}
+}
+
+func TestLiveBoardSpeculativeVerifierMirrorsToSiblings(t *testing.T) {
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	defer router.Close()
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	repo := initGoRepo(t, map[string]string{"score.txt": "0.0\n"})
+	var (
+		mu              sync.Mutex
+		spec2SawFinding bool
+	)
+	backend := funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "spec-1":
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "score.txt"), []byte("FAIL\n"), 0o644)
+			return WorkerResult{Summary: "bad attempt", Tokens: 10}, nil
+		case "spec-2":
+			// Wait for spec-1's gate verifier rejection to land on the live board.
+			client := mcp.NewClient(task.LiveBoardURL, task.Token, "spec-2")
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				entries, err := client.ReadEntries(ctx, 0, board.Filter{To: "spec-2", ExcludeFrom: "spec-2"})
+				if err == nil {
+					for _, e := range entries {
+						if e.From == "gate" && strings.Contains(e.Body, "speculative FAIL from spec-1") {
+							mu.Lock()
+							spec2SawFinding = true
+							mu.Unlock()
+							break
+						}
+					}
+				}
+				mu.Lock()
+				done := spec2SawFinding
+				mu.Unlock()
+				if done {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "score.txt"), []byte("1.0\n"), 0o644)
+			return WorkerResult{Summary: "good attempt", Tokens: 10}, nil
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	orch, err := New(Config{
+		RepoDir:      repo,
+		Prompt:       "Optimize score",
+		Strategy:     StrategySpeculative,
+		Workers:      2,
+		VerifyCmd:    []string{"bash", "-c", "v=$(cat score.txt); if [ \"$v\" = FAIL ]; then echo 'boom' >&2; exit 1; fi; echo SCORE=$v"},
+		LiveBoardURL: srv.URL,
+		Backend:      backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success || res.BestWorker != "spec-2" {
+		t.Fatalf("unexpected speculative result: %+v", res)
+	}
+	mu.Lock()
+	saw := spec2SawFinding
+	mu.Unlock()
+	if !saw {
+		t.Fatal("expected spec-2 to see spec-1's verifier failure finding on live board mid-run")
 	}
 }

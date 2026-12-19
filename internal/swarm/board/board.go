@@ -60,10 +60,11 @@ type Entry struct {
 
 // Filter narrows the entries returned by Read.
 type Filter struct {
-	Kind  Kind
-	To    string
-	From  string
-	Limit int
+	Kind        Kind
+	To          string
+	From        string
+	ExcludeFrom string
+	Limit       int
 }
 
 // Claim represents an advisory lease on a repository path or directory prefix.

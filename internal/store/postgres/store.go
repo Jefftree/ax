@@ -92,6 +92,12 @@ func Open(ctx context.Context, connURL string, opts Options) (*Store, error) {
 	return &Store{pool: pool, opts: opts}, nil
 }
 
+// Pool returns the underlying pgxpool.Pool for auxiliary server components
+// sharing the same database connection pool.
+func (s *Store) Pool() *pgxpool.Pool {
+	return s.pool
+}
+
 // Migrate applies the schema migrations that the database at connURL does not
 // have yet, as Open does, and returns. It is for running them apart from a
 // server start, with a context that allows more time.

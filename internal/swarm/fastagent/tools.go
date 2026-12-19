@@ -39,115 +39,152 @@ const (
 	defaultCmdTime   = 30 * time.Second
 )
 
-func toolDeclarations() []Tool {
-	return []Tool{{
-		FunctionDeclarations: []FunctionDeclaration{
-			{
-				Name:        "read_files",
-				Description: "Read one or more files in a single call. Paths are relative to the workspace root. Optional 1-indexed inclusive start_line/end_line slice each file.",
+func toolDeclarations(includeBoard bool) []Tool {
+	decls := []FunctionDeclaration{
+		{
+			Name:        "read_files",
+			Description: "Read one or more files in a single call. Paths are relative to the workspace root. Optional 1-indexed inclusive start_line/end_line slice each file.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"paths": map[string]any{
+						"type":        "ARRAY",
+						"items":       map[string]any{"type": "STRING"},
+						"description": "Relative file paths to read.",
+					},
+					"start_line": map[string]any{
+						"type":        "INTEGER",
+						"description": "Optional 1-indexed starting line (inclusive).",
+					},
+					"end_line": map[string]any{
+						"type":        "INTEGER",
+						"description": "Optional 1-indexed ending line (inclusive).",
+					},
+				},
+				"required": []string{"paths"},
+			},
+		},
+		{
+			Name:        "write_files",
+			Description: "Create or overwrite one or more files in a single call, creating parent directories automatically.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"files": map[string]any{
+						"type": "ARRAY",
+						"items": map[string]any{
+							"type": "OBJECT",
+							"properties": map[string]any{
+								"path":    map[string]any{"type": "STRING"},
+								"content": map[string]any{"type": "STRING"},
+							},
+							"required": []string{"path", "content"},
+						},
+						"description": "Files to write.",
+					},
+				},
+				"required": []string{"files"},
+			},
+		},
+		{
+			Name:        "patch_file",
+			Description: "Replace one exact unique substring in a file. Fails if old_str is not found or matches more than once.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"path":    map[string]any{"type": "STRING"},
+					"old_str": map[string]any{"type": "STRING"},
+					"new_str": map[string]any{"type": "STRING"},
+				},
+				"required": []string{"path", "old_str", "new_str"},
+			},
+		},
+		{
+			Name:        "list_files",
+			Description: "List non-hidden files under a directory relative to the workspace root (skips .git, .ax, .uniharness, verify).",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"dir": map[string]any{
+						"type":        "STRING",
+						"description": "Directory relative to workspace root (defaults to '.').",
+					},
+				},
+			},
+		},
+		{
+			Name:        "run_cmd",
+			Description: "Execute a shell command via 'sh -c' in the workspace root. Returns exit code and head/tail-truncated output (max 12 KB).",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"cmd": map[string]any{
+						"type":        "STRING",
+						"description": "Shell command to run.",
+					},
+				},
+				"required": []string{"cmd"},
+			},
+		},
+		{
+			Name:        "done",
+			Description: "Signal task completion with a concise summary.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"summary": map[string]any{
+						"type":        "STRING",
+						"description": "Concise summary of the completed work (or final JSON if requested).",
+					},
+				},
+				"required": []string{"summary"},
+			},
+		},
+	}
+	if includeBoard {
+		decls = append(decls,
+			FunctionDeclaration{
+				Name:        "swarm_share_finding",
+				Description: "Broadcast an interface decision, root cause, or failing-test insight to sibling workers on the live swarm board.",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"body": map[string]any{
+							"type":        "STRING",
+							"description": "Concise finding to share with sibling workers.",
+						},
+						"to": map[string]any{
+							"type":        "STRING",
+							"description": "Optional recipient (@worker or @all; defaults to @all).",
+						},
+					},
+					"required": []string{"body"},
+				},
+			},
+			FunctionDeclaration{
+				Name:        "swarm_claim_files",
+				Description: "Claim advisory file-scope leases on one or more repo paths to avoid concurrent edits with sibling workers.",
 				Parameters: map[string]any{
 					"type": "OBJECT",
 					"properties": map[string]any{
 						"paths": map[string]any{
 							"type":        "ARRAY",
 							"items":       map[string]any{"type": "STRING"},
-							"description": "Relative file paths to read.",
-						},
-						"start_line": map[string]any{
-							"type":        "INTEGER",
-							"description": "Optional 1-indexed starting line (inclusive).",
-						},
-						"end_line": map[string]any{
-							"type":        "INTEGER",
-							"description": "Optional 1-indexed ending line (inclusive).",
+							"description": "Relative repository file paths to claim.",
 						},
 					},
 					"required": []string{"paths"},
 				},
 			},
-			{
-				Name:        "write_files",
-				Description: "Create or overwrite one or more files in a single call, creating parent directories automatically.",
-				Parameters: map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"files": map[string]any{
-							"type": "ARRAY",
-							"items": map[string]any{
-								"type": "OBJECT",
-								"properties": map[string]any{
-									"path":    map[string]any{"type": "STRING"},
-									"content": map[string]any{"type": "STRING"},
-								},
-								"required": []string{"path", "content"},
-							},
-							"description": "Files to write.",
-						},
-					},
-					"required": []string{"files"},
-				},
-			},
-			{
-				Name:        "patch_file",
-				Description: "Replace one exact unique substring in a file. Fails if old_str is not found or matches more than once.",
-				Parameters: map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"path":    map[string]any{"type": "STRING"},
-						"old_str": map[string]any{"type": "STRING"},
-						"new_str": map[string]any{"type": "STRING"},
-					},
-					"required": []string{"path", "old_str", "new_str"},
-				},
-			},
-			{
-				Name:        "list_files",
-				Description: "List non-hidden files under a directory relative to the workspace root (skips .git, .ax, .uniharness, verify).",
-				Parameters: map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"dir": map[string]any{
-							"type":        "STRING",
-							"description": "Directory relative to workspace root (defaults to '.').",
-						},
-					},
-				},
-			},
-			{
-				Name:        "run_cmd",
-				Description: "Execute a shell command via 'sh -c' in the workspace root. Returns exit code and head/tail-truncated output (max 12 KB).",
-				Parameters: map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"cmd": map[string]any{
-							"type":        "STRING",
-							"description": "Shell command to run.",
-						},
-					},
-					"required": []string{"cmd"},
-				},
-			},
-			{
-				Name:        "done",
-				Description: "Signal task completion with a concise summary.",
-				Parameters: map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"summary": map[string]any{
-							"type":        "STRING",
-							"description": "Concise summary of the completed work (or final JSON if requested).",
-						},
-					},
-					"required": []string{"summary"},
-				},
-			},
-		},
-	}}
+		)
+	}
+	return []Tool{{FunctionDeclarations: decls}}
 }
 
 type toolbox struct {
 	root       string
 	cmdTimeout time.Duration
+	board      *boardClient
 }
 
 func newToolbox(workDir string, cmdTimeout time.Duration) (*toolbox, error) {
@@ -212,6 +249,10 @@ func (t *toolbox) executeOne(ctx context.Context, fc *FunctionCall) toolOutcome 
 		return t.listFiles(fc.Args)
 	case "run_cmd":
 		return t.runCmd(ctx, fc.Args)
+	case "swarm_share_finding":
+		return t.swarmShareFinding(ctx, fc.Args)
+	case "swarm_claim_files":
+		return t.swarmClaimFiles(ctx, fc.Args)
 	default:
 		return toolOutcome{
 			name:     fc.Name,
@@ -500,6 +541,57 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 		exitCode:   exitCode,
 		stderr:     stderrOut,
 		output:     out,
+	}
+}
+
+func (t *toolbox) swarmShareFinding(ctx context.Context, raw json.RawMessage) toolOutcome {
+	if t.board == nil {
+		return toolOutcome{name: "swarm_share_finding", response: map[string]any{"error": "live swarm board not configured"}}
+	}
+	var args struct {
+		Body string `json:"body"`
+		To   string `json:"to"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return toolOutcome{name: "swarm_share_finding", response: map[string]any{"error": fmt.Sprintf("invalid args: %v", err)}}
+	}
+	entry, err := t.board.shareFinding(ctx, args.Body, args.To)
+	if err != nil {
+		return toolOutcome{name: "swarm_share_finding", response: map[string]any{"ok": false, "error": err.Error()}}
+	}
+	return toolOutcome{
+		name: "swarm_share_finding",
+		response: map[string]any{
+			"ok":  true,
+			"seq": entry.Seq,
+		},
+	}
+}
+
+func (t *toolbox) swarmClaimFiles(ctx context.Context, raw json.RawMessage) toolOutcome {
+	if t.board == nil {
+		return toolOutcome{name: "swarm_claim_files", response: map[string]any{"error": "live swarm board not configured"}}
+	}
+	var args struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return toolOutcome{name: "swarm_claim_files", response: map[string]any{"error": fmt.Sprintf("invalid args: %v", err)}}
+	}
+	claims, conflict, err := t.board.claimFiles(ctx, args.Paths)
+	if err != nil {
+		resp := map[string]any{"ok": false, "error": err.Error()}
+		if conflict {
+			resp["conflict"] = true
+		}
+		return toolOutcome{name: "swarm_claim_files", response: resp}
+	}
+	return toolOutcome{
+		name: "swarm_claim_files",
+		response: map[string]any{
+			"ok":     true,
+			"claims": claims,
+		},
 	}
 }
 

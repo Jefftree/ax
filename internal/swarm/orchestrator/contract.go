@@ -108,6 +108,17 @@ func (o *Orchestrator) planContractFirst(
 		}
 	}
 
+	if b != nil {
+		if summary := formatContractBoardSummary(plan, committedPath); summary != "" {
+			_, _ = b.Post(ctx, board.Entry{
+				Kind: board.KindFinding,
+				From: "coordinator",
+				To:   "@all",
+				Body: summary,
+			})
+		}
+	}
+
 	out := make([]SubtaskSpec, 0, len(plan.Tasks))
 	for _, ct := range plan.Tasks {
 		out = append(out, SubtaskSpec{

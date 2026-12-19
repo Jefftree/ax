@@ -21,7 +21,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -757,5 +759,360 @@ func TestFormatInlineStarterFiles64KB(t *testing.T) {
 	}
 	if out := formatInlineStarterFiles(tb70); strings.Contains(out, body70) {
 		t.Fatalf("expected 70 KB starter file not to be inlined")
+	}
+}
+
+func TestLiveBoardMidTurnSharingPassiveInjectionAndCursor(t *testing.T) {
+	const boardToken = "live-secret-token"
+	var (
+		mu             sync.Mutex
+		nextSeq        int64
+		entries        []boardEntry
+		postedFindings []boardEntry
+		claimedPaths   map[string]string // path -> owner
+		getCalls       int
+	)
+	claimedPaths = map[string]string{"locked.go": "worker-2"}
+
+	addEntry := func(kind, from, to, body string) boardEntry {
+		mu.Lock()
+		defer mu.Unlock()
+		nextSeq++
+		e := boardEntry{Seq: nextSeq, Kind: kind, From: from, To: to, Body: body}
+		entries = append(entries, e)
+		return e
+	}
+
+	boardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+boardToken {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/board/entries":
+			var req boardEntry
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			saved := addEntry(req.Kind, req.From, req.To, req.Body)
+			mu.Lock()
+			postedFindings = append(postedFindings, saved)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(saved)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/board/entries":
+			sinceSeq, _ := strconv.ParseInt(r.URL.Query().Get("since_seq"), 10, 64)
+			excludeFrom := normalizeBoardTarget(r.URL.Query().Get("exclude_from"))
+			toFilter := normalizeBoardTarget(r.URL.Query().Get("to"))
+			mu.Lock()
+			getCalls++
+			var out []boardEntry
+			for _, e := range entries {
+				if e.Seq <= sinceSeq {
+					continue
+				}
+				if excludeFrom != "" && normalizeBoardTarget(e.From) == excludeFrom {
+					continue
+				}
+				if toFilter != "" && !boardMatchesTarget(e.To, toFilter) {
+					continue
+				}
+				out = append(out, e)
+			}
+			mu.Unlock()
+			if out == nil {
+				out = []boardEntry{}
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/board/claims":
+			var req struct {
+				Worker string   `json:"worker"`
+				Paths  []string `json:"paths"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, p := range req.Paths {
+				if owner, taken := claimedPaths[p]; taken && owner != req.Worker {
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "path " + p + " owned by " + owner})
+					return
+				}
+			}
+			var granted []map[string]any
+			for _, p := range req.Paths {
+				claimedPaths[p] = req.Worker
+				granted = append(granted, map[string]any{"path": p, "owner": req.Worker})
+			}
+			_ = json.NewEncoder(w).Encode(granted)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(boardSrv.Close)
+
+	// Pre-seed a sibling finding, a targeted @worker-1 message, and a @worker-2 message
+	// that worker-1 must NOT see.
+	addEntry("finding", "worker-2", "@all", "root cause: WAL flush missing mutex")
+	addEntry("message", "orchestrator", "@worker-1", "use Storage.FlushLocked()")
+	addEntry("message", "orchestrator", "@worker-2", "private note for worker-2")
+
+	var (
+		turn1ToolNames []string
+		turn2Footer    string
+		turn3Footer    string
+		turn4Footer    string
+		claimConflict  bool
+	)
+
+	geminiSrv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+		switch reqNum {
+		case 1:
+			for _, tool := range body.Tools {
+				for _, fd := range tool.FunctionDeclarations {
+					turn1ToolNames = append(turn1ToolNames, fd.Name)
+				}
+			}
+			// Mid-turn: share a finding AND run a regular tool in parallel.
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+					{FunctionCall: &FunctionCall{
+						Name: "swarm_share_finding",
+						Args: mustRaw(t, map[string]string{"body": "interface Decision: KeyValue uses []byte"}),
+					}},
+					{FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": "echo step1"}),
+					}},
+				}}}},
+			}
+		case 2:
+			last := body.Contents[len(body.Contents)-1]
+			if m, ok := last.Parts[len(last.Parts)-1].FunctionResponse.Response.(map[string]any); ok {
+				if s, ok := m["swarm_board_updates"].(string); ok {
+					turn2Footer = s
+				}
+			}
+			// Now run a command with no new sibling posts; cursor must avoid duplicating turn 1 updates.
+			// Also test swarm_claim_files hitting a conflict on locked.go.
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+					{FunctionCall: &FunctionCall{
+						Name: "swarm_claim_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"locked.go"}}),
+					}},
+				}}}},
+			}
+		case 3:
+			last := body.Contents[len(body.Contents)-1]
+			if m, ok := last.Parts[len(last.Parts)-1].FunctionResponse.Response.(map[string]any); ok {
+				if s, ok := m["swarm_board_updates"].(string); ok {
+					turn3Footer = s
+				}
+				if c, ok := m["conflict"].(bool); ok {
+					claimConflict = c
+				}
+			}
+			// While worker-1 is about to run turn 3's tool, sibling worker-3 posts a brand new finding!
+			addEntry("finding", "worker-3", "@all", "new finding from worker-3 on turn 3")
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+					{FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": "echo step3"}),
+					}},
+				}}}},
+			}
+		case 4:
+			last := body.Contents[len(body.Contents)-1]
+			if m, ok := last.Parts[len(last.Parts)-1].FunctionResponse.Response.(map[string]any); ok {
+				if s, ok := m["swarm_board_updates"].(string); ok {
+					turn4Footer = s
+				}
+			}
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+					{FunctionCall: &FunctionCall{
+						Name: "done",
+						Args: mustRaw(t, map[string]string{"summary": "synced and done"}),
+					}},
+				}}}},
+			}
+		default:
+			t.Fatalf("unexpected Gemini request %d", reqNum)
+			return http.StatusInternalServerError, "unexpected"
+		}
+	})
+
+	client, err := NewClient(ClientConfig{BaseURL: geminiSrv.URL, RetryBaseDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := New(Config{
+		Client:     client,
+		WorkDir:    t.TempDir(),
+		BoardURL:   boardSrv.URL,
+		BoardToken: boardToken,
+		WorkerID:   "worker-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := agent.Run(context.Background(), "implement kv")
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Summary != "synced and done" || res.Turns != 4 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	// Verify board tools were registered when BoardURL != "".
+	hasShare, hasClaim := false, false
+	for _, name := range turn1ToolNames {
+		if name == "swarm_share_finding" {
+			hasShare = true
+		}
+		if name == "swarm_claim_files" {
+			hasClaim = true
+		}
+	}
+	if !hasShare || !hasClaim {
+		t.Fatalf("expected board tools registered, got %v", turn1ToolNames)
+	}
+
+	// (a) Verify swarm_share_finding posted mid-turn.
+	mu.Lock()
+	gotPosted := append([]boardEntry(nil), postedFindings...)
+	gotPolls := getCalls
+	mu.Unlock()
+	if len(gotPosted) != 1 || gotPosted[0].From != "worker-1" || !strings.Contains(gotPosted[0].Body, "KeyValue uses []byte") {
+		t.Fatalf("unexpected posted findings: %+v", gotPosted)
+	}
+	if gotPolls != 3 {
+		t.Fatalf("expected 3 passive polls (turns 1-3, none on final done turn 4), got %d", gotPolls)
+	}
+
+	// (b) Verify sibling finding + targeted @worker-1 message were passively injected on turn 2,
+	// while private @worker-2 message and worker-1's own finding were excluded.
+	if !strings.Contains(turn2Footer, liveBoardFooterHeader) ||
+		!strings.Contains(turn2Footer, "WAL flush missing mutex") ||
+		!strings.Contains(turn2Footer, "Storage.FlushLocked()") {
+		t.Fatalf("turn 2 footer missing sibling updates: %q", turn2Footer)
+	}
+	if strings.Contains(turn2Footer, "private note for worker-2") || strings.Contains(turn2Footer, "KeyValue uses []byte") {
+		t.Fatalf("turn 2 footer leaked private or self entry: %q", turn2Footer)
+	}
+
+	// (c) Verify cursor advanced so turn 3 had NO duplicate updates, and turn 4 got ONLY worker-3's new finding.
+	if turn3Footer != "" {
+		t.Fatalf("expected empty turn 3 footer (cursor should prevent duplicates), got %q", turn3Footer)
+	}
+	if !claimConflict {
+		t.Fatalf("expected swarm_claim_files to report conflict=true for locked.go")
+	}
+	if !strings.Contains(turn4Footer, "new finding from worker-3 on turn 3") || strings.Contains(turn4Footer, "WAL flush missing mutex") {
+		t.Fatalf("turn 4 footer should contain only worker-3's new finding, got %q", turn4Footer)
+	}
+}
+
+func TestBoardToolsOmittedWhenBoardURLUnset(t *testing.T) {
+	var gotTools []string
+	var gotSystem string
+	srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+		if reqNum == 1 {
+			if body.SystemInstruction != nil && len(body.SystemInstruction.Parts) > 0 {
+				gotSystem = body.SystemInstruction.Parts[0].Text
+			}
+			for _, tool := range body.Tools {
+				for _, fd := range tool.FunctionDeclarations {
+					gotTools = append(gotTools, fd.Name)
+				}
+			}
+		}
+		return http.StatusOK, GenerateResponse{
+			Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+				FunctionCall: &FunctionCall{
+					Name: "done",
+					Args: mustRaw(t, map[string]string{"summary": "done"}),
+				},
+			}}}}},
+		}
+	})
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := New(Config{
+		Client:  client,
+		WorkDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agent.Run(context.Background(), "single task"); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if len(gotTools) != 6 {
+		t.Fatalf("expected exactly 6 base tools when BoardURL is empty, got %d: %v", len(gotTools), gotTools)
+	}
+	for _, name := range gotTools {
+		if strings.HasPrefix(name, "swarm_") {
+			t.Fatalf("unexpected swarm tool %q declared when BoardURL is empty", name)
+		}
+	}
+	if strings.Contains(gotSystem, "LIVE SWARM BOARD") {
+		t.Fatalf("unexpected live board hint in system prompt when BoardURL is empty")
+	}
+}
+
+func TestLiveBoardPollFailureIsNonFatal(t *testing.T) {
+	// Board server returns 500 on every call; worker must still succeed cleanly.
+	brokenBoard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"board down"}`, http.StatusInternalServerError)
+	}))
+	t.Cleanup(brokenBoard.Close)
+
+	geminiSrv := newScriptedServer(t, func(reqNum int, _ *http.Request, _ GenerateRequest) (int, any) {
+		if reqNum == 1 {
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": "echo ok"}),
+					},
+				}}}}},
+			}
+		}
+		return http.StatusOK, GenerateResponse{
+			Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+				FunctionCall: &FunctionCall{
+					Name: "done",
+					Args: mustRaw(t, map[string]string{"summary": "survived board outage"}),
+				},
+			}}}}},
+		}
+	})
+
+	client, err := NewClient(ClientConfig{BaseURL: geminiSrv.URL, RetryBaseDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := New(Config{
+		Client:       client,
+		WorkDir:      t.TempDir(),
+		BoardURL:     brokenBoard.URL,
+		BoardToken:   "tok",
+		WorkerID:     "w1",
+		BoardTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := agent.Run(context.Background(), "work despite outage")
+	if err != nil || res.Summary != "survived board outage" {
+		t.Fatalf("expected non-fatal completion, got res=%+v err=%v", res, err)
 	}
 }

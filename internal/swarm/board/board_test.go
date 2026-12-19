@@ -72,6 +72,18 @@ func TestMemoryStorePostReadSubscribe(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Seq != 3 {
 		t.Fatalf("unexpected filtered read: %+v", msgs)
 	}
+
+	// Read with ExcludeFrom skips self-authored entries.
+	if _, err := st.Post(ctx, Entry{Kind: KindFinding, From: "worker-a", Body: "self finding"}); err != nil {
+		t.Fatalf("post e4: %v", err)
+	}
+	others, err := st.Read(ctx, 0, Filter{To: "worker-a", ExcludeFrom: "@worker-a"})
+	if err != nil {
+		t.Fatalf("read exclude_from: %v", err)
+	}
+	if len(others) != 2 || others[0].Seq != 1 || others[1].Seq != 3 {
+		t.Fatalf("unexpected exclude_from read: %+v", others)
+	}
 }
 
 func TestMemoryStoreClaimsOverlapAndTTL(t *testing.T) {

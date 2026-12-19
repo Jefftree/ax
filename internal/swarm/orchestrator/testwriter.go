@@ -99,7 +99,7 @@ func (o *Orchestrator) startTestWriter(
 	ctx context.Context,
 	g *gate.Gate,
 	budget *BudgetTracker,
-	boardURL, token, starterSection, sharedTypes, committedPath string,
+	boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath string,
 	subtasks []SubtaskSpec,
 ) <-chan testWriterOutcome {
 	ch := make(chan testWriterOutcome, 1)
@@ -138,6 +138,7 @@ func (o *Orchestrator) startTestWriter(
 			BasePatch:      basePatch,
 			OwnedPaths:     []string{contractTestFilename},
 			BoardURL:       boardURL,
+			LiveBoardURL:   liveBoardURL,
 			Token:          token,
 			Model:          o.cfg.ModelWorker,
 			Temperature:    o.cfg.Temperature,
@@ -235,7 +236,7 @@ func (o *Orchestrator) runContractTestBarrier(
 	b board.Store,
 	g *gate.Gate,
 	budget *BudgetTracker,
-	boardURL, token, contractTestContent string,
+	boardURL, liveBoardURL, token, contractTestContent string,
 	merged *atomic.Int64,
 ) (bool, string) {
 	if _, err := g.CommitBaseFile(ctx, contractTestFilename, contractTestContent, "swarm(w-test): add temporary contract tests"); err != nil {
@@ -292,6 +293,7 @@ func (o *Orchestrator) runContractTestBarrier(
 			BaseSHA:        baseSHA,
 			BasePatch:      basePatch,
 			BoardURL:       boardURL,
+			LiveBoardURL:   liveBoardURL,
 			Token:          token,
 			Model:          o.cfg.ModelWorker,
 			Temperature:    o.cfg.Temperature,

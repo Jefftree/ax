@@ -34,6 +34,7 @@ import (
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store/postgres"
 	"github.com/google/ax/internal/substrate"
+	"github.com/google/ax/internal/swarm/mcp"
 	"github.com/google/ax/internal/telemetry"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -69,6 +70,8 @@ func main() {
 	var (
 		listenAddr              string
 		metricsAddr             string
+		swarmBoardAddr          string
+		swarmBoardAdminToken    string
 		storeURL                string
 		substrateEndpoint       string
 		substrateAuthority      string
@@ -88,6 +91,8 @@ func main() {
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
 	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Listen address for Prometheus /metrics; empty disables it")
+	flag.StringVar(&swarmBoardAddr, "swarm-board-addr", ":8090", "Listen address for the multi-swarm coordination board HTTP API (env: AX_SWARM_BOARD_ADDR); empty disables it")
+	flag.StringVar(&swarmBoardAdminToken, "swarm-board-admin-token", "", "Optional bearer token required to create swarm boards (env: AX_SWARM_BOARD_ADMIN_TOKEN)")
 	flag.StringVar(&storeURL, "store", defaultStoreURL, "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
 	flag.StringVar(&substrateAuthority, "substrate-authority", "api.ate-system.svc", "Authority / TLS ServerName for Substrate endpoint")
@@ -107,6 +112,12 @@ func main() {
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
 		listenAddr = envAddr
+	}
+	if envBoardAddr, ok := os.LookupEnv("AX_SWARM_BOARD_ADDR"); ok {
+		swarmBoardAddr = envBoardAddr
+	}
+	if envBoardAdmin := os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"); envBoardAdmin != "" {
+		swarmBoardAdminToken = envBoardAdmin
 	}
 	// TODO: Reject or warn on passwords embedded in the store URL. They end up
 	// in process args and pod specs; credentials should come from PGPASSWORD,
@@ -169,6 +180,7 @@ func main() {
 	slog.Info("starting ax-server",
 		"listenAddr", listenAddr,
 		"metricsAddr", metricsAddr,
+		"swarmBoardAddr", swarmBoardAddr,
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
 		"runnerVolumeImage", runnerVolumeImage,
@@ -268,6 +280,30 @@ func main() {
 		}()
 	}
 
+	// Multi-swarm live coordination board runs on its own port so a dedicated
+	// NetworkPolicy can allow atenet-egress onto :8090 while keeping :8080 isolated.
+	var (
+		swarmBoardServer *http.Server
+		swarmBoardRouter *mcp.SwarmBoardRouter
+	)
+	if swarmBoardAddr != "" {
+		swarmBoardRouter = mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{
+			Pool:       backend.Pool(),
+			AdminToken: swarmBoardAdminToken,
+		})
+		swarmBoardServer = &http.Server{
+			Addr:              swarmBoardAddr,
+			Handler:           swarmBoardRouter,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			if err := swarmBoardServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				slog.Error("swarm board server failed", "error", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	<-ctx.Done()
 	slog.Info("shutting down ax-server")
 
@@ -276,6 +312,12 @@ func main() {
 	_ = httpServer.Shutdown(shutdownCtx)
 	if metricsServer != nil {
 		_ = metricsServer.Shutdown(shutdownCtx)
+	}
+	if swarmBoardServer != nil {
+		_ = swarmBoardServer.Shutdown(shutdownCtx)
+	}
+	if swarmBoardRouter != nil {
+		_ = swarmBoardRouter.Close()
 	}
 }
 
