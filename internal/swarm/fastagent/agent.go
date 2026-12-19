@@ -17,21 +17,32 @@ package fastagent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const (
-	DefaultMaxTurns        = 20
-	DefaultMaxContextChars = 120000
-	DefaultKeepRecentTurns = 4
-	minPruneResponseBytes  = 512
+	DefaultMaxTurns         = 25
+	DefaultMaxContextChars  = 120000
+	DefaultKeepRecentTurns  = 4
+	minPruneResponseBytes   = 512
+	maxInlineStarterBytes   = 64 * 1024
+	maxTextOnlyNudges       = 2
+	stuckLoopHintThreshold  = 3
+	stuckLoopAbortThreshold = 5
+	stuckLoopMaxStderrChars = 500
+
+	textOnlyNudgePrompt   = "You returned plain text without calling a tool. Call write_files or patch_file to apply your edits to disk, run_cmd to verify, and then call done."
+	stuckLoopRecoveryHint = "You repeated the exact same action/error 3 times. Change strategy, inspect the root cause, or call done with your current best state."
 
 	// DefaultSystemPrompt is tuned for low-turn, high-throughput Go coding swarms.
 	DefaultSystemPrompt = `You are a fast, precise Go coding agent operating inside an isolated workspace.
@@ -55,6 +66,7 @@ type Config struct {
 	MaxTokens        int64
 	MaxContextChars  int
 	KeepRecentTurns  int
+	AllowTextOnly    bool
 	Log              io.Writer
 }
 
@@ -127,8 +139,11 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 	dirty := preflight != ""
 
 	var (
-		usage Usage
-		turns int
+		usage               Usage
+		turns               int
+		consecutiveTextOnly int
+		lastTurnFP          string
+		repeatCount         int
 	)
 
 	makeResult := func(summary, errMsg string) Result {
@@ -197,11 +212,26 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		}
 
 		if len(calls) == 0 {
+			lastTurnFP = ""
+			repeatCount = 0
 			summary := strings.TrimSpace(strings.Join(textParts, "\n"))
+			if !a.cfg.AllowTextOnly {
+				consecutiveTextOnly++
+				if consecutiveTextOnly <= maxTextOnlyNudges {
+					if a.cfg.Log != nil {
+						_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d nudge=text_only count=%d tokens=%d\n", turn, consecutiveTextOnly, usage.TotalTokens)
+					}
+					contents = append(contents, Content{
+						Role:  "user",
+						Parts: []Part{{Text: textOnlyNudgePrompt}},
+					})
+					continue
+				}
+				return makeResult(summary, ""), nil
+			}
 			if preflight != "" && dirty {
 				code, out, timedOut := a.tools.execShell(ctx, preflight, a.cfg.PreflightTimeout)
 				if code == 0 && !timedOut {
-					dirty = false
 					return makeResult(summary, ""), nil
 				}
 				contents = append(contents, Content{
@@ -214,6 +244,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			}
 			return makeResult(summary, ""), nil
 		}
+		consecutiveTextOnly = 0
 
 		// Execute all non-"done" calls in parallel first.
 		outcomes := a.tools.executeParallel(ctx, calls)
@@ -301,6 +332,36 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			return makeResult(finalSummary, ""), nil
 		}
 
+		preflightFailed := preflightChecked && (preflightCode != 0 || preflightTimedOut)
+		fp := buildTurnFingerprint(calls, outcomes, preflightFailed, preflightCode, preflightOut)
+		if fp != "" && fp == lastTurnFP {
+			repeatCount++
+		} else {
+			lastTurnFP = fp
+			repeatCount = 1
+		}
+		if repeatCount >= stuckLoopAbortThreshold {
+			err := errors.New("stuck loop detected")
+			if a.cfg.Log != nil {
+				_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d abort=stuck_loop repeats=%d tokens=%d\n", turn, repeatCount, usage.TotalTokens)
+			}
+			return makeResult("", err.Error()), err
+		}
+		if repeatCount >= stuckLoopHintThreshold && len(respParts) > 0 {
+			if a.cfg.Log != nil {
+				_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d hint=stuck_loop repeats=%d tokens=%d\n", turn, repeatCount, usage.TotalTokens)
+			}
+			hint := stuckLoopRecoveryHint
+			if repeatCount > stuckLoopHintThreshold {
+				hint = fmt.Sprintf("%s (repeated %d times; next identical repeat will abort)", stuckLoopRecoveryHint, repeatCount)
+			}
+			if lastFR := respParts[len(respParts)-1].FunctionResponse; lastFR != nil {
+				if m, ok := lastFR.Response.(map[string]any); ok {
+					m["recovery_hint"] = hint
+				}
+			}
+		}
+
 		contents = append(contents, Content{
 			Role:  "user",
 			Parts: respParts,
@@ -335,7 +396,7 @@ func formatInlineStarterFiles(tb *toolbox) string {
 			break
 		}
 		total += len(data)
-		if total > maxReadFileBytes {
+		if total > maxInlineStarterBytes {
 			canInline = false
 			break
 		}
@@ -368,6 +429,63 @@ func cmdCoversPreflight(cmd, preflight string) bool {
 		return false
 	}
 	return c == p || strings.Contains(c, p)
+}
+
+var (
+	durationTokenRe = regexp.MustCompile(`\b\d+\.\d+s\b`)
+	multiSpaceRe    = regexp.MustCompile(`\s+`)
+)
+
+func normalizeJSON(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "{}"
+	}
+	var v any
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return string(trimmed)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return string(trimmed)
+	}
+	return string(b)
+}
+
+func normalizeOutputPrefix(s string, maxChars int) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	if maxChars > 0 && len(trimmed) > maxChars {
+		trimmed = trimmed[:maxChars]
+	}
+	trimmed = durationTokenRe.ReplaceAllString(trimmed, "<T>s")
+	trimmed = multiSpaceRe.ReplaceAllString(trimmed, " ")
+	return strings.TrimSpace(trimmed)
+}
+
+func buildTurnFingerprint(calls []*FunctionCall, outcomes []toolOutcome, preflightFailed bool, preflightCode int, preflightOut string) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for i, fc := range calls {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00", fc.Name, normalizeJSON(fc.Args))
+		switch fc.Name {
+		case "run_cmd":
+			errText := outcomes[i].stderr
+			if strings.TrimSpace(errText) == "" {
+				errText = outcomes[i].output
+			}
+			_, _ = fmt.Fprintf(h, "rc=%d\x00%s\x00", outcomes[i].exitCode, normalizeOutputPrefix(errText, stuckLoopMaxStderrChars))
+		case "done":
+			if preflightFailed {
+				_, _ = fmt.Fprintf(h, "pf=%d\x00%s\x00", preflightCode, normalizeOutputPrefix(preflightOut, stuckLoopMaxStderrChars))
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // pruneContents replaces older large read_files/run_cmd tool responses with

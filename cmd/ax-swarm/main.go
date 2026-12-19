@@ -191,6 +191,8 @@ func runSwarm(ctx context.Context, args []string) error {
 	thinkingBudget := fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
 	thinkingLevel := fs.String("thinking-level", "", "optional Gemini 3 thinking level: MINIMAL, LOW, MEDIUM, HIGH (overrides --thinking-budget)")
 	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request LLM HTTP timeout for fast agent workers")
+	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 3 coordinator, 30 integrator/single)")
+	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab mode when repo has zero *_test.go files")
 	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
 	rounds := fs.Int("rounds", 1, "speculative rounds (>1 runs cross-branch synthesis on top 2 attempts when SCORE < 1.0)")
 	autoSingleThreshold := fs.Int("auto-single-threshold", 0, "when --mode=auto and total starter .go bytes <= threshold (and <=6 files), route directly to single (0 disables)")
@@ -286,6 +288,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			ThinkingBudget:   thinkingBudgetPtr,
 			ThinkingLevel:    strings.TrimSpace(*thinkingLevel),
 			RequestTimeout:   *reqTimeout,
+			MaxTurns:         *maxTurns,
 			Image:            *image,
 			WorkspaceName:    *workspaceName,
 			UseFork:          *useFork && effectiveMode != "single",
@@ -329,6 +332,10 @@ func runSwarm(ctx context.Context, args []string) error {
 			errMsg        string
 			werr          error
 		)
+		singleMaxTurns := *maxTurns
+		if singleMaxTurns <= 0 {
+			singleMaxTurns = orchestrator.DefaultSingleMaxTurns
+		}
 		for attempt := 0; attempt <= retries; attempt++ {
 			prompt := basePrompt
 			if feedback != "" {
@@ -346,6 +353,7 @@ func runSwarm(ctx context.Context, args []string) error {
 				Temperature:    tempPtr,
 				ThinkingBudget: thinkingBudgetPtr,
 				ThinkingLevel:  strings.TrimSpace(*thinkingLevel),
+				MaxTurns:       singleMaxTurns,
 			})
 			totalTokens += wres.Tokens
 			promptTokens += wres.PromptTokens
@@ -409,6 +417,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	defer cleanupGit()
 
 	stopFirst := *stopOnFirstPass
+	withTW := *withTestWriter
 	orch, err := orchestrator.New(orchestrator.Config{
 		RepoDir:             absDir,
 		Prompt:              string(promptBytes),
@@ -420,9 +429,11 @@ func runSwarm(ctx context.Context, args []string) error {
 		VerifyTimeout:       2 * time.Minute,
 		MaxTokens:           *maxTokens,
 		MaxWallClock:        *timeout,
+		WithTestWriter:      &withTW,
 		StopOnFirstPass:     &stopFirst,
 		Rounds:              *rounds,
 		AutoSingleThreshold: *autoSingleThreshold,
+		MaxTurns:            *maxTurns,
 		ModelCoordinator:    coordModel,
 		ModelWorker:         workerModel,
 		Temperature:         tempPtr,
@@ -436,14 +447,15 @@ func runSwarm(ctx context.Context, args []string) error {
 
 	res := orch.Run(ctx)
 	emitRunJSON(runJSON{
-		Tokens:        res.TokensUsed,
-		PromptTokens:  res.PromptTokens,
-		OutputTokens:  res.OutputTokens,
-		CachedTokens:  res.CachedTokens,
-		ThoughtTokens: res.ThoughtTokens,
-		Error:         res.Error,
-		Strategy:      string(res.Strategy),
-		Merged:        res.Merged,
+		Tokens:            res.TokensUsed,
+		PromptTokens:      res.PromptTokens,
+		OutputTokens:      res.OutputTokens,
+		CachedTokens:      res.CachedTokens,
+		ThoughtTokens:     res.ThoughtTokens,
+		Error:             res.Error,
+		Strategy:          string(res.Strategy),
+		Merged:            res.Merged,
+		CancelledSiblings: res.CancelledSiblings,
 	})
 	if !res.Success {
 		return fmt.Errorf("swarm did not succeed: %s", res.Error)
@@ -452,14 +464,15 @@ func runSwarm(ctx context.Context, args []string) error {
 }
 
 type runJSON struct {
-	Tokens        int64  `json:"tokens"`
-	PromptTokens  int64  `json:"prompt_tokens,omitempty"`
-	OutputTokens  int64  `json:"output_tokens,omitempty"`
-	CachedTokens  int64  `json:"cached_tokens,omitempty"`
-	ThoughtTokens int64  `json:"thought_tokens,omitempty"`
-	Error         string `json:"error,omitempty"`
-	Strategy      string `json:"strategy"`
-	Merged        int    `json:"merged"`
+	Tokens            int64  `json:"tokens"`
+	PromptTokens      int64  `json:"prompt_tokens,omitempty"`
+	OutputTokens      int64  `json:"output_tokens,omitempty"`
+	CachedTokens      int64  `json:"cached_tokens,omitempty"`
+	ThoughtTokens     int64  `json:"thought_tokens,omitempty"`
+	Error             string `json:"error,omitempty"`
+	Strategy          string `json:"strategy"`
+	Merged            int    `json:"merged"`
+	CancelledSiblings int    `json:"cancelled_siblings"`
 }
 
 func emitRunJSON(resp runJSON) {

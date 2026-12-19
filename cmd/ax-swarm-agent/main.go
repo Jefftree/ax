@@ -49,6 +49,13 @@ func main() {
 		}
 	}
 
+	defaultMaxTurns := fastagent.DefaultMaxTurns
+	if raw := strings.TrimSpace(os.Getenv("AX_SWARM_MAX_TURNS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			defaultMaxTurns = v
+		}
+	}
+
 	workDir := flag.String("workdir", defaultEnv("AX_SWARM_WORKDIR", "."), "workspace root directory")
 	prompt := flag.String("prompt", "", "task prompt text")
 	promptFile := flag.String("prompt-file", "", "path to prompt file, or '-' for stdin (defaults to AX_SWARM_PROMPT env)")
@@ -57,9 +64,10 @@ func main() {
 	thinkingBudget := flag.Int("thinking-budget", defaultThinkingBudget, "optional Gemini thinking budget (0 disables, -1 dynamic)")
 	thinkingLevel := flag.String("thinking-level", defaultEnv("AX_SWARM_THINKING_LEVEL", ""), "optional Gemini 3 thinking level (MINIMAL, LOW, MEDIUM, HIGH; overrides --thinking-budget)")
 	maxOutputTokens := flag.Int("max-output-tokens", fastagent.DefaultMaxOutputTokens, "max output tokens per request")
-	maxTurns := flag.Int("max-turns", fastagent.DefaultMaxTurns, "max model turns")
+	maxTurns := flag.Int("max-turns", defaultMaxTurns, "max model turns")
 	maxTokens := flag.Int64("max-tokens", 0, "optional total token budget (0 = unlimited)")
 	maxContextChars := flag.Int("max-context-chars", fastagent.DefaultMaxContextChars, "prune older tool outputs above this serialized size")
+	allowTextOnly := flag.Bool("allow-text-only", false, "allow plain-text exit without calling any tool")
 	preflight := flag.String("preflight", "", "optional shell command that must pass before done() succeeds")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall run timeout (0 = unlimited)")
 	reqTimeout := flag.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request HTTP timeout")
@@ -102,6 +110,7 @@ func main() {
 		MaxTurns:        *maxTurns,
 		MaxTokens:       *maxTokens,
 		MaxContextChars: *maxContextChars,
+		AllowTextOnly:   *allowTextOnly,
 		Log:             os.Stderr,
 	})
 	if err != nil {

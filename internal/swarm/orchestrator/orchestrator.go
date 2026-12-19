@@ -54,6 +54,11 @@ const (
 	StrategyCollab      Strategy = "collab"
 	StrategySpeculative Strategy = "speculative"
 	StrategySingle      Strategy = "single"
+
+	DefaultWorkerMaxTurns      = 25
+	DefaultCoordinatorMaxTurns = 3
+	DefaultIntegratorMaxTurns  = 30
+	DefaultSingleMaxTurns      = 30
 )
 
 // InPlaceEditRule instructs workers to modify existing root files rather than
@@ -217,7 +222,7 @@ func hasNonStubGoFiles(repoDir string) bool {
 // WorkerTask describes a single worker execution unit.
 type WorkerTask struct {
 	WorkerID       string
-	Role           string // "coordinator", "worker", "speculative", or "single"
+	Role           string // "coordinator", "worker", "test-writer", "integrator", "speculative", or "single"
 	Prompt         string
 	WorkDir        string
 	BaseSHA        string
@@ -231,6 +236,7 @@ type WorkerTask struct {
 	Temperature    *float64
 	ThinkingBudget *int
 	ThinkingLevel  string
+	MaxTurns       int
 }
 
 // WorkerResult summarizes the outcome of a single RunWorker invocation.
@@ -306,6 +312,9 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	if strings.TrimSpace(task.ThinkingLevel) != "" {
 		cmd.Env = append(cmd.Env, "AX_SWARM_THINKING_LEVEL="+strings.TrimSpace(task.ThinkingLevel))
 	}
+	if task.MaxTurns > 0 {
+		cmd.Env = append(cmd.Env, "AX_SWARM_MAX_TURNS="+strconv.Itoa(task.MaxTurns))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -348,9 +357,11 @@ type Config struct {
 	StallMaxRepeats     int
 	ClaimTTL            time.Duration
 	ContractFirst       *bool
+	WithTestWriter      *bool
 	StopOnFirstPass     *bool
 	Rounds              int
 	AutoSingleThreshold int
+	MaxTurns            int
 	ModelCoordinator    string
 	ModelWorker         string
 	Temperature         *float64
@@ -364,21 +375,22 @@ type Config struct {
 
 // RunResult summarizes a completed swarm run.
 type RunResult struct {
-	Strategy       Strategy      `json:"strategy"`
-	Success        bool          `json:"success"`
-	BaseSHA        string        `json:"base_sha,omitempty"`
-	BestWorker     string        `json:"best_worker,omitempty"`
-	BestScore      float64       `json:"best_score,omitempty"`
-	TokensUsed     int64         `json:"tokens_used"`
-	PromptTokens   int64         `json:"prompt_tokens,omitempty"`
-	OutputTokens   int64         `json:"output_tokens,omitempty"`
-	CachedTokens   int64         `json:"cached_tokens,omitempty"`
-	ThoughtTokens  int64         `json:"thought_tokens,omitempty"`
-	Merged         int           `json:"merged"`
-	Rejected       int           `json:"rejected"`
-	StalledWorkers []string      `json:"stalled_workers,omitempty"`
-	Duration       time.Duration `json:"duration"`
-	Error          string        `json:"error,omitempty"`
+	Strategy          Strategy      `json:"strategy"`
+	Success           bool          `json:"success"`
+	BaseSHA           string        `json:"base_sha,omitempty"`
+	BestWorker        string        `json:"best_worker,omitempty"`
+	BestScore         float64       `json:"best_score,omitempty"`
+	TokensUsed        int64         `json:"tokens_used"`
+	PromptTokens      int64         `json:"prompt_tokens,omitempty"`
+	OutputTokens      int64         `json:"output_tokens,omitempty"`
+	CachedTokens      int64         `json:"cached_tokens,omitempty"`
+	ThoughtTokens     int64         `json:"thought_tokens,omitempty"`
+	Merged            int           `json:"merged"`
+	Rejected          int           `json:"rejected"`
+	CancelledSiblings int           `json:"cancelled_siblings"`
+	StalledWorkers    []string      `json:"stalled_workers,omitempty"`
+	Duration          time.Duration `json:"duration"`
+	Error             string        `json:"error,omitempty"`
 }
 
 // Orchestrator runs a swarm against a single git repository.
@@ -407,6 +419,23 @@ func New(cfg Config) (*Orchestrator, error) {
 		cfg.StallMaxRepeats = 2
 	}
 	return &Orchestrator{cfg: cfg}, nil
+}
+
+func (o *Orchestrator) maxTurnsForRole(role string) int {
+	if role == "coordinator" {
+		return DefaultCoordinatorMaxTurns
+	}
+	if o.cfg.MaxTurns > 0 {
+		return o.cfg.MaxTurns
+	}
+	switch role {
+	case "integrator":
+		return DefaultIntegratorMaxTurns
+	case "single":
+		return DefaultSingleMaxTurns
+	default:
+		return DefaultWorkerMaxTurns
+	}
 }
 
 // Run executes the configured swarm strategy and returns the final RunResult.
@@ -503,10 +532,11 @@ func (o *Orchestrator) runCollab(
 	singleOnly bool,
 ) {
 	subtasks := o.cfg.Subtasks
+	var sharedTypes, committedPath string
 	if singleOnly {
 		subtasks = []SubtaskSpec{{WorkerID: "single-1", Prompt: o.cfg.Prompt}}
 	} else if len(subtasks) == 0 && o.useContractFirst() {
-		subtasks = o.planContractFirst(ctx, b, g, budget, boardURL, token)
+		subtasks, sharedTypes, committedPath = o.planContractFirst(ctx, b, g, budget, boardURL, token)
 	}
 	if len(subtasks) == 0 {
 		subtasks = decomposeFiles(o.cfg.RepoDir, o.cfg.Prompt, o.cfg.Workers)
@@ -536,9 +566,32 @@ func (o *Orchestrator) runCollab(
 		errMu.Unlock()
 	}
 
-	var waveVerifyErr string
-	for waveIdx, wave := range buildWaves(subtasks) {
+	withTestWriter := o.useTestWriter(singleOnly)
+	twCtx, cancelTW := context.WithCancel(ctx)
+	var twCh <-chan testWriterOutcome
+	defer func() {
+		cancelTW()
+		if twCh != nil {
+			<-twCh
+		}
+	}()
+
+	waves := buildWaves(subtasks)
+	workerRole := "worker"
+	if singleOnly {
+		workerRole = "single"
+	}
+
+	var (
+		waveVerifyErr       string
+		lastWaveNeedsVerify bool
+		lastWaveIdx         int
+	)
+	for waveIdx, wave := range waves {
 		starterSection := FormatStarterFiles(o.cfg.RepoDir)
+		if waveIdx == 0 && withTestWriter {
+			twCh = o.startTestWriter(twCtx, g, budget, boardURL, token, starterSection, sharedTypes, committedPath, subtasks)
+		}
 		deferVerify := len(wave) > 1 && len(o.cfg.VerifyCmd) > 0
 		var (
 			wg         sync.WaitGroup
@@ -597,7 +650,7 @@ func (o *Orchestrator) runCollab(
 					}
 					task := WorkerTask{
 						WorkerID:       spec.WorkerID,
-						Role:           "worker",
+						Role:           workerRole,
 						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback, deferVerify),
 						WorkDir:        wt,
 						BaseSHA:        baseSHA,
@@ -611,6 +664,7 @@ func (o *Orchestrator) runCollab(
 						Temperature:    o.cfg.Temperature,
 						ThinkingBudget: o.cfg.ThinkingBudget,
 						ThinkingLevel:  o.cfg.ThinkingLevel,
+						MaxTurns:       o.maxTurnsForRole(workerRole),
 					}
 					wres, err := o.cfg.Backend.RunWorker(ctx, task)
 					budget.AddResult(wres)
@@ -672,14 +726,57 @@ func (o *Orchestrator) runCollab(
 		}
 		wg.Wait()
 
+		isLastWave := waveIdx == len(waves)-1
 		if deferVerify && waveMerged.Load() > 0 && ctx.Err() == nil {
-			if exceeded, _ := budget.Exceeded(); !exceeded {
+			if isLastWave && twCh != nil {
+				// Defer final verification to the contract-test barrier right after the loop.
+				lastWaveNeedsVerify = true
+				lastWaveIdx = waveIdx
+			} else if exceeded, _ := budget.Exceeded(); !exceeded {
 				vres := g.Verify(ctx)
 				if !vres.Accepted {
 					waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
 					if o.runWaveIntegrator(ctx, g, budget, boardURL, token, waveIdx, waveVerifyErr) {
 						merged.Add(1)
 						waveVerifyErr = ""
+					}
+				}
+			}
+		}
+	}
+
+	if twCh != nil {
+		if merged.Load() == 0 || ctx.Err() != nil {
+			cancelTW()
+			<-twCh
+			twCh = nil
+		} else {
+			twOut := <-twCh
+			twCh = nil
+			if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, b, g, budget, boardURL, token, twOut.content, &merged)
+				if fallbackErr != "" {
+					waveVerifyErr = fallbackErr
+				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
+					vres := g.Verify(ctx)
+					if !vres.Accepted {
+						waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
+					}
+				}
+			} else {
+				if twOut.err != nil {
+					postBoardFinding(ctx, b, "test-writer skipped: "+twOut.err.Error())
+				}
+				if lastWaveNeedsVerify && ctx.Err() == nil {
+					if exceeded, _ := budget.Exceeded(); !exceeded {
+						vres := g.Verify(ctx)
+						if !vres.Accepted {
+							waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
+							if o.runWaveIntegrator(ctx, g, budget, boardURL, token, lastWaveIdx, waveVerifyErr) {
+								merged.Add(1)
+								waveVerifyErr = ""
+							}
+						}
 					}
 				}
 			}
@@ -735,6 +832,15 @@ func (o *Orchestrator) runSpeculative(
 	roundCtx, cancelRound := context.WithCancel(ctx)
 	defer cancelRound()
 
+	var (
+		cancelledSiblings atomic.Int64
+		earlyStopped      atomic.Bool
+	)
+	triggerEarlyStop := func() {
+		earlyStopped.Store(true)
+		cancelRound()
+	}
+
 	origSHA := g.OrigBaseSHA()
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	for i := 0; i < o.cfg.Workers; i++ {
@@ -743,12 +849,20 @@ func (o *Orchestrator) runSpeculative(
 		wg.Add(1)
 		go func(id, hint string) {
 			defer wg.Done()
-			if exceeded, _ := budget.Exceeded(); exceeded || roundCtx.Err() != nil {
+			if exceeded, _ := budget.Exceeded(); exceeded {
+				return
+			}
+			if roundCtx.Err() != nil {
+				if earlyStopped.Load() && ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+				}
 				return
 			}
 			wt, err := createWorktree(roundCtx, o.cfg.RepoDir, origSHA)
 			if err != nil {
-				if roundCtx.Err() == nil {
+				if earlyStopped.Load() && ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+				} else if roundCtx.Err() == nil {
 					stall.RecordError(id, err.Error())
 				}
 				return
@@ -768,11 +882,15 @@ func (o *Orchestrator) runSpeculative(
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  o.cfg.ThinkingLevel,
+				MaxTurns:       o.maxTurnsForRole("speculative"),
 			})
 			budget.AddResult(wres)
 			if err != nil {
 				if roundCtx.Err() != nil && ctx.Err() == nil {
 					// Cancelled early because a sibling already passed with Score >= 1.0.
+					if earlyStopped.Load() {
+						cancelledSiblings.Add(1)
+					}
 					return
 				}
 				rejected.Add(1)
@@ -790,12 +908,15 @@ func (o *Orchestrator) runSpeculative(
 				stall.RecordProgress(id)
 				if stopOnFirst {
 					if best := g.Best(); best != nil && best.Score >= 1.0 {
-						cancelRound()
+						triggerEarlyStop()
 					}
 				}
 				return
 			}
 			if roundCtx.Err() != nil {
+				if earlyStopped.Load() && ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+				}
 				return
 			}
 			patch := wres.Patch
@@ -803,10 +924,19 @@ func (o *Orchestrator) runSpeculative(
 				var perr error
 				patch, perr = gate.CaptureDiff(roundCtx, wt)
 				if perr != nil {
+					if earlyStopped.Load() && roundCtx.Err() != nil && ctx.Err() == nil {
+						cancelledSiblings.Add(1)
+					}
 					return
 				}
 			}
-			if strings.TrimSpace(patch) == "" || roundCtx.Err() != nil {
+			if roundCtx.Err() != nil {
+				if earlyStopped.Load() && ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+				}
+				return
+			}
+			if strings.TrimSpace(patch) == "" {
 				return
 			}
 			gres := g.Submit(roundCtx, gate.Submission{
@@ -827,18 +957,21 @@ func (o *Orchestrator) runSpeculative(
 				accepted.Add(1)
 				stall.RecordProgress(id)
 				if stopOnFirst && gres.Score >= 1.0 {
-					cancelRound()
+					triggerEarlyStop()
 				}
 			} else {
 				if roundCtx.Err() == nil {
 					rejected.Add(1)
 					stall.RecordError(id, gres.Error)
+				} else if earlyStopped.Load() && ctx.Err() == nil {
+					cancelledSiblings.Add(1)
 				}
 			}
 		}(workerID, angle)
 	}
 	wg.Wait()
 	cancelRound()
+	res.CancelledSiblings = int(cancelledSiblings.Load())
 
 	rounds := max(1, o.cfg.Rounds)
 	for round := 2; round <= rounds; round++ {
@@ -870,6 +1003,7 @@ func (o *Orchestrator) runSpeculative(
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.cfg.ThinkingLevel,
+			MaxTurns:       o.maxTurnsForRole("speculative"),
 		})
 		budget.AddResult(wres)
 		var patch string
@@ -1004,12 +1138,12 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback st
 	return sb.String()
 }
 
-const maxInlineStarterBytes = 32 * 1024
+const maxInlineStarterBytes = 64 * 1024
 
 // FormatStarterFiles returns a sorted listing of existing starter files under
 // repoDir formatted as /workspace/<rel> paths for inclusion in worker prompts.
 // When the combined size of non-hidden starter files (excluding PROMPT.md) is
-// at most 32 KB and none are binary, their full contents are inlined so workers
+// at most 64 KB and none are binary, their full contents are inlined so workers
 // can skip the initial list_files/read_files round-trip.
 func FormatStarterFiles(repoDir string) string {
 	if repoDir == "" {
@@ -1205,7 +1339,7 @@ func (o *Orchestrator) runWaveIntegrator(
 	)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       workerID,
-		Role:           "worker",
+		Role:           "integrator",
 		Prompt:         prompt,
 		WorkDir:        wt,
 		BaseSHA:        baseSHA,
@@ -1216,6 +1350,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.cfg.ThinkingLevel,
+		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
 	budget.AddResult(wres)
 	if err != nil {
@@ -1280,6 +1415,11 @@ func gitDiffBetween(ctx context.Context, repoDir, fromSHA, toSHA string) (string
 		return "", err
 	}
 	return string(out), nil
+}
+
+func isPlainGoTestVerify(cmd []string) bool {
+	joined := strings.TrimSpace(strings.Join(cmd, " "))
+	return strings.Contains(joined, "go test") && !strings.Contains(joined, "&&") && !strings.Contains(joined, ";") && !strings.Contains(joined, "|")
 }
 
 func randomToken() (string, error) {

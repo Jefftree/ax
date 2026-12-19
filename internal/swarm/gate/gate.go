@@ -149,9 +149,15 @@ func (g *Gate) BaseSHA() string {
 // Verify runs the configured VerifyCmd against the current BaseSHA in an
 // isolated worktree. Returns Accepted=true when VerifyCmd is unset or passes.
 func (g *Gate) Verify(ctx context.Context) Result {
+	return g.VerifyWith(ctx, g.cfg.VerifyCmd)
+}
+
+// VerifyWith runs cmd against the current BaseSHA in an isolated worktree.
+// Returns Accepted=true when cmd is empty or exits 0.
+func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...string) Result {
 	start := time.Now().UTC()
 	res := Result{SubmittedAt: start, Stage: "verify"}
-	if len(g.cfg.VerifyCmd) == 0 {
+	if len(cmd) == 0 {
 		res.Accepted = true
 		res.Score = 1.0
 		res.Duration = time.Since(start)
@@ -169,8 +175,12 @@ func (g *Gate) Verify(ctx context.Context) Result {
 	}
 	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
 
+	env := make([]string, 0, len(defaultEnv)+len(g.cfg.Env))
+	env = append(env, defaultEnv...)
+	env = append(env, g.cfg.Env...)
+
 	vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
-	out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+	out, err := runCmd(vctx, tmpDir, env, cmd)
 	cancel()
 	res.Output = out
 	if score, ok := ParseScore(out); ok {
@@ -422,6 +432,82 @@ func (g *Gate) CommitBaseFile(ctx context.Context, relPath, content, message str
 	}
 	g.baseSHA = strings.TrimSpace(sha)
 	return g.baseSHA, nil
+}
+
+// RemoveBaseFile removes relPath from RepoDir and updates BaseSHA. If HEAD's
+// sole change relative to HEAD~1 was creating relPath, it resets back to HEAD~1
+// to keep history clean; otherwise it commits the removal so git diff
+// OrigBaseSHA..BaseSHA contains no trace of relPath. Idempotent when relPath
+// does not exist.
+func (g *Gate) RemoveBaseFile(ctx context.Context, relPath, message string) (string, error) {
+	clean := filepath.Clean(relPath)
+	if filepath.IsAbs(clean) || clean == "." || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
+	}
+	slash := filepath.ToSlash(clean)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	full := filepath.Join(g.cfg.RepoDir, clean)
+	_, statErr := os.Stat(full)
+	_, trackedErr := gitOutput(ctx, g.cfg.RepoDir, nil, "ls-files", "--error-unmatch", "--", slash)
+	if statErr != nil && trackedErr != nil {
+		return g.baseSHA, nil
+	}
+
+	if g.baseSHA != g.origBaseSHA {
+		if changed, err := gitOutput(ctx, g.cfg.RepoDir, nil, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"); err == nil {
+			lines := strings.Split(strings.TrimSpace(changed), "\n")
+			if len(lines) == 1 && filepath.ToSlash(strings.TrimSpace(lines[0])) == slash {
+				if _, prevErr := gitOutput(ctx, g.cfg.RepoDir, nil, "cat-file", "-e", "HEAD~1:"+slash); prevErr != nil {
+					if out, rerr := gitOutput(ctx, g.cfg.RepoDir, nil, "reset", "--hard", "HEAD~1"); rerr != nil {
+						return "", fmt.Errorf("git reset HEAD~1: %v (%s)", rerr, out)
+					}
+					sha, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
+					if err != nil {
+						return "", err
+					}
+					g.baseSHA = strings.TrimSpace(sha)
+					return g.baseSHA, nil
+				}
+			}
+		}
+	}
+
+	if trackedErr == nil {
+		if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rm", "-f", "--", slash); err != nil {
+			return "", fmt.Errorf("git rm %s: %v (%s)", slash, err, out)
+		}
+		if out, err := gitOutput(ctx, g.cfg.RepoDir, g.gitAuthorEnv(), "commit", "-m", message); err != nil {
+			return "", fmt.Errorf("git commit remove %s: %v (%s)", slash, err, out)
+		}
+		sha, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
+		if err != nil {
+			return "", err
+		}
+		g.baseSHA = strings.TrimSpace(sha)
+	}
+	_ = os.Remove(full)
+	return g.baseSHA, nil
+}
+
+// ResetBase hard-resets RepoDir to sha and updates BaseSHA.
+func (g *Gate) ResetBase(ctx context.Context, sha string) error {
+	if strings.TrimSpace(sha) == "" {
+		return fmt.Errorf("sha is required")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "reset", "--hard", sha); err != nil {
+		return fmt.Errorf("git reset %s: %v (%s)", sha, err, out)
+	}
+	resolved, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	g.baseSHA = strings.TrimSpace(resolved)
+	return nil
 }
 
 var repoWorktreeLocks sync.Map // clean repoDir -> *sync.Mutex
