@@ -821,3 +821,91 @@ func gitHeadSHA(t *testing.T, repo string) string {
 	}
 	return strings.TrimSpace(out)
 }
+
+func TestTournamentH27HungZeroTestComparatorAndScore(t *testing.T) {
+	hungZero := parseGoTestMatrix("panic: test timed out after 20s\n", true, context.DeadlineExceeded)
+	if !isHungZeroTestRun(hungZero) {
+		t.Fatalf("expected hung 0/0 to satisfy isHungZeroTestRun, got %+v", hungZero)
+	}
+	if got := tournamentScore(hungZero); got != 0.0 {
+		t.Fatalf("tournamentScore(hung 0/0) = %v, want 0.0", got)
+	}
+
+	failOne := parseGoTestMatrix("=== RUN   TestA\n--- FAIL: TestA (0.01s)\nFAIL\n", true, errors.New("exit status 1"))
+	failTwo := parseGoTestMatrix("=== RUN   TestA\n--- FAIL: TestA (0.01s)\n=== RUN   TestB\n--- FAIL: TestB (0.01s)\nFAIL\n", true, errors.New("exit status 1"))
+	passOneOfTwo := parseGoTestMatrix("=== RUN   TestA\n--- PASS: TestA (0.01s)\n=== RUN   TestB\n--- FAIL: TestB (0.01s)\nFAIL\n", true, errors.New("exit status 1"))
+	cleanTenOfTen := testMatrix{
+		compiles:     true,
+		testCompiles: true,
+		testCmdOK:    true,
+		passCount:    10,
+		totalCount:   10,
+	}
+	validTestFree := parseGoTestMatrix("?   \texample.com/pkg\t[no test files]\n", true, nil)
+	nonCompiling := testMatrix{compiles: false, compileErrors: 1}
+
+	if got := tournamentScore(cleanTenOfTen); got != 1.0 {
+		t.Fatalf("tournamentScore(10/10) = %v, want 1.0", got)
+	}
+	if got := tournamentScore(validTestFree); got != 1.0 {
+		t.Fatalf("tournamentScore(valid test-free 0/0) = %v, want 1.0", got)
+	}
+	if got := tournamentScore(passOneOfTwo); got != 0.5 {
+		t.Fatalf("tournamentScore(1/2) = %v, want 0.5", got)
+	}
+	if got := tournamentScore(failOne); got != 0.0 {
+		t.Fatalf("tournamentScore(0/1) = %v, want 0.0", got)
+	}
+
+	// Hung 0/0 must lose to 0/1, 0/2, and 1/2, while still beating non-compiling candidates.
+	cands := []tournamentCandidate{
+		{worker: "b-hung", order: 0, matrix: hungZero},
+		{worker: "b-fail2", order: 1, matrix: failTwo},
+		{worker: "b-fail1", order: 2, matrix: failOne},
+		{worker: "b-pass1of2", order: 3, matrix: passOneOfTwo},
+		{worker: "b-broken", order: 4, matrix: nonCompiling},
+	}
+	rankTournamentCandidates(cands)
+	gotOrder := []string{cands[0].worker, cands[1].worker, cands[2].worker, cands[3].worker, cands[4].worker}
+	wantOrder := []string{"b-pass1of2", "b-fail1", "b-fail2", "b-hung", "b-broken"}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("rankTournamentCandidates order = %v, want %v", gotOrder, wantOrder)
+	}
+
+	// Direct pairwise check matching live H26 failure (b3=0/0 hung vs b2=0/1 vs b1=0/2).
+	liveCands := []tournamentCandidate{
+		{worker: "b3", order: 0, matrix: hungZero},
+		{worker: "b2", order: 1, matrix: failOne},
+		{worker: "b1", order: 2, matrix: failTwo},
+	}
+	rankTournamentCandidates(liveCands)
+	if liveCands[0].worker != "b2" || liveCands[1].worker != "b1" || liveCands[2].worker != "b3" {
+		t.Fatalf("live 0/0 vs 0/1 vs 0/2 ranking = [%s, %s, %s], want [b2, b1, b3]",
+			liveCands[0].worker, liveCands[1].worker, liveCands[2].worker)
+	}
+
+	// Valid test-free 0/0 (testCmdOK=true) still outranks failing 0/1.
+	testFreeCands := []tournamentCandidate{
+		{worker: "b-fail1", order: 0, matrix: failOne},
+		{worker: "b-testfree", order: 1, matrix: validTestFree},
+	}
+	rankTournamentCandidates(testFreeCands)
+	if testFreeCands[0].worker != "b-testfree" {
+		t.Fatalf("expected valid test-free candidate to rank first, got %s", testFreeCands[0].worker)
+	}
+
+	// Monotonic repair/escalation guards: hung 0/0 must NEVER replace 0/1,
+	// whereas un-hanging from 0/0 to 0/1 IS an improvement.
+	if isTournamentImproved(failOne, hungZero) {
+		t.Fatal("isTournamentImproved(0/1, hung 0/0) = true, want false")
+	}
+	if !isTournamentImproved(hungZero, failOne) {
+		t.Fatal("isTournamentImproved(hung 0/0, 0/1) = false, want true")
+	}
+	if isEscalationImproved(failOne, hungZero) {
+		t.Fatal("isEscalationImproved(0/1, hung 0/0) = true, want false")
+	}
+	if !isEscalationImproved(hungZero, failOne) {
+		t.Fatal("isEscalationImproved(hung 0/0, 0/1) = false, want true")
+	}
+}

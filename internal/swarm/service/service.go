@@ -783,7 +783,7 @@ func (s *Service) executeSwarm(
 		sw.CancelledSiblings = int32(res.CancelledSiblings)
 		sw.BestWorker = res.BestWorker
 		sw.BestScore = res.BestScore
-		if state == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED && sw.BestScore == 0 {
+		if state == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED && !res.BestScoreSet && sw.BestScore == 0 {
 			sw.BestScore = 1.0
 		}
 		sw.Error = errMsg

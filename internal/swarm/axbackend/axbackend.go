@@ -113,6 +113,39 @@ type workerSession struct {
 	workspaceHasBase bool
 }
 
+type wsFlight struct {
+	done chan struct{}
+	name string
+	err  error
+}
+
+var workspaceReadyPollBackoffs = []time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+}
+
+func workspaceReadyPollDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(workspaceReadyPollBackoffs) {
+		return workspaceReadyPollBackoffs[len(workspaceReadyPollBackoffs)-1]
+	}
+	return workspaceReadyPollBackoffs[attempt]
+}
+
+func isWorkspaceReadyPhase(phase string) bool {
+	return phase == "" || phase == v1alpha1.WorkspacePhaseReady
+}
+
+func workspaceFailedError(wsName, lastErr string) error {
+	if msg := strings.TrimSpace(lastErr); msg != "" {
+		return fmt.Errorf("workspace %s failed setup: %s", wsName, msg)
+	}
+	return fmt.Errorf("workspace %s is in Failed phase", wsName)
+}
+
 // AXBackend executes swarm workers as remote AX AgentService sessions.
 type AXBackend struct {
 	cfg   Config
@@ -120,7 +153,8 @@ type AXBackend struct {
 
 	mu              sync.Mutex
 	origWSName      string                    // workspace rooted at OrigBaseSHA (reused across waves)
-	wsCache         map[string]string         // content hash -> workspace name
+	wsCache         map[string]string         // content hash -> ready workspace name
+	wsInFlight      map[string]*wsFlight      // content hash -> in-flight create/readiness wait
 	baseSessions    map[string]string         // wsName + "\x00" + agent -> warm base session ID
 	sessions        map[string]*workerSession // workerID -> active session state
 	retiredSessions []string                  // previous session IDs replaced on agent switch
@@ -155,6 +189,7 @@ func New(cfg Config) (*AXBackend, error) {
 		cfg:          cfg,
 		runID:        uuid.NewString()[:8],
 		wsCache:      make(map[string]string),
+		wsInFlight:   make(map[string]*wsFlight),
 		baseSessions: make(map[string]string),
 		sessions:     make(map[string]*workerSession),
 	}, nil
@@ -388,24 +423,75 @@ func (b *AXBackend) ensureWorkspace(ctx context.Context, workDir string) (string
 	if err != nil {
 		return "", err
 	}
-
-	b.mu.Lock()
-	if cached, ok := b.wsCache[hash]; ok {
-		b.mu.Unlock()
-		return cached, nil
-	}
-	b.mu.Unlock()
-
 	wsName := "swarm-ws-" + hash[:16]
+
+	for {
+		b.mu.Lock()
+		if cached, ok := b.wsCache[hash]; ok {
+			b.mu.Unlock()
+			return cached, nil
+		}
+		if b.wsInFlight == nil {
+			b.wsInFlight = make(map[string]*wsFlight)
+		}
+		if flight, ok := b.wsInFlight[hash]; ok {
+			b.mu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					if ctx.Err() == nil && (errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded)) {
+						continue
+					}
+					return "", flight.err
+				}
+				return flight.name, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		flight := &wsFlight{done: make(chan struct{})}
+		b.wsInFlight[hash] = flight
+		b.mu.Unlock()
+
+		readyName, ensureErr := b.ensureWorkspaceReady(ctx, hash, wsName, files)
+
+		b.mu.Lock()
+		if ensureErr == nil {
+			b.wsCache[hash] = readyName
+		}
+		flight.name = readyName
+		flight.err = ensureErr
+		delete(b.wsInFlight, hash)
+		close(flight.done)
+		b.mu.Unlock()
+
+		if ensureErr != nil {
+			return "", ensureErr
+		}
+		return readyName, nil
+	}
+}
+
+func (b *AXBackend) ensureWorkspaceReady(ctx context.Context, hash, wsName string, files []*v1alpha1.File) (string, error) {
 	existing, err := b.cfg.AXClient.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{
 		Atespace: b.cfg.Atespace,
 		Name:     wsName,
 	})
-	if err == nil && existing.GetStatus().GetPhase() != v1alpha1.WorkspacePhaseFailed {
-		b.cacheWorkspace(hash, wsName)
-		return wsName, nil
+	if err == nil {
+		phase := existing.GetStatus().GetPhase()
+		switch {
+		case isWorkspaceReadyPhase(phase):
+			return wsName, nil
+		case phase == v1alpha1.WorkspacePhaseFailed:
+			return "", workspaceFailedError(wsName, existing.GetStatus().GetLastSetupError())
+		default:
+			if werr := b.waitWorkspaceReady(ctx, wsName, true); werr != nil {
+				return "", werr
+			}
+			return wsName, nil
+		}
 	}
-	if err != nil && status.Code(err) != codes.NotFound {
+	if status.Code(err) != codes.NotFound {
 		return "", fmt.Errorf("getting workspace %s: %w", wsName, err)
 	}
 
@@ -432,17 +518,66 @@ func (b *AXBackend) ensureWorkspace(ctx context.Context, workDir string) (string
 			},
 		},
 	}
-	if _, err := b.cfg.AXClient.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: ws}); err != nil && status.Code(err) != codes.AlreadyExists {
-		return "", fmt.Errorf("creating workspace %s: %w", wsName, err)
+	created, err := b.cfg.AXClient.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: ws})
+	if err != nil {
+		if status.Code(err) != codes.AlreadyExists {
+			return "", fmt.Errorf("creating workspace %s: %w", wsName, err)
+		}
+		if werr := b.waitWorkspaceReady(ctx, wsName, false); werr != nil {
+			return "", werr
+		}
+		return wsName, nil
 	}
-	b.cacheWorkspace(hash, wsName)
-	return wsName, nil
+
+	phase := created.GetStatus().GetPhase()
+	switch phase {
+	case v1alpha1.WorkspacePhaseReady:
+		return wsName, nil
+	case v1alpha1.WorkspacePhaseFailed:
+		return "", workspaceFailedError(wsName, created.GetStatus().GetLastSetupError())
+	case "":
+		if werr := b.waitWorkspaceReady(ctx, wsName, false); werr != nil {
+			return "", werr
+		}
+		return wsName, nil
+	default:
+		if werr := b.waitWorkspaceReady(ctx, wsName, true); werr != nil {
+			return "", werr
+		}
+		return wsName, nil
+	}
 }
 
-func (b *AXBackend) cacheWorkspace(hash, wsName string) {
-	b.mu.Lock()
-	b.wsCache[hash] = wsName
-	b.mu.Unlock()
+func (b *AXBackend) waitWorkspaceReady(ctx context.Context, wsName string, waitFirst bool) error {
+	for attempt := 0; ; attempt++ {
+		if waitFirst || attempt > 0 {
+			delayIdx := attempt
+			if !waitFirst {
+				delayIdx = attempt - 1
+			}
+			timer := time.NewTimer(workspaceReadyPollDelay(delayIdx))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("waiting for workspace %s ready: %w", wsName, ctx.Err())
+			case <-timer.C:
+			}
+		}
+		ws, err := b.cfg.AXClient.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{
+			Atespace: b.cfg.Atespace,
+			Name:     wsName,
+		})
+		if err != nil {
+			return fmt.Errorf("polling workspace %s readiness: %w", wsName, err)
+		}
+		phase := ws.GetStatus().GetPhase()
+		switch {
+		case isWorkspaceReadyPhase(phase):
+			return nil
+		case phase == v1alpha1.WorkspacePhaseFailed:
+			return workspaceFailedError(wsName, ws.GetStatus().GetLastSetupError())
+		}
+	}
 }
 
 func baseSessionKey(wsName, agentName, modelName string) string {

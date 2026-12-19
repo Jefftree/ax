@@ -315,6 +315,14 @@ func isTournamentAllPass(m testMatrix) bool {
 		len(m.failedTests) == 0
 }
 
+// isHungZeroTestRun reports whether tests failed (e.g. timed out or crashed)
+// before reporting any passing or failing test outcome (0/0 with !testCmdOK).
+// A valid test-free repo where go test succeeded has testCmdOK == true and
+// returns false.
+func isHungZeroTestRun(m testMatrix) bool {
+	return !m.testCmdOK && m.passCount == 0 && m.totalCount == 0 && len(m.failedTests) == 0
+}
+
 // isTournamentImproved returns true strictly when next improves over prev
 // without ever degrading compilation or exported API cleanliness.
 func isTournamentImproved(prev, next testMatrix) bool {
@@ -338,6 +346,11 @@ func isTournamentImproved(prev, next testMatrix) bool {
 	}
 	if next.testCmdOK != prev.testCmdOK {
 		return next.testCmdOK
+	}
+	prevHungZero := isHungZeroTestRun(prev)
+	nextHungZero := isHungZeroTestRun(next)
+	if prevHungZero != nextHungZero {
+		return !nextHungZero
 	}
 	if next.hasDataRace != prev.hasDataRace {
 		return !next.hasDataRace
@@ -381,6 +394,11 @@ func isEscalationImproved(prev, next testMatrix) bool {
 	if !prev.testCompiles && next.testCompiles {
 		return true
 	}
+	prevHungZero := isHungZeroTestRun(prev)
+	nextHungZero := isHungZeroTestRun(next)
+	if prevHungZero != nextHungZero {
+		return !nextHungZero
+	}
 	if !prev.testCmdOK && next.testCmdOK && !next.hasDataRace && next.totalCount >= prev.totalCount {
 		return true
 	}
@@ -413,6 +431,11 @@ func rankTournamentCandidates(cands []tournamentCandidate) {
 		if a.testCmdOK != b.testCmdOK {
 			return a.testCmdOK
 		}
+		aHungZero := isHungZeroTestRun(a)
+		bHungZero := isHungZeroTestRun(b)
+		if aHungZero != bHungZero {
+			return !aHungZero
+		}
 		if a.hasDataRace != b.hasDataRace {
 			return !a.hasDataRace
 		}
@@ -436,10 +459,14 @@ func tournamentScore(m testMatrix) float64 {
 	if !m.compiles || len(m.apiViolations) > 0 {
 		return 0.0
 	}
-	if m.totalCount > 0 {
-		return float64(m.passCount) / float64(m.totalCount)
+	total := m.totalCount
+	if derived := m.passCount + len(m.failedTests); derived > total {
+		total = derived
 	}
-	if m.testCmdOK {
+	if total > 0 {
+		return float64(m.passCount) / float64(total)
+	}
+	if m.testCmdOK && !m.hasDataRace {
 		return 1.0
 	}
 	return 0.0
@@ -1210,6 +1237,7 @@ func (o *Orchestrator) runTournament(
 	res.Rejected = int(rejected.Load())
 	res.BestWorker = best.worker
 	res.BestScore = tournamentScore(best.matrix)
+	res.BestScoreSet = true
 
 	if len(o.cfg.VerifyCmd) > 0 && ctx.Err() == nil {
 		finalVRes := g.Verify(ctx)
@@ -1611,7 +1639,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 	synthAgent := o.agentForRole("integrator")
 	synthModel := o.modelForIntegrator(o.primaryModel())
 	synthTL := o.thinkingLevelForRole("integrator")
-	if round == 2 && ((workerTimeout > 0 && workerTimeout <= 130*time.Second) || (len(best.matrix.failedTests) <= 2 && best.matrix.compiles)) {
+	if round == 2 && ((workerTimeout > 0 && workerTimeout <= 130*time.Second) || (len(best.matrix.failedTests) <= 2 && best.matrix.compiles && !isHungZeroTestRun(best.matrix))) {
 		if wtl := o.workerThinkingLevel(); wtl != "" {
 			synthTL = wtl
 		}

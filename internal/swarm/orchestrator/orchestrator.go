@@ -488,6 +488,7 @@ type RunResult struct {
 	BaseSHA            string             `json:"base_sha,omitempty"`
 	BestWorker         string             `json:"best_worker,omitempty"`
 	BestScore          float64            `json:"best_score,omitempty"`
+	BestScoreSet       bool               `json:"-"`
 	TokensUsed         int64              `json:"tokens_used"`
 	PromptTokens       int64              `json:"prompt_tokens,omitempty"`
 	OutputTokens       int64              `json:"output_tokens,omitempty"`
@@ -1832,6 +1833,7 @@ func (o *Orchestrator) runSpeculative(
 		res.Merged = 1
 		res.BestWorker = best.Worker
 		res.BestScore = best.Score
+		res.BestScoreSet = true
 	} else {
 		res.Error = err.Error()
 	}
