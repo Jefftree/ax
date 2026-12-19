@@ -62,6 +62,7 @@ type mockAXServer struct {
 	eventsBySession map[string][]*v1alpha1.Event
 	streamDrops     map[string][]error // injected once per StreamEvents call when non-empty
 	diffBySession   map[string]string
+	fastAgentStdout string
 	streamSinceSeqs []int64
 }
 
@@ -209,7 +210,11 @@ func (m *mockAXServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionR
 		cwd:       req.GetCwd(),
 		stdin:     string(req.GetStdin()),
 	})
-	if strings.Contains(strings.Join(req.GetCommand(), " "), "git diff") {
+	joined := strings.Join(req.GetCommand(), " ")
+	if strings.Contains(joined, "ax-swarm-agent") && m.fastAgentStdout != "" {
+		return &v1alpha1.ExecSessionResponse{ExitCode: 0, Stdout: []byte(m.fastAgentStdout)}, nil
+	}
+	if strings.Contains(joined, "git diff") {
 		diff := m.diffBySession[req.GetSessionId()]
 		if diff == "" {
 			diff = "diff --git a/main.go b/main.go\n+edited\n"
@@ -444,5 +449,78 @@ func TestStreamReconnectAndRetryPatchSync(t *testing.T) {
 	}
 	if mock.execCalls[1].stdin != basePatch || !strings.Contains(strings.Join(mock.execCalls[1].command, " "), "git apply") {
 		t.Fatalf("expected sync patch exec call, got %+v", mock.execCalls[1])
+	}
+}
+
+func TestAXBackendFastAgent(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"fast ok\",\"tokens\":420}\n"
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	temp := 0.3
+	b, err := New(Config{
+		AXClient:         axClient,
+		AgentClient:      agentClient,
+		Agent:            "fast",
+		Model:            "gemini-2.5-pro",
+		ModelCoordinator: "gemini-2.5-pro",
+		ModelWorker:      "gemini-2.5-flash",
+		Temperature:      &temp,
+		FastPreflight:    "go test ./...",
+		Image:            "example.com/img@sha256:abc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	res, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "w1",
+		Role:     "worker",
+		Prompt:   "implement foo",
+		WorkDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("RunWorker fast failed: %v", err)
+	}
+	if res.Summary != "fast ok" || res.Tokens != 420 || !strings.Contains(res.Patch, "+edited") {
+		t.Fatalf("unexpected fast result: %+v", res)
+	}
+	if len(mock.sendReqs) != 0 {
+		t.Fatalf("expected 0 SendEvents in fast mode, got %d", len(mock.sendReqs))
+	}
+	if len(mock.createReqs) != 1 || mock.createReqs[0].GetAgent() != "agy" {
+		t.Fatalf("expected session agent agy for fast mode, got %+v", mock.createReqs)
+	}
+	if len(mock.execCalls) != 2 {
+		t.Fatalf("expected 2 exec calls (fast agent + git diff), got %d", len(mock.execCalls))
+	}
+	cmdStr := strings.Join(mock.execCalls[0].command, " ")
+	for _, want := range []string{"ax-swarm-agent", "--model gemini-2.5-flash", "--temp 0.3", "--preflight go test ./...", "--prompt-file -"} {
+		if !strings.Contains(cmdStr, want) {
+			t.Errorf("fast exec command missing %q: %s", want, cmdStr)
+		}
+	}
+	if mock.execCalls[0].stdin != "implement foo" {
+		t.Errorf("fast exec stdin = %q, want %q", mock.execCalls[0].stdin, "implement foo")
+	}
+
+	// Coordinator should use ModelCoordinator and omit --preflight.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "coordinator",
+		Role:     "coordinator",
+		Prompt:   "plan",
+		WorkDir:  dir,
+	}); err != nil {
+		t.Fatalf("coordinator RunWorker fast failed: %v", err)
+	}
+	coordCmd := strings.Join(mock.execCalls[2].command, " ")
+	if !strings.Contains(coordCmd, "--model gemini-2.5-pro") {
+		t.Errorf("coordinator missing model override: %s", coordCmd)
+	}
+	if strings.Contains(coordCmd, "--preflight") {
+		t.Errorf("coordinator should not receive --preflight: %s", coordCmd)
 	}
 }

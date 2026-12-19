@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +54,8 @@ const (
 	gitResetScript = `git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness`
 
 	gitSyncPatchScript = `set -e; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness && git apply --whitespace=nowarn - && git add -A -- . ':!.ax' ':!.uniharness' && git commit -q -m sync-base --allow-empty`
+
+	fastAgentExecScript = `if [ -x /ax/ax-swarm-agent ]; then BIN=/ax/ax-swarm-agent; elif [ -x /usr/local/bin/ax-swarm-agent ]; then BIN=/usr/local/bin/ax-swarm-agent; else BIN=ax-swarm-agent; fi; exec "$BIN" "$@"`
 )
 
 // Config configures an AXBackend.
@@ -62,6 +66,11 @@ type Config struct {
 	Gateway            string
 	Agent              string
 	Model              string
+	ModelCoordinator   string
+	ModelWorker        string
+	Temperature        *float64
+	FastAgentBin       string
+	FastPreflight      string
 	Image              string
 	WorkspaceName      string
 	UseFork            bool
@@ -153,25 +162,35 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		}
 	}
 
-	idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
-	sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
-		Atespace:       b.cfg.Atespace,
-		SessionId:      ws.id,
-		PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS,
-		IdempotencyKey: idemKey,
-		Event: &v1alpha1.SendEventsRequest_Input{
-			Input: &v1alpha1.InputEvent{Text: task.Prompt},
-		},
-	})
-	if err != nil {
-		return orchestrator.WorkerResult{}, fmt.Errorf("sending prompt to %s: %w", task.WorkerID, err)
-	}
+	var (
+		summary string
+		tokens  int64
+		turnErr error
+	)
+	if b.isFastAgent() {
+		summary, tokens, turnErr = b.runFastWorker(ctx, ws.id, task)
+	} else {
+		idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
+		sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+			Atespace:       b.cfg.Atespace,
+			SessionId:      ws.id,
+			PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS,
+			IdempotencyKey: idemKey,
+			Event: &v1alpha1.SendEventsRequest_Input{
+				Input: &v1alpha1.InputEvent{Text: task.Prompt},
+			},
+		})
+		if err != nil {
+			return orchestrator.WorkerResult{}, fmt.Errorf("sending prompt to %s: %w", task.WorkerID, err)
+		}
 
-	sinceSeq := max(ws.lastSeq, sent.GetLastSeq())
-	summary, tokens, nextSeq, turnErr := b.streamTurn(ctx, ws.id, sinceSeq)
-	b.mu.Lock()
-	ws.lastSeq = nextSeq
-	b.mu.Unlock()
+		sinceSeq := max(ws.lastSeq, sent.GetLastSeq())
+		var nextSeq int64
+		summary, tokens, nextSeq, turnErr = b.streamTurn(ctx, ws.id, sinceSeq)
+		b.mu.Lock()
+		ws.lastSeq = nextSeq
+		b.mu.Unlock()
+	}
 	if turnErr != nil {
 		return orchestrator.WorkerResult{
 			Summary: summary,
@@ -366,11 +385,95 @@ func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName st
 	return ws, nil
 }
 
+func (b *AXBackend) isFastAgent() bool {
+	return strings.EqualFold(strings.TrimSpace(b.cfg.Agent), "fast")
+}
+
+func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
+	if task.Model != "" {
+		return task.Model
+	}
+	if task.Role == "coordinator" && b.cfg.ModelCoordinator != "" {
+		return b.cfg.ModelCoordinator
+	}
+	if task.Role != "coordinator" && b.cfg.ModelWorker != "" {
+		return b.cfg.ModelWorker
+	}
+	return b.cfg.Model
+}
+
+func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask) (string, int64, error) {
+	args := []string{
+		"--workdir", v1alpha1.DefaultWorkspacePath,
+		"--prompt-file", "-",
+	}
+	if model := b.resolveModel(task); model != "" {
+		args = append(args, "--model", model)
+	}
+	temp := task.Temperature
+	if temp == nil {
+		temp = b.cfg.Temperature
+	}
+	if temp != nil {
+		args = append(args, "--temp", strconv.FormatFloat(*temp, 'f', -1, 64))
+	}
+	if b.cfg.FastPreflight != "" && task.Role != "coordinator" {
+		args = append(args, "--preflight", b.cfg.FastPreflight)
+	}
+
+	var cmd []string
+	if bin := strings.TrimSpace(b.cfg.FastAgentBin); bin != "" {
+		cmd = append([]string{bin}, args...)
+	} else {
+		cmd = append([]string{"sh", "-c", fastAgentExecScript, "_"}, args...)
+	}
+
+	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		Atespace:  b.cfg.Atespace,
+		SessionId: sessionID,
+		Command:   cmd,
+		Cwd:       v1alpha1.DefaultWorkspacePath,
+		Stdin:     []byte(task.Prompt),
+	})
+	if err != nil {
+		return "", 0, err
+	}
+
+	var parsed struct {
+		Summary string `json:"summary"`
+		Tokens  int64  `json:"tokens"`
+		Error   string `json:"error"`
+	}
+	if lines := strings.Split(strings.TrimSpace(string(resp.GetStdout())), "\n"); len(lines) > 0 {
+		_ = json.Unmarshal([]byte(lines[len(lines)-1]), &parsed)
+	}
+	if resp.GetExitCode() != 0 {
+		msg := strings.TrimSpace(parsed.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(resp.GetStderr()))
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("ax-swarm-agent exited %d", resp.GetExitCode())
+		}
+		return parsed.Summary, parsed.Tokens, errors.New(msg)
+	}
+	if parsed.Error != "" {
+		return parsed.Summary, parsed.Tokens, errors.New(parsed.Error)
+	}
+	return parsed.Summary, parsed.Tokens, nil
+}
+
 func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
 	idle := b.cfg.IdleGraceSeconds
+	sessionAgent := b.cfg.Agent
+	if b.isFastAgent() {
+		// ax-server only accepts agy/claude/codex; agy provisions GEMINI_API_KEY
+		// for gemini-gw while RunWorker bypasses ACP via ExecSession.
+		sessionAgent = "agy"
+	}
 	req := &v1alpha1.CreateSessionRequest{
 		Atespace:           b.cfg.Atespace,
-		Agent:              b.cfg.Agent,
+		Agent:              sessionAgent,
 		SessionId:          uuid.NewString(),
 		Model:              b.cfg.Model,
 		Workspace:          &v1alpha1.WorkspaceRef{Name: wsName},

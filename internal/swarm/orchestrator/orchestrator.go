@@ -78,16 +78,19 @@ func SelectStrategy(prompt string, requested Strategy) Strategy {
 
 // WorkerTask describes a single worker execution unit.
 type WorkerTask struct {
-	WorkerID   string
-	Prompt     string
-	WorkDir    string
-	BaseSHA    string
-	BasePatch  string
-	OwnedPaths []string
-	Attempt    int
-	Feedback   string
-	BoardURL   string
-	Token      string
+	WorkerID    string
+	Role        string // "coordinator", "worker", "speculative", or "single"
+	Prompt      string
+	WorkDir     string
+	BaseSHA     string
+	BasePatch   string
+	OwnedPaths  []string
+	Attempt     int
+	Feedback    string
+	BoardURL    string
+	Token       string
+	Model       string
+	Temperature *float64
 }
 
 // WorkerResult summarizes the outcome of a single RunWorker invocation.
@@ -144,6 +147,15 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 		"AX_SWARM_FEEDBACK="+task.Feedback,
 		"AX_SWARM_PATHS="+strings.Join(task.OwnedPaths, ","),
 	)
+	if task.Role != "" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_ROLE="+task.Role)
+	}
+	if task.Model != "" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_MODEL="+task.Model)
+	}
+	if task.Temperature != nil {
+		cmd.Env = append(cmd.Env, "AX_SWARM_TEMP="+strconv.FormatFloat(*task.Temperature, 'f', -1, 64))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -172,24 +184,27 @@ type SubtaskSpec struct {
 
 // Config configures an Orchestrator run.
 type Config struct {
-	RepoDir         string
-	Prompt          string
-	Strategy        Strategy
-	Workers         int
-	MaxRetries      int
-	FastCheck       []string
-	VerifyCmd       []string
-	VerifyTimeout   time.Duration
-	MaxTokens       int64
-	MaxWallClock    time.Duration
-	StallTimeout    time.Duration
-	StallMaxRepeats int
-	ClaimTTL        time.Duration
-	ContractFirst   *bool
-	Board           board.Store
-	Backend         WorkerBackend
-	Subtasks        []SubtaskSpec
-	Env             []string
+	RepoDir          string
+	Prompt           string
+	Strategy         Strategy
+	Workers          int
+	MaxRetries       int
+	FastCheck        []string
+	VerifyCmd        []string
+	VerifyTimeout    time.Duration
+	MaxTokens        int64
+	MaxWallClock     time.Duration
+	StallTimeout     time.Duration
+	StallMaxRepeats  int
+	ClaimTTL         time.Duration
+	ContractFirst    *bool
+	ModelCoordinator string
+	ModelWorker      string
+	Temperature      *float64
+	Board            board.Store
+	Backend          WorkerBackend
+	Subtasks         []SubtaskSpec
+	Env              []string
 }
 
 // RunResult summarizes a completed swarm run.
@@ -385,16 +400,19 @@ func (o *Orchestrator) runCollab(
 						}
 					}
 					task := WorkerTask{
-						WorkerID:   spec.WorkerID,
-						Prompt:     buildCollabPrompt(spec, o.cfg.Prompt, feedback),
-						WorkDir:    wt,
-						BaseSHA:    baseSHA,
-						BasePatch:  basePatch,
-						OwnedPaths: spec.OwnedPaths,
-						Attempt:    attempt,
-						Feedback:   feedback,
-						BoardURL:   boardURL,
-						Token:      token,
+						WorkerID:    spec.WorkerID,
+						Role:        "worker",
+						Prompt:      buildCollabPrompt(spec, o.cfg.Prompt, feedback),
+						WorkDir:     wt,
+						BaseSHA:     baseSHA,
+						BasePatch:   basePatch,
+						OwnedPaths:  spec.OwnedPaths,
+						Attempt:     attempt,
+						Feedback:    feedback,
+						BoardURL:    boardURL,
+						Token:       token,
+						Model:       o.cfg.ModelWorker,
+						Temperature: o.cfg.Temperature,
 					}
 					wres, err := o.cfg.Backend.RunWorker(ctx, task)
 					budget.Add(wres.Tokens)
@@ -487,12 +505,15 @@ func (o *Orchestrator) runSpeculative(
 
 			prompt := fmt.Sprintf("%s\n\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, hint)
 			wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
-				WorkerID: id,
-				Prompt:   prompt,
-				WorkDir:  wt,
-				BaseSHA:  origSHA,
-				BoardURL: boardURL,
-				Token:    token,
+				WorkerID:    id,
+				Role:        "speculative",
+				Prompt:      prompt,
+				WorkDir:     wt,
+				BaseSHA:     origSHA,
+				BoardURL:    boardURL,
+				Token:       token,
+				Model:       o.cfg.ModelWorker,
+				Temperature: o.cfg.Temperature,
 			})
 			budget.Add(wres.Tokens)
 			if err != nil {

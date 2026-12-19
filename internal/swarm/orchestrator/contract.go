@@ -75,12 +75,15 @@ func (o *Orchestrator) planContractFirst(
 	files := listRepoFiles(o.cfg.RepoDir)
 	coordPrompt := buildCoordinatorPrompt(o.cfg.Prompt, files, o.cfg.Workers)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
-		WorkerID: "coordinator",
-		Prompt:   coordPrompt,
-		WorkDir:  wt,
-		BaseSHA:  baseSHA,
-		BoardURL: boardURL,
-		Token:    token,
+		WorkerID:    "coordinator",
+		Role:        "coordinator",
+		Prompt:      coordPrompt,
+		WorkDir:     wt,
+		BaseSHA:     baseSHA,
+		BoardURL:    boardURL,
+		Token:       token,
+		Model:       o.cfg.ModelCoordinator,
+		Temperature: o.cfg.Temperature,
 	})
 	budget.Add(wres.Tokens)
 	if err != nil {

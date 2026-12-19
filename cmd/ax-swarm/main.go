@@ -182,8 +182,11 @@ func runSwarm(ctx context.Context, args []string) error {
 	axServer := fs.String("ax-server", defaultEnv("AX_SERVER", "127.0.0.1:8080"), "ax-server gRPC address (ax backend)")
 	atespace := fs.String("atespace", v1alpha1.DefaultAtespace, "AX atespace (ax backend)")
 	gateway := fs.String("gateway", "gemini-gw", "AX egress gateway name (ax backend)")
-	agentName := fs.String("agent", "agy", "agent harness name: agy, claude, or codex (ax backend)")
+	agentName := fs.String("agent", "agy", "agent harness name: agy, claude, codex, or fast (ax backend)")
 	modelName := fs.String("model", "", "optional model override (ax backend)")
+	modelCoordinator := fs.String("model-coordinator", "", "optional model override for coordinator turns")
+	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
+	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
 	image := fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image for creating cached workspaces (ax backend)")
 	workspaceName := fs.String("workspace", "", "optional pre-created AX Workspace name (ax backend)")
 	useFork := fs.Bool("fork", true, "spawn workers via ForkSession from a shared base session (ax backend)")
@@ -220,6 +223,20 @@ func runSwarm(ctx context.Context, args []string) error {
 		return fmt.Errorf("read prompt %s: %w", pp, err)
 	}
 
+	var tempPtr *float64
+	if *temp >= 0 {
+		t := *temp
+		tempPtr = &t
+	}
+	coordModel := *modelCoordinator
+	if coordModel == "" {
+		coordModel = *modelName
+	}
+	workerModel := *modelWorker
+	if workerModel == "" {
+		workerModel = *modelName
+	}
+
 	var backend orchestrator.WorkerBackend
 	switch strings.ToLower(strings.TrimSpace(*backendKind)) {
 	case "subprocess":
@@ -246,6 +263,9 @@ func runSwarm(ctx context.Context, args []string) error {
 			Gateway:          *gateway,
 			Agent:            *agentName,
 			Model:            *modelName,
+			ModelCoordinator: coordModel,
+			ModelWorker:      workerModel,
+			Temperature:      tempPtr,
 			Image:            *image,
 			WorkspaceName:    *workspaceName,
 			UseFork:          *useFork && effectiveMode != "single",
@@ -274,9 +294,12 @@ func runSwarm(ctx context.Context, args []string) error {
 			defer cancel()
 		}
 		wres, werr := backend.RunWorker(runCtx, orchestrator.WorkerTask{
-			WorkerID: "single-1",
-			Prompt:   string(promptBytes),
-			WorkDir:  absDir,
+			WorkerID:    "single-1",
+			Role:        "single",
+			Prompt:      string(promptBytes),
+			WorkDir:     absDir,
+			Model:       workerModel,
+			Temperature: tempPtr,
 		})
 		merged := 0
 		errMsg := wres.Error
@@ -317,17 +340,20 @@ func runSwarm(ctx context.Context, args []string) error {
 	defer cleanupGit()
 
 	orch, err := orchestrator.New(orchestrator.Config{
-		RepoDir:       absDir,
-		Prompt:        string(promptBytes),
-		Strategy:      orchestrator.Strategy(effectiveMode),
-		Workers:       *workers,
-		MaxRetries:    *maxRetries,
-		FastCheck:     shellArgv(*fastCheck),
-		VerifyCmd:     shellArgv(vCmd),
-		VerifyTimeout: 2 * time.Minute,
-		MaxTokens:     *maxTokens,
-		MaxWallClock:  *timeout,
-		Backend:       backend,
+		RepoDir:          absDir,
+		Prompt:           string(promptBytes),
+		Strategy:         orchestrator.Strategy(effectiveMode),
+		Workers:          *workers,
+		MaxRetries:       *maxRetries,
+		FastCheck:        shellArgv(*fastCheck),
+		VerifyCmd:        shellArgv(vCmd),
+		VerifyTimeout:    2 * time.Minute,
+		MaxTokens:        *maxTokens,
+		MaxWallClock:     *timeout,
+		ModelCoordinator: coordModel,
+		ModelWorker:      workerModel,
+		Temperature:      tempPtr,
+		Backend:          backend,
 	})
 	if err != nil {
 		return err
