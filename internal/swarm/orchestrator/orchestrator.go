@@ -427,6 +427,7 @@ type Config struct {
 	ClaimTTL            time.Duration
 	ContractFirst       *bool
 	WithTestWriter      *bool
+	WithDualTestOracle  *bool
 	WithSpecAuditor     *bool
 	StopOnFirstPass     *bool
 	PreferTournament    bool
@@ -591,6 +592,20 @@ func (o *Orchestrator) agentForRole(role string) string {
 	default:
 		return strings.TrimSpace(o.cfg.AgentWorker)
 	}
+}
+
+func (o *Orchestrator) useDualTestOracle(strat Strategy) bool {
+	if o.cfg.WithDualTestOracle != nil {
+		return *o.cfg.WithDualTestOracle
+	}
+	return strat == StrategyTournament
+}
+
+func (o *Orchestrator) dualTestWriterMaxTurns() int {
+	if o.cfg.MaxTurns > 0 && o.cfg.MaxTurns < DefaultDualTestWriterMaxTurns {
+		return o.cfg.MaxTurns
+	}
+	return DefaultDualTestWriterMaxTurns
 }
 
 func (o *Orchestrator) maxTurnsForRole(role string) int {
@@ -873,7 +888,7 @@ func (o *Orchestrator) runCollab(
 	if twCtx == nil {
 		twCtx, cancelTW = context.WithCancel(ctx)
 	}
-	var twCh <-chan testWriterOutcome
+	var twCh <-chan contractTestOutcome
 	defer func() {
 		cancelTW()
 		if twCh != nil {
@@ -895,7 +910,7 @@ func (o *Orchestrator) runCollab(
 	for waveIdx, wave := range waves {
 		starterSection := FormatStarterFiles(o.cfg.RepoDir)
 		if waveIdx == 0 && withTestWriter {
-			twCh = o.startTestWriter(twCtx, g, budget, boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath, subtasks)
+			twCh = o.startContractTests(twCtx, g, budget, boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath, subtasks)
 		}
 		waveCtx := ctx
 		cancelWave := func() {}
@@ -1094,8 +1109,11 @@ func (o *Orchestrator) runCollab(
 		} else {
 			twOut := <-twCh
 			twCh = nil
-			if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
-				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.content, allIncomplete, &merged)
+			for _, msg := range twOut.errs {
+				postBoardFinding(ctx, b, msg)
+			}
+			if len(twOut.files) > 0 {
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.files, allIncomplete, &merged)
 				if fallbackErr != "" {
 					waveVerifyErr = fallbackErr
 				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
@@ -1105,9 +1123,6 @@ func (o *Orchestrator) runCollab(
 					}
 				}
 			} else {
-				if twOut.err != nil {
-					postBoardFinding(ctx, b, "test-writer skipped: "+twOut.err.Error())
-				}
 				needFallbackTakeover := !singleOnly && hasMissingOwnedFiles(allIncomplete)
 				if (lastWaveNeedsVerify || needFallbackTakeover) && ctx.Err() == nil {
 					if exceeded, _ := budget.Exceeded(); !exceeded {
@@ -1231,7 +1246,11 @@ func (o *Orchestrator) runSpeculative(
 	useEquiv := o.useEquivOracle(isOpt)
 	specCtx, cancelSpec := context.WithCancel(roundCtx)
 	defer cancelSpec()
-	quorum := newStragglerQuorum(o.cfg.StragglerGrace, o.cfg.Workers, useEquiv, cancelSpec)
+	auxCount := 0
+	if useEquiv {
+		auxCount = 1
+	}
+	quorum := newStragglerQuorum(o.cfg.StragglerGrace, o.cfg.Workers, auxCount, cancelSpec)
 	defer quorum.stop()
 
 	var equivCh <-chan testWriterOutcome
@@ -1501,6 +1520,7 @@ func (o *Orchestrator) runSpeculative(
 		}
 	}
 
+	var r2Attempt *specAttempt
 	for round := 2; round <= rounds; round++ {
 		if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
 			break
@@ -1509,6 +1529,10 @@ func (o *Orchestrator) runSpeculative(
 			if best := g.Best(); best != nil && best.Score >= 1.0 {
 				break
 			}
+		}
+		if isOpt && round == 3 && r2Attempt != nil && r2Attempt.passed {
+			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, starterSection, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
+			continue
 		}
 		topK := 2
 		if testFreeDebug && o.cfg.Workers > topK {
@@ -1592,7 +1616,7 @@ func (o *Orchestrator) runSpeculative(
 			Summary:  wres.Summary,
 			Priority: round,
 		})
-		recordAttempt(specAttempt{
+		attempt := specAttempt{
 			worker:         synthID,
 			patch:          patch,
 			score:          gres.Score,
@@ -1601,7 +1625,12 @@ func (o *Orchestrator) runSpeculative(
 			passed:         gres.Accepted,
 			output:         gres.Output,
 			errMsg:         gres.Error,
-		})
+		}
+		recordAttempt(attempt)
+		if round == 2 {
+			cp := attempt
+			r2Attempt = &cp
+		}
 		if gres.Accepted {
 			accepted.Add(1)
 			stall.RecordProgress(synthID)
@@ -1611,6 +1640,16 @@ func (o *Orchestrator) runSpeculative(
 		} else {
 			rejected.Add(1)
 			stall.RecordError(synthID, gres.Error)
+		}
+	}
+
+	// Profile-guided spec-synth-r3 on optimization tasks when Rounds == 2,
+	// Round 2 succeeded (passing w-equiv + gate with score < 1.0), and at least
+	// 100s wall budget remains. Adopted strictly iff it passes w-equiv AND is
+	// strictly faster than the best candidate so far.
+	if isOpt && rounds == 2 && r2Attempt != nil && r2Attempt.passed && r2Attempt.score < 1.0 && ctx.Err() == nil {
+		if exceeded, _ := budget.Exceeded(); !exceeded && pb.enabled && pb.remaining(time.Now()) >= minOptSynthR3Remaining {
+			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, starterSection, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
 		}
 	}
 
@@ -1645,6 +1684,194 @@ func topSpecAttempts(attempts []specAttempt, k int) []specAttempt {
 		valid = valid[:k]
 	}
 	return valid
+}
+
+func (o *Orchestrator) runOptFocusedRound3(
+	ctx context.Context,
+	b board.Store,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	stall *StallDetector,
+	boardURL, liveBoardURL, token string,
+	origSHA string,
+	origTestFiles map[string]struct{},
+	starterSection, equivTestContent string,
+	r2 specAttempt,
+	attempts []specAttempt,
+	accepted, rejected *atomic.Int64,
+) {
+	const synthID = "spec-synth-r3"
+	bestBefore := g.Best()
+	var bestAttempt *specAttempt
+	if bestBefore != nil {
+		for i := range attempts {
+			if attempts[i].worker == bestBefore.Worker && attempts[i].passed {
+				cp := attempts[i]
+				bestAttempt = &cp
+				break
+			}
+		}
+	}
+
+	r2Label := fmt.Sprintf("score=%.4f", r2.score)
+	if r2.runtime > 0 {
+		r2Label = gate.FormatRuntime(r2.runtime)
+	}
+	postBoardFinding(ctx, b, fmt.Sprintf("launching profile-guided %s (Round 2 reached %s)", synthID, r2Label))
+
+	wt, err := createWorktree(ctx, o.cfg.RepoDir, origSHA)
+	if err != nil {
+		return
+	}
+	synthPrompt := buildOptRound3Prompt(o.cfg.Prompt, starterSection, r2, bestAttempt, equivTestContent)
+	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+		WorkerID:       synthID,
+		Role:           "speculative",
+		Agent:          o.agentForRole("integrator"),
+		Prompt:         synthPrompt,
+		WorkDir:        wt,
+		BaseSHA:        origSHA,
+		BoardURL:       boardURL,
+		LiveBoardURL:   liveBoardURL,
+		Token:          token,
+		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+		Temperature:    o.cfg.Temperature,
+		ThinkingBudget: o.cfg.ThinkingBudget,
+		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
+		MaxTurns:       o.maxTurnsForRole("speculative"),
+	})
+	budget.AddResult(wres)
+	var patch string
+	salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
+	if salvaged {
+		patch = wres.Patch
+	} else if err == nil && !wres.Submitted {
+		patch = wres.Patch
+		if patch == "" {
+			patch, _ = gate.CaptureDiff(ctx, wt)
+		}
+	}
+	removeWorktree(o.cfg.RepoDir, wt)
+	if err != nil && !salvaged {
+		rejected.Add(1)
+		stall.RecordError(synthID, err.Error())
+		return
+	}
+	if salvaged {
+		postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", synthID, len(patch), truncateError(err.Error(), 160)))
+	}
+	if wres.Submitted {
+		accepted.Add(1)
+		stall.RecordProgress(synthID)
+		return
+	}
+	if strings.TrimSpace(patch) == "" {
+		return
+	}
+	if equivTestContent != "" {
+		eqOK, eqOut, eqErr := o.checkSpecEquivalence(ctx, origSHA, origTestFiles, patch, equivTestContent)
+		if !eqOK {
+			rejected.Add(1)
+			stall.RecordError(synthID, eqErr)
+			postBoardFinding(ctx, b, fmt.Sprintf("speculative equivalence FAIL from %s: %s\n%s", synthID, eqErr, truncateError(eqOut, 2048)))
+			return
+		}
+	}
+
+	// Priority: -1 ensures ties never displace Round 1/2; Round 3 is adopted
+	// strictly iff its verified score/runtime beats the prior best.
+	gres := g.Submit(ctx, gate.Submission{
+		Worker:   synthID,
+		BaseSHA:  origSHA,
+		Patch:    patch,
+		Summary:  wres.Summary,
+		Priority: -1,
+	})
+	if !gres.Accepted {
+		rejected.Add(1)
+		stall.RecordError(synthID, gres.Error)
+		return
+	}
+	bestAfter := g.Best()
+	if bestAfter != nil && bestAfter.Worker == synthID {
+		accepted.Add(1)
+		stall.RecordProgress(synthID)
+		r3Label := fmt.Sprintf("score=%.4f", gres.Score)
+		if gres.Runtime > 0 {
+			r3Label = gate.FormatRuntime(gres.Runtime)
+		}
+		prevLabel := r2Label
+		if bestBefore != nil {
+			if bestBefore.Runtime > 0 {
+				prevLabel = gate.FormatRuntime(bestBefore.Runtime)
+			} else {
+				prevLabel = fmt.Sprintf("score=%.4f", bestBefore.Score)
+			}
+		}
+		postBoardFinding(ctx, b, fmt.Sprintf("%s adopted (strictly faster: %s -> %s)", synthID, prevLabel, r3Label))
+	} else {
+		prevWorker := r2.worker
+		if bestBefore != nil {
+			prevWorker = bestBefore.Worker
+		}
+		r3Label := fmt.Sprintf("score=%.4f", gres.Score)
+		if gres.Runtime > 0 {
+			r3Label = gate.FormatRuntime(gres.Runtime)
+		}
+		postBoardFinding(ctx, b, fmt.Sprintf("%s not adopted (not strictly faster than %s; r3=%s)", synthID, prevWorker, r3Label))
+	}
+}
+
+func buildOptRound3Prompt(rootPrompt, starterSection string, r2 specAttempt, bestBefore *specAttempt, equivTestContent string) string {
+	var sb strings.Builder
+	sb.WriteString(rootPrompt)
+	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", starterSection)
+	}
+	r2Label := fmt.Sprintf("score=%.4f", r2.score)
+	if r2.runtime > 0 {
+		r2Label = gate.FormatRuntime(r2.runtime)
+	}
+	fmt.Fprintf(&sb, "\nRound 3 focused optimization (spec-synth-r3): Round 2 reached %s; eliminate the top remaining CPU/alloc bottleneck in the fresh pprof profile while keeping w-equiv green!\n", r2Label)
+	if bestBefore != nil && bestBefore.worker != r2.worker && bestBefore.runtime > 0 && (r2.runtime == 0 || bestBefore.runtime < r2.runtime) {
+		fmt.Fprintf(&sb, "Current fastest passing baseline is %s (%s); Round 3 will only be adopted if it passes w-equiv AND is strictly faster.\n", bestBefore.worker, gate.FormatRuntime(bestBefore.runtime))
+	} else {
+		sb.WriteString("Round 3 will only be adopted if it passes w-equiv AND is strictly faster than Round 2.\n")
+	}
+	sb.WriteString(optimizationBenchmarkHint + "\n")
+	if strings.TrimSpace(equivTestContent) != "" {
+		fmt.Fprintf(&sb, "\nDifferential equivalence oracle (%s): your candidate MUST pass every edge case (empty filters \"\", empty ranges, half-open boundaries, input slice immutability, concurrent -race, exact reference agreement) under `go test -race -timeout 30s ./...` before it will be scored or accepted:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(equivTestContent, maxEquivSynthSnippetBytes))
+	}
+	r2Status := "PASS"
+	if r2.runtime > 0 {
+		r2Status = "PASS in " + gate.FormatRuntime(r2.runtime)
+	}
+	fmt.Fprintf(&sb, "\n### Round 2 baseline (%s, %s, score=%.4f)\n", r2.worker, r2Status, r2.score)
+	if ps := strings.TrimSpace(r2.profileSummary); ps != "" {
+		sb.WriteString("Fresh Round 2 pprof & benchmark summary:\n```\n")
+		sb.WriteString(truncateError(ps, 2048))
+		sb.WriteString("\n```\n")
+	}
+	sb.WriteString("Round 2 diff:\n```diff\n")
+	sb.WriteString(truncateError(r2.patch, 24*1024))
+	sb.WriteString("\n```\n")
+	if bestBefore != nil && bestBefore.worker != r2.worker && strings.TrimSpace(bestBefore.patch) != "" {
+		bestStatus := "PASS"
+		if bestBefore.runtime > 0 {
+			bestStatus = "PASS in " + gate.FormatRuntime(bestBefore.runtime)
+		}
+		fmt.Fprintf(&sb, "\n### Faster prior candidate (%s, %s, score=%.4f)\n", bestBefore.worker, bestStatus, bestBefore.score)
+		if ps := strings.TrimSpace(bestBefore.profileSummary); ps != "" {
+			sb.WriteString("Profile & benchmark summary:\n```\n")
+			sb.WriteString(truncateError(ps, 2048))
+			sb.WriteString("\n```\n")
+		}
+		sb.WriteString("Diff:\n```diff\n")
+		sb.WriteString(truncateError(bestBefore.patch, 12*1024))
+		sb.WriteString("\n```\n")
+	}
+	return sb.String()
 }
 
 func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt, isOpt, testFreeDebug bool, equivTestContent string) string {

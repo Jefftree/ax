@@ -552,8 +552,12 @@ type CreateSwarmRequest struct {
 	// Optional grace period in seconds before cancelling straggler builders once
 	// quorum is reached in 3+ builder tournaments (default 30 when unset; 0 disables).
 	StragglerGraceSeconds *int32 `protobuf:"varint,41,opt,name=straggler_grace_seconds,json=stragglerGraceSeconds,proto3,oneof" json:"straggler_grace_seconds,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Run parallel specialized functional (w-test-spec) and chaos/concurrency
+	// (w-test-chaos) test writers instead of a single generic w-test
+	// (default true in tournament mode when unset; false in collab unless set).
+	WithDualTestOracle *bool `protobuf:"varint,42,opt,name=with_dual_test_oracle,json=withDualTestOracle,proto3,oneof" json:"with_dual_test_oracle,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -871,6 +875,13 @@ func (x *CreateSwarmRequest) GetStragglerGraceSeconds() int32 {
 		return *x.StragglerGraceSeconds
 	}
 	return 0
+}
+
+func (x *CreateSwarmRequest) GetWithDualTestOracle() bool {
+	if x != nil && x.WithDualTestOracle != nil {
+		return *x.WithDualTestOracle
+	}
+	return false
 }
 
 type GetSwarmRequest struct {
@@ -1715,7 +1726,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\x88\r\n" +
+	"tokensUsed\"\xda\r\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1761,7 +1772,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\rmodel_auditor\x18& \x01(\tR\fmodelAuditor\x12%\n" +
 	"\x0ebuilder_models\x18' \x03(\tR\rbuilderModels\x12%\n" +
 	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgents\x12;\n" +
-	"\x17straggler_grace_seconds\x18) \x01(\x05H\aR\x15stragglerGraceSeconds\x88\x01\x01B\x13\n" +
+	"\x17straggler_grace_seconds\x18) \x01(\x05H\aR\x15stragglerGraceSeconds\x88\x01\x01\x126\n" +
+	"\x15with_dual_test_oracle\x18* \x01(\bH\bR\x12withDualTestOracle\x88\x01\x01B\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
@@ -1769,7 +1781,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x13_stop_on_first_passB\x0e\n" +
 	"\f_temperatureB\x12\n" +
 	"\x10_thinking_budgetB\x1a\n" +
-	"\x18_straggler_grace_seconds\"=\n" +
+	"\x18_straggler_grace_secondsB\x18\n" +
+	"\x16_with_dual_test_oracle\"=\n" +
 	"\x0fGetSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\"\x9a\x01\n" +

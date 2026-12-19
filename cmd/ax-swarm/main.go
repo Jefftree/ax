@@ -203,8 +203,9 @@ func runSwarm(ctx context.Context, args []string) error {
 	firstByteTimeout := fs.Duration("first-byte-timeout", fastagent.DefaultFirstByteTimeout, "first-byte SSE idle timeout waiting for chunk 1 on fast agent workers")
 	chunkTimeout := fs.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout for fast agent workers")
 	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 32 tournament builders, 3 coordinator, 30 integrator/single)")
-	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab mode when repo has zero *_test.go files")
-	withSpecAuditor := fs.Bool("with-spec-auditor", true, "run a fast adversarial spec auditor (w-review) after contract tests pass in collab mode")
+	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab/tournament mode")
+	withDualTestOracle := fs.Bool("dual-test-oracle", true, "run parallel functional (w-test-spec) and chaos/concurrency (w-test-chaos) test writers instead of a single w-test (defaults true in tournament)")
+	withSpecAuditor := fs.Bool("with-spec-auditor", true, "run a fast adversarial spec auditor (w-review) after contract tests pass")
 	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
 	rounds := fs.Int("rounds", 1, "speculative rounds (>1 runs cross-branch synthesis on top 2 attempts when SCORE < 1.0)")
 	autoSingleThreshold := fs.Int("auto-single-threshold", 0, "when --mode=auto and total starter .go bytes <= threshold (and <=6 files), route directly to single (0 disables)")
@@ -237,9 +238,13 @@ func runSwarm(ctx context.Context, args []string) error {
 	}
 
 	workersSet := false
+	dualOracleSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "workers" {
+		switch f.Name {
+		case "workers":
 			workersSet = true
+		case "dual-test-oracle":
+			dualOracleSet = true
 		}
 	})
 	numWorkers := *workers
@@ -420,6 +425,11 @@ func runSwarm(ctx context.Context, args []string) error {
 
 	stopFirst := *stopOnFirstPass
 	withTW := *withTestWriter
+	var withDualOracle *bool
+	if dualOracleSet {
+		v := *withDualTestOracle
+		withDualOracle = &v
+	}
 	withSA := *withSpecAuditor
 	orch, err := orchestrator.New(orchestrator.Config{
 		RepoDir:             absDir,
@@ -436,6 +446,7 @@ func runSwarm(ctx context.Context, args []string) error {
 		WallBudget:          *wallBudget,
 		StragglerGrace:      max(*stragglerGrace, 0),
 		WithTestWriter:      &withTW,
+		WithDualTestOracle:  withDualOracle,
 		WithSpecAuditor:     &withSA,
 		StopOnFirstPass:     &stopFirst,
 		Rounds:              *rounds,

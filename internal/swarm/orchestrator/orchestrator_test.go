@@ -17,6 +17,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -2725,7 +2726,7 @@ func (s *Store) Get() int {
 }
 `
 			return WorkerResult{Summary: "clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(clean+"// ok\n"), 0o644)
-		case "w-test":
+		case "w-test", "w-test-chaos":
 			testSrc := `package auditrace
 
 import (
@@ -2733,23 +2734,47 @@ import (
 	"testing"
 )
 
-func TestConcurrentStore(t *testing.T) {
+func TestChaosConcurrentStore(t *testing.T) {
 	var s Store
-	var wg sync.WaitGroup
+	start := make(chan struct{})
+	var ready, wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 20; j++ {
+			ready.Done()
+			<-start
+			for j := 0; j < 200; j++ {
 				s.Inc()
 				_ = s.Get()
 			}
 		}()
 	}
+	ready.Wait()
+	close(start)
 	wg.Wait()
 }
 `
-			return WorkerResult{Summary: "race tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+			target := "swarm_contract_test.go"
+			if task.WorkerID == "w-test-chaos" {
+				target = "swarm_contract_chaos_test.go"
+			}
+			return WorkerResult{Summary: "race tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, target), []byte(testSrc), 0o644)
+		case "w-test-spec":
+			testSrc := `package auditrace
+
+import "testing"
+
+func TestSpecBasicStore(t *testing.T) {
+	var s Store
+	s.Inc()
+	if s.Get() != 1 {
+		t.Fatalf("got %d, want 1", s.Get())
+	}
+}
+`
+			return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(testSrc), 0o644)
 		case "w-review":
 			return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Optimize Get lock contention"]}`, Tokens: 10}, nil
 		case "integrator-audit":
@@ -2814,4 +2839,171 @@ func (s *Store) Get() int {
 	if !strings.Contains(string(finalSrc), "defer s.mu.Unlock()") {
 		t.Fatalf("expected racy integrator-audit change to be rolled back, got:\n%s", string(finalSrc))
 	}
+}
+
+func TestSpeculativeOptProfileGuidedRound3(t *testing.T) {
+	makeRepo := func(t *testing.T) string {
+		t.Helper()
+		return initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/optr3\n\ngo 1.22\n",
+			"engine.go": `package optr3
+
+import "time"
+
+func Compute(filter string) int {
+	time.Sleep(40 * time.Millisecond)
+	if filter == "" {
+		return 100
+	}
+	return 10
+}
+`,
+			"engine_test.go": `package optr3
+
+import "testing"
+
+func TestComputeBasic(t *testing.T) {
+	if got := Compute("a"); got != 10 {
+		t.Fatalf("got %d, want 10", got)
+	}
+}
+
+func BenchmarkCompute(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = Compute("a")
+	}
+}
+`,
+		})
+	}
+
+	equivSrc := `package optr3
+
+import "testing"
+
+func TestEquivEmptyFilter(t *testing.T) {
+	if got := Compute(""); got != 100 {
+		t.Fatalf("Compute(\"\") = %d, want 100", got)
+	}
+}
+`
+	implWithDelay := func(ms int, emptyRet int) string {
+		return fmt.Sprintf(`package optr3
+
+import "time"
+
+func Compute(filter string) int {
+	time.Sleep(%d * time.Millisecond)
+	if filter == "" {
+		return %d
+	}
+	return 10
+}
+`, ms, emptyRet)
+	}
+
+	runCase := func(t *testing.T, wallBudget time.Duration, r3DelayMs, r3EmptyRet int) (RunResult, map[string]string) {
+		t.Helper()
+		repo := makeRepo(t)
+		b := board.NewMemoryStore()
+		defer b.Close()
+
+		var (
+			mu      sync.Mutex
+			prompts = map[string]string{}
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			prompts[task.WorkerID] = task.Prompt
+			mu.Unlock()
+			switch task.WorkerID {
+			case "w-equiv":
+				return WorkerResult{Summary: "equiv oracle", Tokens: 10},
+					os.WriteFile(filepath.Join(task.WorkDir, contractTestFilename), []byte(equivSrc), 0o644)
+			case "spec-1":
+				return WorkerResult{Summary: "r1 35ms", Tokens: 15},
+					os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(implWithDelay(35, 100)), 0o644)
+			case "spec-2":
+				return WorkerResult{Summary: "r1 30ms", Tokens: 15},
+					os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(implWithDelay(30, 100)), 0o644)
+			case "spec-synth-r2":
+				return WorkerResult{Summary: "r2 18ms", Tokens: 20},
+					os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(implWithDelay(18, 100)), 0o644)
+			case "spec-synth-r3":
+				return WorkerResult{Summary: "r3 attempt", Tokens: 20},
+					os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(implWithDelay(r3DelayMs, r3EmptyRet)), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		orch, err := New(Config{
+			RepoDir:    repo,
+			Prompt:     "Optimize Compute benchmark latency to < 10 ms while preserving exact semantics.",
+			Strategy:   StrategySpeculative,
+			Workers:    2,
+			Rounds:     2,
+			WallBudget: wallBudget,
+			VerifyCmd:  []string{"go", "test", "./..."},
+			Env:        []string{"GOTOOLCHAIN=local"},
+			Board:      b,
+			Backend:    backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		return res, prompts
+	}
+
+	t.Run("adopts strictly faster w-equiv-clean spec-synth-r3 with Round 2 profile summary", func(t *testing.T) {
+		res, prompts := runCase(t, 240*time.Second, 2, 100)
+		if !res.Success || res.BestWorker != "spec-synth-r3" {
+			t.Fatalf("expected spec-synth-r3 to be adopted, got %+v", res)
+		}
+		p3, ok := prompts["spec-synth-r3"]
+		if !ok {
+			t.Fatal("expected spec-synth-r3 to run")
+		}
+		for _, want := range []string{
+			"Round 2 reached ",
+			"eliminate the top remaining CPU/alloc bottleneck in the fresh pprof profile while keeping w-equiv green!",
+			"BenchmarkCompute",
+			"TestEquivEmptyFilter",
+		} {
+			if !strings.Contains(p3, want) {
+				t.Fatalf("spec-synth-r3 prompt missing %q:\n%s", want, p3)
+			}
+		}
+	})
+
+	t.Run("rejects slower spec-synth-r3 and keeps spec-synth-r2", func(t *testing.T) {
+		res, prompts := runCase(t, 240*time.Second, 35, 100)
+		if !res.Success || res.BestWorker != "spec-synth-r2" {
+			t.Fatalf("expected slower spec-synth-r3 to keep spec-synth-r2, got %+v", res)
+		}
+		if _, ok := prompts["spec-synth-r3"]; !ok {
+			t.Fatal("expected spec-synth-r3 to run")
+		}
+	})
+
+	t.Run("rejects faster spec-synth-r3 that breaks w-equiv", func(t *testing.T) {
+		res, prompts := runCase(t, 240*time.Second, 1, 0)
+		if !res.Success || res.BestWorker != "spec-synth-r2" {
+			t.Fatalf("expected equiv-failing spec-synth-r3 to keep spec-synth-r2, got %+v", res)
+		}
+		if _, ok := prompts["spec-synth-r3"]; !ok {
+			t.Fatal("expected spec-synth-r3 to run")
+		}
+	})
+
+	t.Run("skips spec-synth-r3 when remaining wall budget is below 100s", func(t *testing.T) {
+		res, prompts := runCase(t, 60*time.Second, 2, 100)
+		if !res.Success || res.BestWorker != "spec-synth-r2" {
+			t.Fatalf("expected spec-synth-r2 winner under tight wall budget, got %+v", res)
+		}
+		if _, ok := prompts["spec-synth-r3"]; ok {
+			t.Fatal("expected spec-synth-r3 to be skipped when <100s wall budget remains")
+		}
+	})
 }

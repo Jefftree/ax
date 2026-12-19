@@ -102,14 +102,15 @@ type Result struct {
 
 // LeaderEntry records a passing speculative submission.
 type LeaderEntry struct {
-	Worker         string    `json:"worker"`
-	Summary        string    `json:"summary,omitempty"`
-	Score          float64   `json:"score"`
-	Priority       int       `json:"priority,omitempty"`
-	ProfileSummary string    `json:"profile_summary,omitempty"`
-	Patch          string    `json:"-"`
-	BaseSHA        string    `json:"base_sha"`
-	SubmittedAt    time.Time `json:"submitted_at"`
+	Worker         string        `json:"worker"`
+	Summary        string        `json:"summary,omitempty"`
+	Score          float64       `json:"score"`
+	Runtime        time.Duration `json:"runtime,omitempty"`
+	Priority       int           `json:"priority,omitempty"`
+	ProfileSummary string        `json:"profile_summary,omitempty"`
+	Patch          string        `json:"-"`
+	BaseSHA        string        `json:"base_sha"`
+	SubmittedAt    time.Time     `json:"submitted_at"`
 }
 
 // Gate serializes patch verification and integration against a git repository.
@@ -486,6 +487,7 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		Worker:         sub.Worker,
 		Summary:        sub.Summary,
 		Score:          res.Score,
+		Runtime:        res.Runtime,
 		Priority:       sub.Priority,
 		ProfileSummary: res.ProfileSummary,
 		Patch:          effectivePatch,
@@ -493,9 +495,11 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		SubmittedAt:    start,
 	}
 	prevBest := -1e308
+	prevBestRuntime := time.Duration(0)
 	prevBestPriority := 0
 	if len(g.leaderboard) > 0 {
 		prevBest = g.leaderboard[0].Score
+		prevBestRuntime = g.leaderboard[0].Runtime
 		prevBestPriority = g.leaderboard[0].Priority
 	}
 	g.leaderboard = append(g.leaderboard, entry)
@@ -503,12 +507,18 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		if g.leaderboard[i].Score != g.leaderboard[j].Score {
 			return g.leaderboard[i].Score > g.leaderboard[j].Score
 		}
+		if g.cfg.RankBySpeed && g.leaderboard[i].Runtime > 0 && g.leaderboard[j].Runtime > 0 && g.leaderboard[i].Runtime != g.leaderboard[j].Runtime {
+			return g.leaderboard[i].Runtime < g.leaderboard[j].Runtime
+		}
 		if g.leaderboard[i].Priority != g.leaderboard[j].Priority {
 			return g.leaderboard[i].Priority > g.leaderboard[j].Priority
 		}
 		return g.leaderboard[i].SubmittedAt.Before(g.leaderboard[j].SubmittedAt)
 	})
-	isNewLeader := len(g.leaderboard) == 1 || entry.Score > prevBest || (entry.Score == prevBest && entry.Priority > prevBestPriority)
+	isNewLeader := len(g.leaderboard) == 1 ||
+		entry.Score > prevBest ||
+		(entry.Score == prevBest && g.cfg.RankBySpeed && entry.Runtime > 0 && prevBestRuntime > 0 && entry.Runtime < prevBestRuntime) ||
+		(entry.Score == prevBest && (!g.cfg.RankBySpeed || entry.Runtime == prevBestRuntime || entry.Runtime == 0 || prevBestRuntime == 0) && entry.Priority > prevBestPriority)
 
 	res.Accepted = true
 	res.Duration = time.Since(start)

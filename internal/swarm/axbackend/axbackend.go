@@ -181,7 +181,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 	}
 
 	agentName := b.resolveAgent(task)
-	modelName := b.resolveModel(task)
+	modelName := sanitizeModelForAgent(agentName, b.resolveModel(task))
 	ws, err := b.ensureWorkerSessionForAgent(ctx, task.WorkerID, wsName, agentName, modelName, wsHasBase)
 	if err != nil {
 		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
@@ -427,7 +427,8 @@ func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName, agentName, mo
 }
 
 func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName string, wsHasBase bool) (*workerSession, error) {
-	return b.ensureWorkerSessionForAgent(ctx, workerID, wsName, strings.ToLower(strings.TrimSpace(b.cfg.Agent)), b.cfg.Model, wsHasBase)
+	agentName := strings.ToLower(strings.TrimSpace(b.cfg.Agent))
+	return b.ensureWorkerSessionForAgent(ctx, workerID, wsName, agentName, sanitizeModelForAgent(agentName, b.cfg.Model), wsHasBase)
 }
 
 func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, wsName, agentName, modelName string, wsHasBase bool) (*workerSession, error) {
@@ -526,6 +527,61 @@ func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
 		return b.cfg.ModelWorker
 	}
 	return b.cfg.Model
+}
+
+// isAgyACPModel reports whether model is a valid agy ACP model identifier.
+// agy ACP requires effort-suffixed Gemini 3/4 IDs (e.g. gemini-3.1-pro-low,
+// gemini-3.8-flash-medium, gemini-4-neon-low, gemini-4-carbon-low) and rejects
+// Gemini REST-only IDs (gemini-3-flash-preview, gemini-2.5-*, *-latest, or
+// bare Gemini IDs without an effort suffix).
+func isAgyACPModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" || strings.HasPrefix(lower, "models/") {
+		return false
+	}
+	if !strings.HasPrefix(lower, "gemini-") {
+		return true
+	}
+	for _, prefix := range []string{"gemini-1.", "gemini-2.0-", "gemini-2.5-"} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	for _, suffix := range []string{"-preview", "-latest", "-exp"} {
+		if strings.HasSuffix(lower, suffix) {
+			return false
+		}
+	}
+	for _, effort := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
+		if strings.HasSuffix(lower, effort) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeModelForAgent guards non-fast harnesses from receiving incompatible
+// Gemini REST-only model IDs inherited from shared default --model flags.
+func sanitizeModelForAgent(agentName, model string) string {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(agentName)) {
+	case "", "fast":
+		return m
+	case "agy":
+		if isAgyACPModel(m) {
+			return m
+		}
+		return ""
+	default:
+		lower := strings.ToLower(m)
+		if strings.HasPrefix(lower, "gemini-") || strings.HasPrefix(lower, "models/gemini-") {
+			return ""
+		}
+		return m
+	}
 }
 
 type tokenUsage struct {
@@ -735,8 +791,9 @@ func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string,
 	}
 	sessionModel := strings.TrimSpace(modelName)
 	if sessionModel == "" {
-		sessionModel = b.cfg.Model
+		sessionModel = strings.TrimSpace(b.cfg.Model)
 	}
+	sessionModel = sanitizeModelForAgent(sessionAgent, sessionModel)
 	req := &v1alpha1.CreateSessionRequest{
 		Atespace:           b.cfg.Atespace,
 		Agent:              sessionAgent,
@@ -758,11 +815,15 @@ func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string,
 	for k, v := range b.cfg.Env {
 		envMap[k] = v
 	}
-	if sessionAgent == "agy" && sessionModel != "" {
-		if strings.TrimSpace(modelName) != "" {
+	if sessionAgent == "agy" {
+		if sessionModel != "" {
 			envMap["AGY_MODEL"] = sessionModel
-		} else if _, exists := envMap["AGY_MODEL"]; !exists {
-			envMap["AGY_MODEL"] = sessionModel
+		} else if existing, exists := envMap["AGY_MODEL"]; exists {
+			if sanitized := sanitizeModelForAgent("agy", existing); sanitized != "" {
+				envMap["AGY_MODEL"] = sanitized
+			} else {
+				delete(envMap, "AGY_MODEL")
+			}
 		}
 	}
 	if len(envMap) > 0 {

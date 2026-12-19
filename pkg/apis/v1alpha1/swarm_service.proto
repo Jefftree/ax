@@ -207,6 +207,10 @@ message CreateSwarmRequest {
   // Optional grace period in seconds before cancelling straggler builders once
   // quorum is reached in 3+ builder tournaments (default 30 when unset; 0 disables).
   optional int32 straggler_grace_seconds = 41;
+  // Run parallel specialized functional (w-test-spec) and chaos/concurrency
+  // (w-test-chaos) test writers instead of a single generic w-test
+  // (default true in tournament mode when unset; false in collab unless set).
+  optional bool with_dual_test_oracle = 42;
 }
 
 message GetSwarmRequest {

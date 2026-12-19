@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/ax/internal/swarm/board"
 )
 
 func TestTournamentCrossPollinationAndTestStripping(t *testing.T) {
@@ -99,7 +101,7 @@ func C() int { return 3 }
 			}
 			return WorkerResult{Summary: "b2 impl", Tokens: 100}, nil
 
-		case "w-test":
+		case "w-test-spec":
 			// Defines fakeClock too — succeeds only because b1's broker_unit_test.go was stripped!
 			testSrc := `package tourn
 
@@ -119,6 +121,16 @@ func TestB(t *testing.T) {
 		t.Fatalf("B() = %d, want 2", got)
 	}
 }
+`
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(testSrc), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			return WorkerResult{Summary: "spec contract tests", Tokens: 25}, nil
+
+		case "w-test-chaos":
+			testSrc := `package tourn
+
+import "testing"
 
 func TestC(t *testing.T) {
 	if got := C(); got != 3 {
@@ -126,10 +138,10 @@ func TestC(t *testing.T) {
 	}
 }
 `
-			if err := os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(testSrc), 0o644); err != nil {
 				return WorkerResult{}, err
 			}
-			return WorkerResult{Summary: "contract tests", Tokens: 50}, nil
+			return WorkerResult{Summary: "chaos contract tests", Tokens: 25}, nil
 
 		case "synth-r2":
 			mu.Lock()
@@ -204,7 +216,7 @@ func C() int { return 3 }
 	if _, err := os.Stat(filepath.Join(repo, "engine_test.go")); err != nil {
 		t.Fatalf("starter engine_test.go should be preserved: %v", err)
 	}
-	for _, stripped := range []string{"broker_unit_test.go", "swarm_contract_test.go", "synth_debug_test.go"} {
+	for _, stripped := range []string{"broker_unit_test.go", "swarm_contract_test.go", "swarm_contract_spec_test.go", "swarm_contract_chaos_test.go", "synth_debug_test.go"} {
 		if _, err := os.Stat(filepath.Join(repo, stripped)); !os.IsNotExist(err) {
 			t.Fatalf("newly-added %s leaked into final repo (err=%v)", stripped, err)
 		}
@@ -213,7 +225,7 @@ func C() int { return 3 }
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, leaked := range []string{"broker_unit_test.go", "swarm_contract_test.go", "synth_debug_test.go"} {
+	for _, leaked := range []string{"broker_unit_test.go", "swarm_contract_test.go", "swarm_contract_spec_test.go", "swarm_contract_chaos_test.go", "synth_debug_test.go"} {
 		if strings.Contains(string(diffOut), leaked) {
 			t.Fatalf("%s leaked into final git diff:\n%s", leaked, string(diffOut))
 		}
@@ -281,16 +293,18 @@ func TestC(t *testing.T) { if C() != 3 { t.Fatal("C") } }
 	}}
 
 	withAudit := false
+	dualFalse := false
 	orch, err := New(Config{
-		RepoDir:         repo,
-		Prompt:          "Implement A()=1, B()=2, C()=3.",
-		Strategy:        StrategyTournament,
-		Workers:         2,
-		WallBudget:      60 * time.Second, // <90s remaining so synth-r3 is skipped
-		WithSpecAuditor: &withAudit,
-		VerifyCmd:       []string{"go", "test", "./..."},
-		Env:             []string{"GOTOOLCHAIN=local"},
-		Backend:         backend,
+		RepoDir:            repo,
+		Prompt:             "Implement A()=1, B()=2, C()=3.",
+		Strategy:           StrategyTournament,
+		Workers:            2,
+		WallBudget:         60 * time.Second, // <90s remaining so synth-r3 is skipped
+		WithDualTestOracle: &dualFalse,       // explicitly exercise legacy single w-test path
+		WithSpecAuditor:    &withAudit,
+		VerifyCmd:          []string{"go", "test", "./..."},
+		Env:                []string{"GOTOOLCHAIN=local"},
+		Backend:            backend,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -346,9 +360,12 @@ func TestTournamentCaseAAuditorRound3AndOptDelegation(t *testing.T) {
 			case "b2":
 				src := "package casea\n\nfunc Div(a, b int) int { return 0 }\n"
 				return WorkerResult{Summary: "b2 stub", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(src), 0o644)
-			case "w-test":
-				src := "package casea\n\nimport \"testing\"\n\nfunc TestDiv(t *testing.T) { if Div(6, 2) != 3 { t.Fatal(\"bad\") } }\n"
-				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "w-test-spec":
+				src := "package casea\n\nimport \"testing\"\n\nfunc TestSpecDiv(t *testing.T) { if Div(6, 2) != 3 { t.Fatal(\"bad\") } }\n"
+				return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+			case "w-test-chaos":
+				src := "package casea\n\nimport \"testing\"\n\nfunc TestChaosDiv(t *testing.T) { if Div(10, 2) != 5 { t.Fatal(\"bad\") } }\n"
+				return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
 			case "w-review":
 				mu.Lock()
 				sawReview = true
@@ -362,8 +379,8 @@ func TestTournamentCaseAAuditorRound3AndOptDelegation(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(src), 0o644); err != nil {
 					return WorkerResult{}, err
 				}
-				testSrc := "package casea\n\nimport \"testing\"\n\nfunc TestDiv(t *testing.T) { if Div(6, 2) != 3 || Div(6, 0) != 0 { t.Fatal(\"bad\") } }\n"
-				return WorkerResult{Summary: "fix div by zero", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+				testSrc := "package casea\n\nimport \"testing\"\n\nfunc TestSpecDiv(t *testing.T) { if Div(6, 2) != 3 || Div(6, 0) != 0 { t.Fatal(\"bad\") } }\n"
+				return WorkerResult{Summary: "fix div by zero", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(testSrc), 0o644)
 			case "synth-r2", "synth-r3":
 				mu.Lock()
 				sawSynthRound = true
@@ -403,8 +420,10 @@ func TestTournamentCaseAAuditorRound3AndOptDelegation(t *testing.T) {
 		if !strings.Contains(string(raw), "b == 0") {
 			t.Fatalf("expected integrator-audit fix persisted, got:\n%s", string(raw))
 		}
-		if _, err := os.Stat(filepath.Join(repo, "swarm_contract_test.go")); !os.IsNotExist(err) {
-			t.Fatalf("swarm_contract_test.go leaked into repo")
+		for _, f := range []string{"swarm_contract_test.go", "swarm_contract_spec_test.go", "swarm_contract_chaos_test.go"} {
+			if _, err := os.Stat(filepath.Join(repo, f)); !os.IsNotExist(err) {
+				t.Fatalf("%s leaked into repo", f)
+			}
 		}
 	})
 
@@ -421,9 +440,12 @@ func TestTournamentCaseAAuditorRound3AndOptDelegation(t *testing.T) {
 			case "b2":
 				return WorkerResult{Summary: "b2 0/3", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
 					[]byte("package r3\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\nfunc C() int { return 0 }\n"), 0o644)
-			case "w-test":
-				src := "package r3\n\nimport \"testing\"\n\nfunc TestA(t *testing.T){if A()!=1{t.Fail()}}\nfunc TestB(t *testing.T){if B()!=2{t.Fail()}}\nfunc TestC(t *testing.T){if C()!=3{t.Fail()}}\n"
-				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "w-test-spec":
+				src := "package r3\n\nimport \"testing\"\n\nfunc TestA(t *testing.T){if A()!=1{t.Fail()}}\nfunc TestB(t *testing.T){if B()!=2{t.Fail()}}\n"
+				return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+			case "w-test-chaos":
+				src := "package r3\n\nimport \"testing\"\n\nfunc TestC(t *testing.T){if C()!=3{t.Fail()}}\n"
+				return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
 			case "synth-r2":
 				return WorkerResult{Summary: "r2 2/3", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
 					[]byte("package r3\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 0 }\n"), 0o644)
@@ -531,9 +553,12 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 		case "b2", "b3":
 			return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "main.go"),
 				[]byte("package div\n\nfunc X() int { return 3 }\n"), 0o644)
-		case "w-test":
-			return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
-				[]byte("package div\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		case "w-test-spec":
+			return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"),
+				[]byte("package div\n\nimport \"testing\"\n\nfunc TestSpecX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		case "w-test-chaos":
+			return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"),
+				[]byte("package div\n\nimport \"testing\"\n\nfunc TestChaosX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
 		case "synth-r2":
 			return WorkerResult{Summary: "fixed X", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "main.go"),
 				[]byte("package div\n\nfunc X() int { return 1 }\n"), 0o644)
@@ -588,14 +613,17 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 			t.Errorf("%s prompt missing incremental-write instruction", id)
 		}
 	}
-	// Phase-1 builders (b1, b2, b3), w-test, and w-review use ThinkingLevelWorker (LOW) to prevent
-	// Turn-1 MAX_TOKENS / timeout stalls, while Phase-2 synth-r2 keeps ThinkingLevel (MEDIUM).
+	// Phase-1 builders (b1, b2, b3), dual test writers (w-test-spec, w-test-chaos), and w-review
+	// use ThinkingLevelWorker (LOW) to prevent Turn-1 stalls, while Phase-2 synth-r2 keeps MEDIUM.
 	check("b1", "gemini-4-neon", "LOW", 0.0)
 	check("b2", "gemini-4-neon", "LOW", 0.2)
 	check("b3", "gemini-3-flash-preview", "LOW", 0.3)
 
-	if tw, ok := tasks["w-test"]; !ok || tw.ThinkingLevel != "LOW" || !strings.Contains(tw.Prompt, "Write 1-2 files per tool call") {
-		t.Fatalf("w-test expected ThinkingLevel=LOW + incremental-write rule, got ok=%v tl=%q", ok, tw.ThinkingLevel)
+	for _, id := range []string{"w-test-spec", "w-test-chaos"} {
+		tw, ok := tasks[id]
+		if !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultDualTestWriterMaxTurns || !strings.Contains(tw.Prompt, "Write 1-2 files per tool call") {
+			t.Fatalf("%s expected ThinkingLevel=LOW, MaxTurns=%d + incremental-write rule, got ok=%v tl=%q turns=%d", id, DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
+		}
 	}
 	if sr, ok := tasks["synth-r2"]; !ok || sr.ThinkingLevel != "MEDIUM" {
 		t.Fatalf("synth-r2 expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, sr.ThinkingLevel)
@@ -642,9 +670,12 @@ func CompareValues(a, b Value) int {
 			case "b1", "b2":
 				return WorkerResult{Summary: task.WorkerID, Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "engine.go"),
 					[]byte("package sqlmvcc\n\ntype Engine struct{ ready bool }\n\nfunc NewEngine() *Engine { return &Engine{ready: true} }\n"), 0o644)
-			case "w-test":
-				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
-					[]byte("package sqlmvcc\n\nimport \"testing\"\n\nfunc TestEngine(t *testing.T) { if NewEngine() == nil { t.Fatal(\"nil\") } }\n"), 0o644)
+			case "w-test-spec":
+				return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"),
+					[]byte("package sqlmvcc\n\nimport \"testing\"\n\nfunc TestSpecEngine(t *testing.T) { if NewEngine() == nil { t.Fatal(\"nil\") } }\n"), 0o644)
+			case "w-test-chaos":
+				return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"),
+					[]byte("package sqlmvcc\n\nimport \"testing\"\n\nfunc TestChaosEngine(t *testing.T) { if NewEngine() == nil { t.Fatal(\"nil\") } }\n"), 0o644)
 			default:
 				return WorkerResult{}, nil
 			}
@@ -803,7 +834,7 @@ type Stream struct{ ID uint32; active bool }
 func NewStream(id uint32) *Stream { return &Stream{ID: id, active: true} }
 `
 				return WorkerResult{Summary: "b2 clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(clean), 0o644)
-			case "w-test":
+			case "w-test", "w-test-spec", "w-test-chaos":
 				return WorkerResult{Tokens: 10}, context.DeadlineExceeded
 			case "synth-r2":
 				mu.Lock()
@@ -891,9 +922,12 @@ type Stream struct{ ID uint32 }
 func NewStream(id uint32, win int64) *Stream { return &Stream{ID: id} }
 `
 				return WorkerResult{Summary: "drifted", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(drifted), 0o644)
-			case "w-test":
-				return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
-					[]byte("package drift\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) { if NewStream(1).ID != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+			case "w-test-spec":
+				return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"),
+					[]byte("package drift\n\nimport \"testing\"\n\nfunc TestSpecNew(t *testing.T) { if NewStream(1).ID != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+			case "w-test-chaos":
+				return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"),
+					[]byte("package drift\n\nimport \"testing\"\n\nfunc TestChaosNew(t *testing.T) { if NewStream(2).ID != 2 { t.Fatal(\"bad\") } }\n"), 0o644)
 			case "synth-r2":
 				mu.Lock()
 				synthPrompt = task.Prompt
@@ -959,9 +993,12 @@ func TestHeterogeneousBuilderModelsAgentsAndRoleModels(t *testing.T) {
 			case "b2", "b3":
 				return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
 					[]byte("package het\n\nfunc Val() int { return 3 }\n"), 0o644)
-			case "w-test":
-				return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
-					[]byte("package het\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+			case "w-test-spec":
+				return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"),
+					[]byte("package het\n\nimport \"testing\"\n\nfunc TestSpecVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+			case "w-test-chaos":
+				return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"),
+					[]byte("package het\n\nimport \"testing\"\n\nfunc TestChaosVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
 			case "synth-r2":
 				return WorkerResult{Summary: "synth fix", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
 					[]byte("package het\n\nfunc Val() int { return 1 }\n"), 0o644)
@@ -1151,15 +1188,23 @@ func TestTournamentPartialDiffSalvage(t *testing.T) {
 				}, errors.New("worker b1 turn failed (salvaged=true): max turns reached (32)")
 			case "b2":
 				return WorkerResult{Tokens: 150, Error: "max turns reached (32)"}, errors.New("max turns reached (32)")
-			case "w-test":
+			case "w-test-spec":
 				src := `package salvage
 
 import "testing"
 
-func TestA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
-func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
+func TestSpecA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+func TestSpecB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
 `
-				return WorkerResult{Summary: "tests", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+				return WorkerResult{Summary: "spec tests", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+			case "w-test-chaos":
+				src := `package salvage
+
+import "testing"
+
+func TestChaosA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+`
+				return WorkerResult{Summary: "chaos tests", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
 			case "synth-r2":
 				mu.Lock()
 				synthPrompt = task.Prompt
@@ -1230,18 +1275,30 @@ func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
 					Partial: true,
 					Patch:   oneErrPatch,
 				}, errors.New("max turns reached (32)")
-			case "w-test":
+			case "w-test-spec":
 				src := `package salvagecomp
 
 import "testing"
 
-func TestAB(t *testing.T) {
+func TestSpecAB(t *testing.T) {
 	if A() != 1 || B() != 2 {
 		t.Fatalf("got (%d,%d)", A(), B())
 	}
 }
 `
-				return WorkerResult{Summary: "tests", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+				return WorkerResult{Summary: "spec tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+			case "w-test-chaos":
+				src := `package salvagecomp
+
+import "testing"
+
+func TestChaosAB(t *testing.T) {
+	if A()+B() != 3 {
+		t.Fatalf("sum=%d", A()+B())
+	}
+}
+`
+				return WorkerResult{Summary: "chaos tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
 			case "synth-r2":
 				mu.Lock()
 				synthPrompt = task.Prompt
@@ -1298,10 +1355,14 @@ func TestTournamentStragglerQuorumEarlyAdvance(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			src := "package quorum\n\nfunc Val() int { return 1 }\n"
 			return WorkerResult{Summary: task.WorkerID + " fast", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"), []byte(src), 0o644)
-		case "w-test":
+		case "w-test-spec":
 			time.Sleep(50 * time.Millisecond)
-			src := "package quorum\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"
-			return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			src := "package quorum\n\nimport \"testing\"\n\nfunc TestSpecVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+		case "w-test-chaos":
+			time.Sleep(50 * time.Millisecond)
+			src := "package quorum\n\nimport \"testing\"\n\nfunc TestChaosVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
 		case "b3":
 			select {
 			case <-ctx.Done():
@@ -1363,16 +1424,25 @@ func TestTournamentStragglerQuorumEarlyAdvance(t *testing.T) {
 				time.Sleep(40 * time.Millisecond)
 				src := "package quorumsalvage\n\nfunc A() int { return 1 }\nfunc B() int { return 0 }\n"
 				return WorkerResult{Summary: task.WorkerID, Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"), []byte(src), 0o644)
-			case "w-test":
+			case "w-test-spec":
 				time.Sleep(40 * time.Millisecond)
 				src := `package quorumsalvage
 
 import "testing"
 
-func TestA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
-func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
+func TestSpecA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+func TestSpecB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
 `
-				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+				return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+			case "w-test-chaos":
+				time.Sleep(40 * time.Millisecond)
+				src := `package quorumsalvage
+
+import "testing"
+
+func TestChaosSum(t *testing.T) { if A()+B() != 3 { t.Fatal("sum") } }
+`
+				return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
 			case "b3":
 				select {
 				case <-ctx.Done():
@@ -1428,9 +1498,12 @@ func TestTournamentHomogeneous3BuilderThinkingMixAndMaxTurns(t *testing.T) {
 		case "b1", "b2", "b3":
 			return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
 				[]byte("package mix\n\nfunc Val() int { return 1 }\n"), 0o644)
-		case "w-test":
-			return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
-				[]byte("package mix\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		case "w-test-spec":
+			return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"),
+				[]byte("package mix\n\nimport \"testing\"\n\nfunc TestSpecVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		case "w-test-chaos":
+			return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"),
+				[]byte("package mix\n\nimport \"testing\"\n\nfunc TestChaosVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
 		default:
 			return WorkerResult{}, nil
 		}
@@ -1481,7 +1554,535 @@ func TestTournamentHomogeneous3BuilderThinkingMixAndMaxTurns(t *testing.T) {
 	check("b2", "LOW", 0.25, DefaultTournamentBuilderMaxTurns)
 	check("b3", "MEDIUM", 0.1, DefaultTournamentBuilderMaxTurns)
 
-	if tw, ok := tasks["w-test"]; !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultWorkerMaxTurns {
-		t.Fatalf("w-test expected (LOW, %d), got ok=%v (%q, %d)", DefaultWorkerMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
+	for _, id := range []string{"w-test-spec", "w-test-chaos"} {
+		if tw, ok := tasks[id]; !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultDualTestWriterMaxTurns {
+			t.Fatalf("%s expected (LOW, %d), got ok=%v (%q, %d)", id, DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
+		}
+	}
+}
+
+func TestTournamentDualTestOracleParallelUnionAndStripping(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/dualoracle\n\ngo 1.22\n",
+		"store.go": `package dualoracle
+
+type Store struct{}
+
+func NewStore() *Store { return &Store{} }
+func (s *Store) Set(v int) {}
+func (s *Store) Get() int { return 0 }
+func (s *Store) Compute(x int) int { return 0 }
+`,
+	})
+	origSHAOut, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSHA := strings.TrimSpace(string(origSHAOut))
+
+	// Barrier proves b1, b2, w-test-spec, and w-test-chaos all execute concurrently at t=0.
+	var (
+		mu          sync.Mutex
+		started     = make(map[string]bool)
+		allStarted  = make(chan struct{})
+		closeOnce   sync.Once
+		synthPrompt string
+		tasks       = make(map[string]WorkerTask)
+	)
+	markStarted := func(id string) {
+		mu.Lock()
+		started[id] = true
+		if started["b1"] && started["b2"] && started["w-test-spec"] && started["w-test-chaos"] {
+			closeOnce.Do(func() { close(allStarted) })
+		}
+		mu.Unlock()
+	}
+
+	backend := funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		tasks[task.WorkerID] = task
+		mu.Unlock()
+
+		switch task.WorkerID {
+		case "b1", "b2", "w-test-spec", "w-test-chaos":
+			markStarted(task.WorkerID)
+			select {
+			case <-allStarted:
+			case <-time.After(5 * time.Second):
+				return WorkerResult{}, errors.New(task.WorkerID + " did not run concurrently with all Phase-1 peers at t=0")
+			case <-ctx.Done():
+				return WorkerResult{}, ctx.Err()
+			}
+		}
+
+		switch task.WorkerID {
+		case "b1":
+			// b1 passes functional spec tests (Compute works) but has a real DATA RACE in Set/Get!
+			src := `package dualoracle
+
+type Store struct{ v int }
+
+func NewStore() *Store { return &Store{} }
+func (s *Store) Set(v int) { s.v = v }
+func (s *Store) Get() int { return s.v }
+func (s *Store) Compute(x int) int { return x*2 + 1 }
+`
+			return WorkerResult{Summary: "b1 functional ok, racy store", Tokens: 80}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(src), 0o644)
+
+		case "b2":
+			// b2 is race-free under chaos concurrency tests but fails functional Compute spec!
+			src := `package dualoracle
+
+import "sync"
+
+type Store struct {
+	mu sync.Mutex
+	v  int
+}
+
+func NewStore() *Store { return &Store{} }
+func (s *Store) Set(v int) {
+	s.mu.Lock()
+	s.v = v
+	s.mu.Unlock()
+}
+func (s *Store) Get() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.v
+}
+func (s *Store) Compute(x int) int { return x }
+`
+			return WorkerResult{Summary: "b2 race-free, wrong Compute", Tokens: 80}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(src), 0o644)
+
+		case "w-test-spec":
+			src := `package dualoracle
+
+import "testing"
+
+func specAssertEq(t *testing.T, got, want int) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("got %d, want %d", got, want)
+	}
+}
+
+func TestSpec_Compute(t *testing.T) {
+	s := NewStore()
+	specAssertEq(t, s.Compute(0), 1)
+	specAssertEq(t, s.Compute(5), 11)
+}
+`
+			return WorkerResult{Summary: "spec tests", Tokens: 30}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+
+		case "w-test-chaos":
+			src := `package dualoracle
+
+import (
+	"sync"
+	"testing"
+)
+
+func chaosRunParallel(n int, fn func(i int)) {
+	start := make(chan struct{})
+	var ready, wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		ready.Add(1)
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			fn(id)
+		}(i)
+	}
+	ready.Wait()
+	close(start)
+	wg.Wait()
+}
+
+func TestChaos_ConcurrentStoreRace(t *testing.T) {
+	s := NewStore()
+	chaosRunParallel(6, func(id int) {
+		for j := 0; j < 200; j++ {
+			s.Set(id + j)
+			_ = s.Get()
+		}
+	})
+}
+`
+			return WorkerResult{Summary: "chaos tests", Tokens: 30}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
+
+		case "synth-r2":
+			mu.Lock()
+			synthPrompt = task.Prompt
+			mu.Unlock()
+			// Combine b2's mutex protection with b1's Compute formula.
+			fixed := `package dualoracle
+
+import "sync"
+
+type Store struct {
+	mu sync.Mutex
+	v  int
+}
+
+func NewStore() *Store { return &Store{} }
+func (s *Store) Set(v int) {
+	s.mu.Lock()
+	s.v = v
+	s.mu.Unlock()
+}
+func (s *Store) Get() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.v
+}
+func (s *Store) Compute(x int) int { return x*2 + 1 }
+`
+			return WorkerResult{Summary: "synthesized race-free + correct Compute", Tokens: 60}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(fixed), 0o644)
+
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:             repo,
+		Prompt:              "Implement race-free Store with Set/Get and Compute(x)=2x+1.",
+		Strategy:            StrategyTournament,
+		Workers:             2,
+		ThinkingLevel:       "MEDIUM",
+		ThinkingLevelWorker: "LOW",
+		WithSpecAuditor:     &withAudit,
+		VerifyCmd:           []string{"go", "test", "-race", "./..."},
+		Env:                 []string{"GOTOOLCHAIN=local"},
+		Backend:             backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success || res.BestWorker != "synth-r2" || res.BestScore != 1.0 {
+		t.Fatalf("expected dual-oracle tournament to converge via synth-r2, got %+v", res)
+	}
+
+	mu.Lock()
+	gotSynthPrompt := synthPrompt
+	specTask := tasks["w-test-spec"]
+	chaosTask := tasks["w-test-chaos"]
+	mu.Unlock()
+
+	if !strings.Contains(specTask.Prompt, "swarm_contract_spec_test.go") || !strings.Contains(specTask.Prompt, "specFakeClock") {
+		t.Fatalf("w-test-spec prompt missing spec filename/prefix guidance:\n%s", specTask.Prompt)
+	}
+	if !strings.Contains(chaosTask.Prompt, "swarm_contract_chaos_test.go") || !strings.Contains(chaosTask.Prompt, "chaosFakeClock") {
+		t.Fatalf("w-test-chaos prompt missing chaos filename/prefix guidance:\n%s", chaosTask.Prompt)
+	}
+	if !strings.Contains(gotSynthPrompt, "swarm_contract_spec_test.go") || !strings.Contains(gotSynthPrompt, "swarm_contract_chaos_test.go") {
+		t.Fatalf("synth-r2 prompt should reference both dual contract test files:\n%s", gotSynthPrompt)
+	}
+
+	// Both temporary contract test files MUST be stripped from final repo and diff.
+	for _, f := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go", "swarm_contract_test.go"} {
+		if _, err := os.Stat(filepath.Join(repo, f)); !os.IsNotExist(err) {
+			t.Fatalf("%s leaked into final repo (err=%v)", f, err)
+		}
+	}
+	diffOut, err := exec.Command("git", "-C", repo, "diff", origSHA, res.BaseSHA).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go"} {
+		if strings.Contains(string(diffOut), f) {
+			t.Fatalf("%s leaked into final diff:\n%s", f, string(diffOut))
+		}
+	}
+	finalSrc, err := os.ReadFile(filepath.Join(repo, "store.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(finalSrc), "sync.Mutex") || !strings.Contains(string(finalSrc), "x*2 + 1") {
+		t.Fatalf("expected final store.go to fix both race and Compute, got:\n%s", string(finalSrc))
+	}
+}
+
+func TestTournamentDualTestOracleCompileIsolation(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/isolate\n\ngo 1.22\n",
+		"calc.go": `package isolate
+
+func Add(a, b int) int { return 0 }
+func Mul(a, b int) int { return 0 }
+`,
+	})
+	bStore := board.NewMemoryStore()
+	defer bStore.Close()
+
+	var (
+		mu          sync.Mutex
+		synthPrompt string
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "b1":
+			// Passes Add, fails Mul.
+			src := "package isolate\n\nfunc Add(a, b int) int { return a + b }\nfunc Mul(a, b int) int { return 0 }\n"
+			return WorkerResult{Summary: "b1 1/2", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+		case "b2":
+			// Fails Add, passes Mul.
+			src := "package isolate\n\nfunc Add(a, b int) int { return 0 }\nfunc Mul(a, b int) int { return a * b }\n"
+			return WorkerResult{Summary: "b2 1/2", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+		case "w-test-spec":
+			src := `package isolate
+
+import "testing"
+
+func TestSpec_Add(t *testing.T) { if Add(2, 3) != 5 { t.Fatal("bad Add") } }
+func TestSpec_Mul(t *testing.T) { if Mul(2, 3) != 6 { t.Fatal("bad Mul") } }
+`
+			return WorkerResult{Summary: "valid spec tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+		case "w-test-chaos":
+			// Deliberate syntax error in chaos test file: must be isolated so spec matrix is preserved!
+			broken := "package isolate\n\nimport \"testing\"\n\nfunc TestChaos_Broken(t *testing.T) {\n\tbrokenCall(\n"
+			return WorkerResult{Summary: "broken chaos test", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(broken), 0o644)
+		case "synth-r2":
+			mu.Lock()
+			synthPrompt = task.Prompt
+			mu.Unlock()
+			// Confirm broken chaos test was NOT installed in synth-r2's worktree.
+			if _, err := os.Stat(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go")); !os.IsNotExist(err) {
+				return WorkerResult{}, errors.New("broken swarm_contract_chaos_test.go should have been dropped before synth-r2")
+			}
+			fixed := "package isolate\n\nfunc Add(a, b int) int { return a + b }\nfunc Mul(a, b int) int { return a * b }\n"
+			return WorkerResult{Summary: "fixed Add+Mul", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement Add and Mul.",
+		Strategy:        StrategyTournament,
+		Workers:         2,
+		Board:           bStore,
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "-race", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success || res.BestWorker != "synth-r2" || res.BestScore != 1.0 {
+		t.Fatalf("expected compile-isolated tournament to succeed via synth-r2, got %+v", res)
+	}
+
+	mu.Lock()
+	gotSynthPrompt := synthPrompt
+	mu.Unlock()
+	if !strings.Contains(gotSynthPrompt, "Builder b2 PASSED TestSpec_Mul") {
+		t.Fatalf("expected spec test matrix preserved with cross-pollination for TestSpec_Mul, got:\n%s", gotSynthPrompt)
+	}
+
+	entries, err := bStore.Read(context.Background(), 0, board.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundIsolation := false
+	for _, e := range entries {
+		if strings.Contains(e.Body, "tournament compile isolation") && strings.Contains(e.Body, "swarm_contract_chaos_test.go") {
+			foundIsolation = true
+			break
+		}
+	}
+	if !foundIsolation {
+		t.Fatalf("expected compile isolation finding on board, got entries: %+v", entries)
+	}
+	for _, f := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go"} {
+		if _, err := os.Stat(filepath.Join(repo, f)); !os.IsNotExist(err) {
+			t.Fatalf("%s leaked into final repo", f)
+		}
+	}
+}
+
+func TestTournamentSpecAuditorReceivesBothContractTestFiles(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/auddual\n\ngo 1.22\n",
+		"api.go": "package auddual\n\nfunc Clamp(v, lo, hi int) int { return 0 }\n",
+	})
+
+	var (
+		mu           sync.Mutex
+		reviewPrompt string
+		auditFixed   bool
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "b1", "b2":
+			src := "package auddual\n\nfunc Clamp(v, lo, hi int) int { if v < lo { return lo }; if v > hi { return hi }; return v }\n"
+			return WorkerResult{Summary: "clamp impl", Tokens: 30}, os.WriteFile(filepath.Join(task.WorkDir, "api.go"), []byte(src), 0o644)
+		case "w-test-spec":
+			src := "package auddual\n\nimport \"testing\"\n\nfunc TestSpec_ClampBounds(t *testing.T) { if Clamp(5, 0, 10) != 5 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "spec tests", Tokens: 15}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+		case "w-test-chaos":
+			src := "package auddual\n\nimport \"testing\"\n\nfunc TestChaos_ClampConcurrent(t *testing.T) { if Clamp(-1, 0, 10) != 0 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "chaos tests", Tokens: 15}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
+		case "w-review":
+			mu.Lock()
+			reviewPrompt = task.Prompt
+			mu.Unlock()
+			return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Untested requirement: Clamp when lo > hi should return lo"]}`, Tokens: 15}, nil
+		case "integrator-audit":
+			mu.Lock()
+			auditFixed = true
+			mu.Unlock()
+			src := "package auddual\n\nfunc Clamp(v, lo, hi int) int { if lo > hi { return lo }; if v < lo { return lo }; if v > hi { return hi }; return v }\n"
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "api.go"), []byte(src), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			specSrc := "package auddual\n\nimport \"testing\"\n\nfunc TestSpec_ClampBounds(t *testing.T) { if Clamp(5, 0, 10) != 5 || Clamp(5, 10, 0) != 10 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "handled lo>hi", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(specSrc), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := true
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement Clamp(v, lo, hi int) int. If lo > hi, return lo.",
+		Strategy:        StrategyTournament,
+		Workers:         2,
+		WallBudget:      180 * time.Second,
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "-race", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+
+	mu.Lock()
+	gotReview := reviewPrompt
+	gotAuditFixed := auditFixed
+	mu.Unlock()
+
+	if !gotAuditFixed {
+		t.Fatal("expected integrator-audit to run")
+	}
+	for _, want := range []string{
+		"requirement-by-requirement coverage audit",
+		"Current swarm_contract_spec_test.go:",
+		"TestSpec_ClampBounds",
+		"Current swarm_contract_chaos_test.go:",
+		"TestChaos_ClampConcurrent",
+	} {
+		if !strings.Contains(gotReview, want) {
+			t.Fatalf("w-review prompt missing %q:\n%s", want, gotReview)
+		}
+	}
+	for _, f := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go"} {
+		if _, err := os.Stat(filepath.Join(repo, f)); !os.IsNotExist(err) {
+			t.Fatalf("%s leaked into final repo", f)
+		}
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "api.go"))
+	if !strings.Contains(string(raw), "lo > hi") {
+		t.Fatalf("expected integrator-audit fix persisted in api.go, got:\n%s", string(raw))
+	}
+}
+
+func TestCollabDualTestOracle(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/cdual\n\ngo 1.22\n",
+		"a.go":   "package cdual\n\nfunc A() int { return 0 }\n",
+		"b.go":   "package cdual\n\nfunc B() int { return 0 }\n",
+	})
+
+	var (
+		mu           sync.Mutex
+		seenWorkers  = make(map[string]bool)
+		reviewPrompt string
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		seenWorkers[task.WorkerID] = true
+		mu.Unlock()
+		switch task.WorkerID {
+		case "w1":
+			return WorkerResult{Summary: "a impl", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "a.go"), []byte("package cdual\n\nfunc A() int { return 1 }\n"), 0o644)
+		case "w2":
+			return WorkerResult{Summary: "b impl", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "b.go"), []byte("package cdual\n\nfunc B() int { return 2 }\n"), 0o644)
+		case "w-test-spec":
+			src := "package cdual\n\nimport \"testing\"\n\nfunc TestSpec_AB(t *testing.T) { if A() != 1 || B() != 2 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "spec", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+		case "w-test-chaos":
+			src := "package cdual\n\nimport \"testing\"\n\nfunc TestChaos_AB(t *testing.T) { if A()+B() != 3 { t.Fatal(\"sum\") } }\n"
+			return WorkerResult{Summary: "chaos", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
+		case "w-review":
+			mu.Lock()
+			reviewPrompt = task.Prompt
+			mu.Unlock()
+			return WorkerResult{Summary: `{"verdict":"PASS","gaps":[]}`, Tokens: 10}, nil
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	cfFalse := false
+	dualTrue := true
+	auditTrue := true
+	orch, err := New(Config{
+		RepoDir:            repo,
+		Prompt:             "Implement A()=1 and B()=2.",
+		Strategy:           StrategyCollab,
+		Workers:            2,
+		ContractFirst:      &cfFalse,
+		WithDualTestOracle: &dualTrue,
+		WithSpecAuditor:    &auditTrue,
+		Subtasks: []SubtaskSpec{
+			{WorkerID: "w1", Prompt: "Implement A()=1", OwnedPaths: []string{"a.go"}},
+			{WorkerID: "w2", Prompt: "Implement B()=2", OwnedPaths: []string{"b.go"}},
+		},
+		VerifyCmd: []string{"go", "test", "-race", "./..."},
+		Env:       []string{"GOTOOLCHAIN=local"},
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected collab dual-oracle success, got %+v", res)
+	}
+	mu.Lock()
+	gotSpec := seenWorkers["w-test-spec"]
+	gotChaos := seenWorkers["w-test-chaos"]
+	gotReview := reviewPrompt
+	mu.Unlock()
+	if !gotSpec || !gotChaos {
+		t.Fatalf("expected both w-test-spec and w-test-chaos in collab dual mode, got spec=%v chaos=%v", gotSpec, gotChaos)
+	}
+	if !strings.Contains(gotReview, "TestSpec_AB") || !strings.Contains(gotReview, "TestChaos_AB") {
+		t.Fatalf("w-review prompt missing dual contract tests in collab mode:\n%s", gotReview)
+	}
+	for _, f := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go"} {
+		if _, err := os.Stat(filepath.Join(repo, f)); !os.IsNotExist(err) {
+			t.Fatalf("%s leaked into final repo", f)
+		}
 	}
 }
