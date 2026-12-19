@@ -143,7 +143,7 @@ func (o *Orchestrator) startTestWriter(
 			Model:          o.cfg.ModelWorker,
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
-			ThinkingLevel:  o.cfg.ThinkingLevel,
+			ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
 			MaxTurns:       o.maxTurnsForRole("test-writer"),
 		})
 		budget.AddResult(wres)
@@ -237,6 +237,7 @@ func (o *Orchestrator) runContractTestBarrier(
 	g *gate.Gate,
 	budget *BudgetTracker,
 	boardURL, liveBoardURL, token, contractTestContent string,
+	incomplete []incompleteSubtask,
 	merged *atomic.Int64,
 ) (bool, string) {
 	if _, err := g.CommitBaseFile(ctx, contractTestFilename, contractTestContent, "swarm(w-test): add temporary contract tests"); err != nil {
@@ -253,13 +254,15 @@ func (o *Orchestrator) runContractTestBarrier(
 	}
 	defer cleanup()
 
+	needTakeover := hasMissingOwnedFiles(incomplete)
 	vres := g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
-	if vres.Accepted {
+	if vres.Accepted && !needTakeover {
 		postBoardFinding(ctx, b, "contract tests (swarm_contract_test.go) passed under -race")
 		cleanup()
 		return true, ""
 	}
 
+	remainingIncomplete := incomplete
 	for round := 1; round <= maxContractRepairRounds; round++ {
 		if ctx.Err() != nil {
 			break
@@ -283,7 +286,7 @@ func (o *Orchestrator) runContractTestBarrier(
 		failingTests := extractFailingTests(vres.Output)
 		repoStatus := captureRepoStatus(ctx, wt, g.OrigBaseSHA(), baseSHA)
 		starterSection := FormatStarterFiles(wt)
-		prompt := buildContractRepairPrompt(o.cfg.Prompt, round, failingTests, vres.Error, vres.Output, repoStatus, starterSection)
+		prompt := buildContractRepairPrompt(o.cfg.Prompt, round, failingTests, vres.Error, vres.Output, repoStatus, starterSection, remainingIncomplete)
 
 		wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       workerID,
@@ -298,7 +301,7 @@ func (o *Orchestrator) runContractTestBarrier(
 			Model:          o.cfg.ModelWorker,
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
-			ThinkingLevel:  o.cfg.ThinkingLevel,
+			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 			MaxTurns:       o.maxTurnsForRole("integrator"),
 		})
 		budget.AddResult(wres)
@@ -342,6 +345,7 @@ func (o *Orchestrator) runContractTestBarrier(
 			continue
 		}
 		merged.Add(1)
+		remainingIncomplete = nil
 
 		vres = g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
 		if vres.Accepted {
@@ -362,11 +366,18 @@ func (o *Orchestrator) runContractTestBarrier(
 	return false, ""
 }
 
-func buildContractRepairPrompt(rootPrompt string, round int, failingTests []string, errMsg, testOutput, repoStatus, starterSection string) string {
+func buildContractRepairPrompt(rootPrompt string, round int, failingTests []string, errMsg, testOutput, repoStatus, starterSection string, incomplete []incompleteSubtask) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
-	fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves were merged and tested with `go test -race -timeout 45s ./...` against %s, which failed.\n", round, maxContractRepairRounds, contractTestFilename)
+	if incSection := formatIncompleteSubtasks(incomplete); incSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", incSection)
+	}
+	if strings.TrimSpace(errMsg) == "" && len(failingTests) == 0 && len(incomplete) > 0 {
+		fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves completed with incomplete subtasks listed above. Implement their missing files and verify with `go test -race -timeout 45s ./...` against %s.\n", round, maxContractRepairRounds, contractTestFilename)
+	} else {
+		fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves were merged and tested with `go test -race -timeout 45s ./...` against %s, which failed.\n", round, maxContractRepairRounds, contractTestFilename)
+	}
 	if len(failingTests) > 0 {
 		fmt.Fprintf(&sb, "\nFailing tests: %s\n", strings.Join(failingTests, ", "))
 	}
@@ -380,6 +391,9 @@ func buildContractRepairPrompt(rootPrompt string, round int, failingTests []stri
 		fmt.Fprintf(&sb, "\nRepository status:\n```\n%s\n```\n", repoStatus)
 	}
 	sb.WriteString("\nInstructions:\n")
+	if len(incomplete) > 0 {
+		sb.WriteString("- Write any missing files and implement the incomplete subtask contracts listed above.\n")
+	}
 	sb.WriteString("- Fix the root cause in the implementation files.\n")
 	sb.WriteString("- You may also fix a mistaken assumption in swarm_contract_test.go ONLY if the contract test itself contradicts PROMPT.md. Do NOT delete swarm_contract_test.go or weaken valid tests.\n")
 	sb.WriteString("- Run `go test -race -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")

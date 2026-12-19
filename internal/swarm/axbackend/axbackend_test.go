@@ -743,3 +743,59 @@ func TestAXBackendFastAgentLiveBoardEnvOptIn(t *testing.T) {
 		t.Fatalf("unexpected live board ExecSession env: %v", gotEnv)
 	}
 }
+
+func TestAXBackendH11ChunkTimeoutAndWorkerThinkingLevel(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"ok\",\"tokens\":20}\n"
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644)
+	b, err := New(Config{
+		AXClient:            axClient,
+		AgentClient:         agentClient,
+		Agent:               "fast",
+		ThinkingLevel:       "MEDIUM",
+		ThinkingLevelWorker: "LOW",
+		RequestTimeout:      240 * time.Second,
+		ChunkTimeout:        45 * time.Second,
+		Image:               "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		workerID string
+		role     string
+		wantTL   string
+	}{
+		{"coordinator", "coordinator", "MEDIUM"},
+		{"w1", "worker", "LOW"},
+		{"w-test", "test-writer", "LOW"},
+		{"integrator-r1", "integrator", "MEDIUM"},
+	} {
+		if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+			WorkerID: tc.workerID,
+			Role:     tc.role,
+			Prompt:   "go",
+			WorkDir:  dir,
+		}); err != nil {
+			t.Fatalf("RunWorker %s: %v", tc.workerID, err)
+		}
+	}
+
+	// Each RunWorker executes fast-agent then git-diff (indices 0, 2, 4, 6).
+	for i, want := range []string{"MEDIUM", "LOW", "LOW", "MEDIUM"} {
+		cmdStr := strings.Join(mock.execCalls[i*2].command, " ")
+		if !strings.Contains(cmdStr, "--thinking-level "+want) {
+			t.Errorf("call %d missing --thinking-level %s: %s", i, want, cmdStr)
+		}
+		if !strings.Contains(cmdStr, "--chunk-timeout 45s") {
+			t.Errorf("call %d missing --chunk-timeout 45s: %s", i, cmdStr)
+		}
+		if !strings.Contains(cmdStr, "--req-timeout 4m0s") {
+			t.Errorf("call %d missing --req-timeout 4m0s: %s", i, cmdStr)
+		}
+	}
+}

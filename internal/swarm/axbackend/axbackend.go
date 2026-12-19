@@ -65,30 +65,32 @@ const (
 
 // Config configures an AXBackend.
 type Config struct {
-	AXClient           v1alpha1.AXClient
-	AgentClient        v1alpha1.AgentServiceClient
-	Atespace           string
-	Gateway            string
-	Agent              string
-	Model              string
-	ModelCoordinator   string
-	ModelWorker        string
-	Temperature        *float64
-	ThinkingBudget     *int
-	ThinkingLevel      string
-	RequestTimeout     time.Duration
-	MaxTurns           int
-	FastAgentBin       string
-	FastPreflight      string
-	Log                io.Writer
-	Image              string
-	WorkspaceName      string
-	UseFork            bool
-	SnapshotFidelity   ateapipb.SnapshotFidelity
-	IdleGraceSeconds   int32
-	TTLSeconds         int32
-	Env                map[string]string
-	ReconnectBaseDelay time.Duration
+	AXClient            v1alpha1.AXClient
+	AgentClient         v1alpha1.AgentServiceClient
+	Atespace            string
+	Gateway             string
+	Agent               string
+	Model               string
+	ModelCoordinator    string
+	ModelWorker         string
+	Temperature         *float64
+	ThinkingBudget      *int
+	ThinkingLevel       string
+	ThinkingLevelWorker string
+	RequestTimeout      time.Duration
+	ChunkTimeout        time.Duration
+	MaxTurns            int
+	FastAgentBin        string
+	FastPreflight       string
+	Log                 io.Writer
+	Image               string
+	WorkspaceName       string
+	UseFork             bool
+	SnapshotFidelity    ateapipb.SnapshotFidelity
+	IdleGraceSeconds    int32
+	TTLSeconds          int32
+	Env                 map[string]string
+	ReconnectBaseDelay  time.Duration
 }
 
 type workerSession struct {
@@ -475,6 +477,21 @@ type tokenUsage struct {
 	thought int64
 }
 
+func (b *AXBackend) resolveThinkingLevel(task orchestrator.WorkerTask) string {
+	if tl := strings.TrimSpace(task.ThinkingLevel); tl != "" {
+		return tl
+	}
+	switch task.Role {
+	case "coordinator", "integrator", "single":
+		return strings.TrimSpace(b.cfg.ThinkingLevel)
+	default:
+		if tl := strings.TrimSpace(b.cfg.ThinkingLevelWorker); tl != "" {
+			return tl
+		}
+		return strings.TrimSpace(b.cfg.ThinkingLevel)
+	}
+}
+
 func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask) (string, tokenUsage, error) {
 	args := []string{
 		"--workdir", v1alpha1.DefaultWorkspacePath,
@@ -490,11 +507,7 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	if temp != nil {
 		args = append(args, "--temp", strconv.FormatFloat(*temp, 'f', -1, 64))
 	}
-	tl := strings.TrimSpace(task.ThinkingLevel)
-	if tl == "" {
-		tl = strings.TrimSpace(b.cfg.ThinkingLevel)
-	}
-	if tl != "" {
+	if tl := b.resolveThinkingLevel(task); tl != "" {
 		args = append(args, "--thinking-level", tl)
 	} else {
 		tb := task.ThinkingBudget
@@ -507,6 +520,9 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	}
 	if b.cfg.RequestTimeout > 0 {
 		args = append(args, "--req-timeout", b.cfg.RequestTimeout.String())
+	}
+	if b.cfg.ChunkTimeout > 0 {
+		args = append(args, "--chunk-timeout", b.cfg.ChunkTimeout.String())
 	}
 	maxTurns := task.MaxTurns
 	if maxTurns <= 0 {

@@ -160,7 +160,7 @@ func TestAgentParallelWriteRunAndDone(t *testing.T) {
 	if gotKey != "test-key" {
 		t.Errorf("x-goog-api-key = %q, want test-key", gotKey)
 	}
-	if gotPath != "/v1beta/models/gemini-2.5-pro:generateContent" {
+	if gotPath != "/v1beta/models/gemini-2.5-pro:streamGenerateContent" {
 		t.Errorf("path = %q", gotPath)
 	}
 	if gotReq.GenerationConfig == nil || gotReq.GenerationConfig.Temperature == nil || *gotReq.GenerationConfig.Temperature != 0.25 {
@@ -515,8 +515,11 @@ func TestThinkingLevelOverridesBudget(t *testing.T) {
 	if tc == nil || tc.ThinkingLevel != "LOW" || tc.ThinkingBudget != nil {
 		t.Fatalf("got ThinkingConfig=%+v, want ThinkingLevel=LOW ThinkingBudget=nil", tc)
 	}
-	if DefaultRequestTimeout != 120*time.Second {
-		t.Fatalf("DefaultRequestTimeout=%s, want 120s", DefaultRequestTimeout)
+	if DefaultRequestTimeout != 240*time.Second {
+		t.Fatalf("DefaultRequestTimeout=%s, want 240s", DefaultRequestTimeout)
+	}
+	if DefaultChunkTimeout != 45*time.Second {
+		t.Fatalf("DefaultChunkTimeout=%s, want 45s", DefaultChunkTimeout)
 	}
 }
 
@@ -1241,4 +1244,444 @@ func TestLiveBoardPollFailureIsNonFatal(t *testing.T) {
 	if err != nil || res.Summary != "survived board outage" {
 		t.Fatalf("expected non-fatal completion, got res=%+v err=%v", res, err)
 	}
+}
+
+func TestSSEStreamingMultiChunkPartsUsageFinishAndTTFT(t *testing.T) {
+	dir := t.TempDir()
+	largeContent := strings.Repeat("line\n", 20000) // ~100 KB (> 64 KB default bufio.Scanner limit)
+
+	var (
+		mu              sync.Mutex
+		reqCount        int
+		gotPath         string
+		gotAlt          string
+		turn2ModelParts []Part
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body GenerateRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		reqCount++
+		n := reqCount
+		if n == 1 {
+			gotPath = r.URL.Path
+			gotAlt = r.URL.Query().Get("alt")
+		} else if n == 2 && len(body.Contents) >= 2 {
+			turn2ModelParts = append([]Part(nil), body.Contents[1].Parts...)
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		writeChunk := func(v any) {
+			raw, err := json.Marshal(v)
+			if err != nil {
+				t.Errorf("marshal chunk: %v", err)
+				return
+			}
+			_, _ = w.Write([]byte("data: "))
+			_, _ = w.Write(raw)
+			_, _ = w.Write([]byte("\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+
+		switch n {
+		case 1:
+			// SSE keepalive comment before first token.
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(15 * time.Millisecond)
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					Content: Content{
+						Role:  "model",
+						Parts: []Part{{Text: "plan step 1; ", Thought: true}},
+					},
+				}},
+			})
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					Content: Content{
+						Role:  "model",
+						Parts: []Part{{Text: "plan step 2", Thought: true, ThoughtSignature: "sig-thought-1"}},
+					},
+				}},
+			})
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					Content: Content{
+						Role:  "model",
+						Parts: []Part{{Text: "Writing "}},
+					},
+				}},
+			})
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					Content: Content{
+						Role:  "model",
+						Parts: []Part{{Text: "large file."}},
+					},
+				}},
+			})
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					Content: Content{
+						Role: "model",
+						Parts: []Part{{
+							ThoughtSignature: "sig-fc-1",
+							FunctionCall: &FunctionCall{
+								Name: "write_files",
+								Args: mustRaw(t, map[string]any{
+									"files": []map[string]string{{"path": "big.txt", "content": largeContent}},
+								}),
+							},
+						}},
+					},
+				}},
+				UsageMetadata: &UsageMetadata{
+					PromptTokenCount:     200,
+					CandidatesTokenCount: 50,
+					TotalTokenCount:      250,
+				},
+			})
+			// Final metadata + finishReason chunk overrides intermediate usage.
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					FinishReason: "STOP",
+					Content:      Content{Role: "model"},
+				}},
+				UsageMetadata: &UsageMetadata{
+					PromptTokenCount:        200,
+					CandidatesTokenCount:    300,
+					CachedContentTokenCount: 100,
+					ThoughtsTokenCount:      40,
+					TotalTokenCount:         540,
+				},
+			})
+		case 2:
+			writeChunk(GenerateResponse{
+				Candidates: []Candidate{{
+					FinishReason: "STOP",
+					Content: Content{
+						Role: "model",
+						Parts: []Part{{
+							FunctionCall: &FunctionCall{
+								Name: "done",
+								Args: mustRaw(t, map[string]string{"summary": "streamed ok"}),
+							},
+						}},
+					},
+				}},
+				UsageMetadata: &UsageMetadata{
+					PromptTokenCount:     100,
+					CandidatesTokenCount: 10,
+					TotalTokenCount:      110,
+				},
+			})
+		default:
+			t.Errorf("unexpected request %d", n)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := NewClient(ClientConfig{
+		BaseURL:        srv.URL,
+		Model:          "gemini-3-flash-preview",
+		RetryBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	agent, err := New(Config{
+		Client:  client,
+		WorkDir: dir,
+		Log:     &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := agent.Run(context.Background(), "write big.txt")
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if gotPath != "/v1beta/models/gemini-3-flash-preview:streamGenerateContent" || gotAlt != "sse" {
+		t.Fatalf("endpoint path=%q alt=%q, want streamGenerateContent + alt=sse", gotPath, gotAlt)
+	}
+	if res.Summary != "streamed ok" || res.Turns != 2 || res.Tokens != 650 || res.CachedTokens != 100 || res.ThoughtTokens != 40 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "big.txt"))
+	if err != nil || string(data) != largeContent {
+		t.Fatalf("big.txt mismatch: len=%d want=%d err=%v", len(data), len(largeContent), err)
+	}
+
+	// Verify turn 2 echoed back merged thought+signature, merged text, and functionCall+signature cleanly.
+	if len(turn2ModelParts) != 3 {
+		t.Fatalf("turn2ModelParts len=%d, want 3: %+v", len(turn2ModelParts), turn2ModelParts)
+	}
+	if !turn2ModelParts[0].Thought || turn2ModelParts[0].Text != "plan step 1; plan step 2" || turn2ModelParts[0].ThoughtSignature != "sig-thought-1" {
+		t.Fatalf("unexpected merged thought part: %+v", turn2ModelParts[0])
+	}
+	if turn2ModelParts[1].Thought || turn2ModelParts[1].Text != "Writing large file." {
+		t.Fatalf("unexpected merged text part: %+v", turn2ModelParts[1])
+	}
+	if turn2ModelParts[2].FunctionCall == nil || turn2ModelParts[2].FunctionCall.Name != "write_files" || turn2ModelParts[2].ThoughtSignature != "sig-fc-1" {
+		t.Fatalf("unexpected functionCall part: %+v", turn2ModelParts[2])
+	}
+
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "ttft=") || !strings.Contains(logOut, "dur=") || !strings.Contains(logOut, "finish=STOP") {
+		t.Fatalf("expected ttft/dur/finish in stderr log, got:\n%s", logOut)
+	}
+}
+
+func TestSSEPerChunkIdleTimeout(t *testing.T) {
+	t.Run("slow steady chunks exceeding ChunkTimeout total succeed", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			parts := []string{"a", "b", "c", "d", "e"}
+			for i, p := range parts {
+				chunk := GenerateResponse{
+					Candidates: []Candidate{{
+						Content: Content{Role: "model", Parts: []Part{{Text: p}}},
+					}},
+				}
+				if i == len(parts)-1 {
+					chunk.Candidates[0].FinishReason = "STOP"
+				}
+				raw, _ := json.Marshal(chunk)
+				_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				if i < len(parts)-1 {
+					time.Sleep(55 * time.Millisecond)
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			Timeout:        3 * time.Second,
+			ChunkTimeout:   140 * time.Millisecond, // total ~220ms > ChunkTimeout, each gap 55ms < ChunkTimeout
+			RetryBaseDelay: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err != nil {
+			t.Fatalf("expected steady stream to succeed, got err=%v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+		if got := resp.Candidates[0].Content.Parts[0].Text; got != "abcde" {
+			t.Fatalf("merged text = %q, want abcde", got)
+		}
+		if resp.TTFT >= 140*time.Millisecond {
+			t.Fatalf("expected TTFT < 140ms, got %s", resp.TTFT)
+		}
+	})
+
+	t.Run("stalled stream exceeding ChunkTimeout gap fails and retries once", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			if n == 1 {
+				raw, _ := json.Marshal(GenerateResponse{
+					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: "partial"}}}}},
+				})
+				_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				// Stall until client cancels via idle timeout.
+				select {
+				case <-r.Context().Done():
+				case <-time.After(3 * time.Second):
+				}
+				return
+			}
+			raw, _ := json.Marshal(GenerateResponse{
+				Candidates: []Candidate{{
+					FinishReason: "STOP",
+					Content:      Content{Role: "model", Parts: []Part{{Text: "recovered"}}},
+				}},
+			})
+			_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			Timeout:        3 * time.Second,
+			ChunkTimeout:   90 * time.Millisecond,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		resp, err := client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected recovery on retry 1, got err=%v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+		if got := resp.Candidates[0].Content.Parts[0].Text; got != "recovered" {
+			t.Fatalf("text = %q, want recovered", got)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("elapsed=%s; idle timer should abort stall at ~90ms, not wait for 3s total timeout", elapsed)
+		}
+	})
+
+	t.Run("consecutive stalls abort after 1 timeout retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			Timeout:        3 * time.Second,
+			ChunkTimeout:   70 * time.Millisecond,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+			t.Fatalf("expected idle timeout error, got %v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2 (1 initial + 1 timeout retry)", attempts.Load())
+		}
+	})
+}
+
+func TestRateLimit429And503SeparateRetryBudget(t *testing.T) {
+	t.Run("defaults give 5 rate-limit retries with 2s base delay", func(t *testing.T) {
+		c, err := NewClient(ClientConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.cfg.MaxRateLimitRetries != 5 || c.cfg.RateLimitBaseDelay != 2*time.Second || c.maxTimeoutRetries != 1 {
+			t.Fatalf("unexpected retry defaults: maxRL=%d rlBase=%s maxTO=%d", c.cfg.MaxRateLimitRetries, c.cfg.RateLimitBaseDelay, c.maxTimeoutRetries)
+		}
+	})
+
+	t.Run("HTTP 429 recovers on attempt 4 with default retry budgets", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := attempts.Add(1)
+			if n <= 3 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			raw, _ := json.Marshal(GenerateResponse{
+				Candidates: []Candidate{{
+					FinishReason: "STOP",
+					Content:      Content{Role: "model", Parts: []Part{{Text: "recovered on attempt 4"}}},
+				}},
+			})
+			_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+		}))
+		t.Cleanup(srv.Close)
+
+		// Leave MaxRetries and MaxRateLimitRetries at zero (defaults: 2 transient, 5 rate-limit).
+		client, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			RetryBaseDelay: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err != nil {
+			t.Fatalf("expected 429 recovery on attempt 4, got err=%v", err)
+		}
+		if attempts.Load() != 4 {
+			t.Fatalf("attempts = %d, want 4", attempts.Load())
+		}
+		if got := resp.Candidates[0].Content.Parts[0].Text; got != "recovered on attempt 4" {
+			t.Fatalf("text = %q", got)
+		}
+	})
+
+	t.Run("HTTP 503 allows 5 retries (6 attempts) and fails on 6th consecutive 503", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"overloaded"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:        srv.URL,
+			RetryBaseDelay: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "status 503") {
+			t.Fatalf("expected 503 error, got %v", err)
+		}
+		if attempts.Load() != 6 {
+			t.Fatalf("attempts = %d, want 6 (1 initial + 5 retries)", attempts.Load())
+		}
+	})
+
+	t.Run("respects Retry-After header", func(t *testing.T) {
+		if got := computeRetryWait(2*time.Second, 7*time.Second, maxRateLimitDelay); got != 7*time.Second {
+			t.Fatalf("computeRetryWait with Retry-After=7s got %s, want 7s", got)
+		}
+		if got := computeRetryWait(2*time.Second, 120*time.Second, maxRateLimitDelay); got != maxRetryAfterDelay {
+			t.Fatalf("computeRetryWait with huge Retry-After got %s, want cap %s", got, maxRetryAfterDelay)
+		}
+	})
 }

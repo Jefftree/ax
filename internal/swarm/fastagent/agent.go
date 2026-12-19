@@ -56,7 +56,7 @@ Minimize turns and token usage:
 3. Run tests once with run_cmd (e.g. "go test -race ./...") at the repo root and fix any failures.
 4. As soon as the task is complete and verified, call done immediately with a concise summary (or the exact requested output). No fluff.`
 
-	liveBoardSystemHint = "\n5. Live swarm board is active: call swarm_share_finding when you uncover a root cause or make an interface decision affecting siblings, and heed any [LIVE SWARM BOARD UPDATES] appended to tool responses."
+	liveBoardSystemHint = "\n5. Live swarm board is active: call swarm_share_finding whenever you define an unexported helper/struct field, make an interface decision, or uncover a tricky bug/root cause affecting siblings, and heed any [LIVE SWARM BOARD UPDATES] appended to tool responses."
 )
 
 // Config configures a fastagent Agent loop.
@@ -239,7 +239,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			if logFinish == "" {
 				logFinish = "UNKNOWN"
 			}
-			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d dur=%dms tools=%s finish=%s tokens=%d\n", turn, time.Since(turnStart).Milliseconds(), toolList, logFinish, usage.TotalTokens)
+			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d ttft=%dms dur=%dms tools=%s finish=%s tokens=%d\n", turn, resp.TTFT.Milliseconds(), time.Since(turnStart).Milliseconds(), toolList, logFinish, usage.TotalTokens)
 		}
 
 		if len(calls) == 0 {

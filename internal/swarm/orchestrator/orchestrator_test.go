@@ -1286,3 +1286,223 @@ func TestLiveBoardSpeculativeVerifierMirrorsToSiblings(t *testing.T) {
 		t.Fatal("expected spec-2 to see spec-1's verifier failure finding on live board mid-run")
 	}
 }
+
+func TestSingleWaveMissingFileTakeoverAndWorkerThinkingLevel(t *testing.T) {
+	t.Run("integrator takes over failed and empty-patch subtasks and thinking levels route by role", func(t *testing.T) {
+		router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+		defer router.Close()
+		srv := httptest.NewServer(router)
+		defer srv.Close()
+
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/raft\n\ngo 1.22\n",
+		})
+
+		var (
+			mu          sync.Mutex
+			seenTasks   = make(map[string]WorkerTask)
+			coordPrompt string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			seenTasks[task.WorkerID] = task
+			if task.WorkerID == "coordinator" {
+				coordPrompt = task.Prompt
+			}
+			mu.Unlock()
+
+			switch task.WorkerID {
+			case "coordinator":
+				plan := `{
+					"shared_types": "// types.go\npackage raft\n\ntype Node struct { id int; term int }\n",
+					"tasks": [
+						{"id": "w1", "files": ["node.go"], "contract": "func NewNode(id int) *Node; func (n *Node) ID() int", "depends_on": []},
+						{"id": "w2", "files": ["vote.go"], "contract": "func (n *Node) Vote(term int) bool", "depends_on": []},
+						{"id": "w3", "files": ["snap.go"], "contract": "func (n *Node) Snapshot() []byte", "depends_on": []}
+					]
+				}`
+				return WorkerResult{Summary: plan, Tokens: 15}, nil
+			case "w1":
+				code := "package raft\n\nfunc NewNode(id int) *Node { return &Node{id: id} }\nfunc (n *Node) ID() int { return n.id }\n"
+				return WorkerResult{Summary: "implement node", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "node.go"), []byte(code), 0o644)
+			case "w2":
+				// Simulate worker failure (e.g. 429/stall); vote.go is never written.
+				return WorkerResult{Tokens: 10}, errors.New("gemini API status 429: exhausted")
+			case "w3":
+				// Simulate worker returning empty patch without writing snap.go.
+				return WorkerResult{Summary: "did nothing", Tokens: 5}, nil
+			case "w-test":
+				testSrc := `package raft
+
+import "testing"
+
+func TestAll(t *testing.T) {
+	n := NewNode(7)
+	if n.ID() != 7 {
+		t.Fatalf("ID=%d", n.ID())
+	}
+	if !n.Vote(2) {
+		t.Fatal("Vote(2) should return true")
+	}
+	if len(n.Snapshot()) == 0 {
+		t.Fatal("Snapshot should be non-empty")
+	}
+}
+`
+				return WorkerResult{Summary: "contract tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+			case "integrator-r1":
+				// Integrator takes over BOTH missing files (vote.go + snap.go) in one pass.
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "vote.go"),
+					[]byte("package raft\n\nfunc (n *Node) Vote(term int) bool { n.term = term; return term > 0 }\n"), 0o644); err != nil {
+					return WorkerResult{}, err
+				}
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "snap.go"),
+					[]byte("package raft\n\nfunc (n *Node) Snapshot() []byte { return []byte(\"ok\") }\n"), 0o644); err != nil {
+					return WorkerResult{}, err
+				}
+				return WorkerResult{Summary: "wrote missing vote.go and snap.go", Tokens: 30}, nil
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		orch, err := New(Config{
+			RepoDir:             repo,
+			Prompt:              "Implement a tiny raft package with Node, Vote, and Snapshot",
+			Strategy:            StrategyCollab,
+			Workers:             3,
+			MaxRetries:          0,
+			ThinkingLevel:       "MEDIUM",
+			ThinkingLevelWorker: "LOW",
+			LiveBoardURL:        srv.URL,
+			VerifyCmd:           []string{"go", "test", "./..."},
+			Env:                 []string{"GOTOOLCHAIN=local"},
+			Backend:             backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected integrator takeover to succeed, got %+v", res)
+		}
+
+		mu.Lock()
+		gotCoord := seenTasks["coordinator"]
+		gotW1 := seenTasks["w1"]
+		gotW2 := seenTasks["w2"]
+		gotTW := seenTasks["w-test"]
+		gotInteg := seenTasks["integrator-r1"]
+		gotCoordPrompt := coordPrompt
+		mu.Unlock()
+
+		// Verify coordinator prompt prefers single-wave parallel decomposition.
+		if !strings.Contains(gotCoordPrompt, "single parallel wave") || !strings.Contains(gotCoordPrompt, `"depends_on": []`) {
+			t.Fatalf("coordinator prompt missing single-wave guidance:\n%s", gotCoordPrompt)
+		}
+
+		// Verify --thinking-level-worker routing: coordinator & integrator = MEDIUM, workers & w-test = LOW.
+		if gotCoord.ThinkingLevel != "MEDIUM" || gotInteg.ThinkingLevel != "MEDIUM" {
+			t.Fatalf("coordinator=%q integrator=%q, want MEDIUM", gotCoord.ThinkingLevel, gotInteg.ThinkingLevel)
+		}
+		if gotW1.ThinkingLevel != "LOW" || gotW2.ThinkingLevel != "LOW" || gotTW.ThinkingLevel != "LOW" {
+			t.Fatalf("w1=%q w2=%q w-test=%q, want LOW", gotW1.ThinkingLevel, gotW2.ThinkingLevel, gotTW.ThinkingLevel)
+		}
+
+		// Verify worker prompt includes sibling contracts and live board sharing hint.
+		if !strings.Contains(gotW1.Prompt, "Sibling contracts") || !strings.Contains(gotW1.Prompt, "Vote(term int) bool") {
+			t.Fatalf("w1 prompt missing sibling contracts:\n%s", gotW1.Prompt)
+		}
+		if !strings.Contains(gotW1.Prompt, "swarm_share_finding") || !strings.Contains(gotW1.Prompt, "[LIVE SWARM BOARD UPDATES]") {
+			t.Fatalf("w1 prompt missing live board sharing hint:\n%s", gotW1.Prompt)
+		}
+
+		// Verify integrator prompt received BOTH incomplete subtasks (failed w2 + empty-patch w3) with files & contracts.
+		for _, want := range []string{"Incomplete / missing subtasks", "w2", "vote.go", "Vote(term int) bool", "w3", "snap.go", "Snapshot() []byte", "empty patch"} {
+			if !strings.Contains(gotInteg.Prompt, want) {
+				t.Fatalf("integrator-r1 prompt missing %q:\n%s", want, gotInteg.Prompt)
+			}
+		}
+
+		// Verify all files landed and temporary swarm_contract_test.go was cleaned up.
+		for _, f := range []string{"types.go", "node.go", "vote.go", "snap.go"} {
+			if _, err := os.Stat(filepath.Join(repo, f)); err != nil {
+				t.Fatalf("expected %s in final repo: %v", f, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(repo, "swarm_contract_test.go")); !os.IsNotExist(err) {
+			t.Fatalf("swarm_contract_test.go should be removed from final repo")
+		}
+	})
+
+	t.Run("wave integrator runs when a worker fails even if verify passes without test-writer", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/miss\n\ngo 1.22\n",
+			"a.go":   "package miss\n\nfunc A() int { return 0 }\n",
+		})
+
+		var (
+			mu        sync.Mutex
+			integTask WorkerTask
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "w1":
+				return WorkerResult{Summary: "update a", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "a.go"),
+					[]byte("package miss\n\nfunc A() int { return 1 }\n"), 0o644)
+			case "w2":
+				return WorkerResult{}, errors.New("worker timed out")
+			case "integrator-w0":
+				mu.Lock()
+				integTask = task
+				mu.Unlock()
+				return WorkerResult{Summary: "wrote missing b.go", Tokens: 15}, os.WriteFile(filepath.Join(task.WorkDir, "b.go"),
+					[]byte("package miss\n\nfunc B() int { return 2 }\n"), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		noContract := false
+		noTW := false
+		orch, err := New(Config{
+			RepoDir:             repo,
+			Prompt:              "Implement A and B",
+			Strategy:            StrategyCollab,
+			Workers:             2,
+			MaxRetries:          0,
+			ContractFirst:       &noContract,
+			WithTestWriter:      &noTW,
+			ThinkingLevel:       "MEDIUM",
+			ThinkingLevelWorker: "LOW",
+			VerifyCmd:           []string{"go", "build", "./..."},
+			Env:                 []string{"GOTOOLCHAIN=local"},
+			Backend:             backend,
+			Subtasks: []SubtaskSpec{
+				{WorkerID: "w1", OwnedPaths: []string{"a.go"}, Contract: "func A() int"},
+				{WorkerID: "w2", OwnedPaths: []string{"b.go"}, Contract: "func B() int"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected wave integrator takeover to succeed, got %+v", res)
+		}
+		mu.Lock()
+		got := integTask
+		mu.Unlock()
+		if got.WorkerID != "integrator-w0" || got.ThinkingLevel != "MEDIUM" {
+			t.Fatalf("expected integrator-w0 with MEDIUM thinking, got %+v", got)
+		}
+		if !strings.Contains(got.Prompt, "b.go") || !strings.Contains(got.Prompt, "func B() int") {
+			t.Fatalf("integrator-w0 prompt missing b.go contract:\n%s", got.Prompt)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "b.go")); err != nil {
+			t.Fatalf("expected b.go in repo: %v", err)
+		}
+	})
+}

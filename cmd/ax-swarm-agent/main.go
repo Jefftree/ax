@@ -70,7 +70,8 @@ func main() {
 	allowTextOnly := flag.Bool("allow-text-only", false, "allow plain-text exit without calling any tool")
 	preflight := flag.String("preflight", "", "optional shell command that must pass before done() succeeds")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall run timeout (0 = unlimited)")
-	reqTimeout := flag.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request HTTP timeout")
+	reqTimeout := flag.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total HTTP timeout")
+	chunkTimeout := flag.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout")
 	cmdTimeout := flag.Duration("cmd-timeout", 30*time.Second, "per-command execution timeout")
 	baseURL := flag.String("base-url", defaultEnv("GEMINI_BASE_URL", fastagent.DefaultBaseURL), "Gemini REST API base URL")
 	systemPrompt := flag.String("system-prompt", "", "optional system prompt override")
@@ -99,6 +100,7 @@ func main() {
 		MaxOutputTokens: *maxOutputTokens,
 		Temperature:     &t,
 		Timeout:         *reqTimeout,
+		ChunkTimeout:    *chunkTimeout,
 	})
 	if err != nil {
 		emitAndExit(fastagent.Result{Error: err.Error()}, 1)

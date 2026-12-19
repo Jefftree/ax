@@ -69,6 +69,8 @@ const parallelWaveEditRule = "Edit ONLY files in the repository root (/workspace
 
 const optimizationBenchmarkHint = "Write and run a quick benchmark matching the exact scale/GOMAXPROCS target in PROMPT.md inside run_cmd to measure your real wall-clock latency before calling done."
 
+const liveBoardWorkerPromptHint = "Live swarm board is active: call swarm_share_finding whenever you define or rename an unexported helper/struct field that sibling files reference, or discover a tricky bug or invariant, so siblings receive it automatically in [LIVE SWARM BOARD UPDATES]."
+
 var (
 	goTestRaceFlagRe = regexp.MustCompile("(?i)`?go\\s+test[^`\\n]*-race[^`\\n]*`?")
 	fixVerbRe        = regexp.MustCompile(`(?i)\b(fix|debug|resolve|eliminate|diagnose|repair)\b`)
@@ -353,8 +355,14 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 type SubtaskSpec struct {
 	WorkerID   string
 	Prompt     string
+	Contract   string
 	OwnedPaths []string
 	DependsOn  []string
+}
+
+type incompleteSubtask struct {
+	Spec   SubtaskSpec
+	Reason string
 }
 
 // Config configures an Orchestrator run.
@@ -383,6 +391,7 @@ type Config struct {
 	Temperature         *float64
 	ThinkingBudget      *int
 	ThinkingLevel       string
+	ThinkingLevelWorker string
 	Board               board.Store
 	LiveBoardURL        string
 	BoardAdminURL       string
@@ -438,6 +447,18 @@ func New(cfg Config) (*Orchestrator, error) {
 		cfg.StallMaxRepeats = 2
 	}
 	return &Orchestrator{cfg: cfg}, nil
+}
+
+func (o *Orchestrator) thinkingLevelForRole(role string) string {
+	switch role {
+	case "coordinator", "integrator", "single":
+		return strings.TrimSpace(o.cfg.ThinkingLevel)
+	default:
+		if tl := strings.TrimSpace(o.cfg.ThinkingLevelWorker); tl != "" {
+			return tl
+		}
+		return strings.TrimSpace(o.cfg.ThinkingLevel)
+	}
 }
 
 func (o *Orchestrator) maxTurnsForRole(role string) int {
@@ -596,10 +617,12 @@ func (o *Orchestrator) runCollab(
 	}
 
 	var (
-		merged    atomic.Int64
-		rejected  atomic.Int64
-		errMu     sync.Mutex
-		workerErr = make(map[string]string)
+		merged      atomic.Int64
+		rejected    atomic.Int64
+		errMu       sync.Mutex
+		workerErr   = make(map[string]string)
+		completedMu sync.Mutex
+		completed   = make(map[string]bool)
 	)
 	recordErr := func(id, msg string) {
 		msg = strings.TrimSpace(msg)
@@ -614,6 +637,28 @@ func (o *Orchestrator) runCollab(
 		errMu.Lock()
 		delete(workerErr, id)
 		errMu.Unlock()
+	}
+	markCompleted := func(id string) {
+		completedMu.Lock()
+		completed[id] = true
+		completedMu.Unlock()
+	}
+	collectIncomplete := func(specs []SubtaskSpec) []incompleteSubtask {
+		completedMu.Lock()
+		errMu.Lock()
+		defer errMu.Unlock()
+		defer completedMu.Unlock()
+		var out []incompleteSubtask
+		for _, st := range specs {
+			if completed[st.WorkerID] {
+				continue
+			}
+			out = append(out, incompleteSubtask{
+				Spec:   st,
+				Reason: workerErr[st.WorkerID],
+			})
+		}
+		return out
 	}
 
 	withTestWriter := o.useTestWriter(singleOnly)
@@ -701,7 +746,7 @@ func (o *Orchestrator) runCollab(
 					task := WorkerTask{
 						WorkerID:       spec.WorkerID,
 						Role:           workerRole,
-						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback, deferVerify),
+						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback, deferVerify, liveBoardURL != ""),
 						WorkDir:        wt,
 						BaseSHA:        baseSHA,
 						BasePatch:      basePatch,
@@ -714,7 +759,7 @@ func (o *Orchestrator) runCollab(
 						Model:          o.cfg.ModelWorker,
 						Temperature:    o.cfg.Temperature,
 						ThinkingBudget: o.cfg.ThinkingBudget,
-						ThinkingLevel:  o.cfg.ThinkingLevel,
+						ThinkingLevel:  o.thinkingLevelForRole(workerRole),
 						MaxTurns:       o.maxTurnsForRole(workerRole),
 					}
 					wres, err := o.cfg.Backend.RunWorker(ctx, task)
@@ -730,6 +775,7 @@ func (o *Orchestrator) runCollab(
 					}
 					if wres.Submitted {
 						clearErr(spec.WorkerID)
+						markCompleted(spec.WorkerID)
 						merged.Add(1)
 						waveMerged.Add(1)
 						stall.RecordProgress(spec.WorkerID)
@@ -761,6 +807,7 @@ func (o *Orchestrator) runCollab(
 					})
 					if gres.Accepted {
 						clearErr(spec.WorkerID)
+						markCompleted(spec.WorkerID)
 						merged.Add(1)
 						waveMerged.Add(1)
 						stall.RecordProgress(spec.WorkerID)
@@ -779,24 +826,34 @@ func (o *Orchestrator) runCollab(
 		wg.Wait()
 
 		isLastWave := waveIdx == len(waves)-1
-		if deferVerify && waveMerged.Load() > 0 && ctx.Err() == nil {
+		waveIncomplete := collectIncomplete(wave)
+		needMissingTakeover := !singleOnly && hasMissingOwnedFiles(waveIncomplete)
+		if (deferVerify || needMissingTakeover) && waveMerged.Load() > 0 && ctx.Err() == nil {
 			if isLastWave && twCh != nil {
-				// Defer final verification to the contract-test barrier right after the loop.
+				// Defer final verification and missing-file takeover to the contract-test barrier right after the loop.
 				lastWaveNeedsVerify = true
 				lastWaveIdx = waveIdx
 			} else if exceeded, _ := budget.Exceeded(); !exceeded {
 				vres := g.Verify(ctx)
-				if !vres.Accepted {
-					waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
-					if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, waveIdx, waveVerifyErr) {
+				if !vres.Accepted || needMissingTakeover {
+					verifyErr := ""
+					if !vres.Accepted {
+						verifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
+						waveVerifyErr = verifyErr
+					}
+					if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, waveIdx, verifyErr, waveIncomplete) {
 						merged.Add(1)
 						waveVerifyErr = ""
+						for _, inc := range waveIncomplete {
+							markCompleted(inc.Spec.WorkerID)
+						}
 					}
 				}
 			}
 		}
 	}
 
+	allIncomplete := collectIncomplete(subtasks)
 	if twCh != nil {
 		if merged.Load() == 0 || ctx.Err() != nil {
 			cancelTW()
@@ -806,7 +863,7 @@ func (o *Orchestrator) runCollab(
 			twOut := <-twCh
 			twCh = nil
 			if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
-				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, b, g, budget, boardURL, liveBoardURL, token, twOut.content, &merged)
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, b, g, budget, boardURL, liveBoardURL, token, twOut.content, allIncomplete, &merged)
 				if fallbackErr != "" {
 					waveVerifyErr = fallbackErr
 				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
@@ -819,18 +876,39 @@ func (o *Orchestrator) runCollab(
 				if twOut.err != nil {
 					postBoardFinding(ctx, b, "test-writer skipped: "+twOut.err.Error())
 				}
-				if lastWaveNeedsVerify && ctx.Err() == nil {
+				needFallbackTakeover := !singleOnly && hasMissingOwnedFiles(allIncomplete)
+				if (lastWaveNeedsVerify || needFallbackTakeover) && ctx.Err() == nil {
 					if exceeded, _ := budget.Exceeded(); !exceeded {
 						vres := g.Verify(ctx)
-						if !vres.Accepted {
-							waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
-							if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, lastWaveIdx, waveVerifyErr) {
+						if !vres.Accepted || needFallbackTakeover {
+							verifyErr := ""
+							if !vres.Accepted {
+								verifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
+								waveVerifyErr = verifyErr
+							}
+							if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, lastWaveIdx, verifyErr, allIncomplete) {
 								merged.Add(1)
 								waveVerifyErr = ""
+								for _, inc := range allIncomplete {
+									markCompleted(inc.Spec.WorkerID)
+								}
 							}
 						}
 					}
 				}
+			}
+		}
+	} else if !singleOnly && merged.Load() > 0 && hasMissingOwnedFiles(allIncomplete) && ctx.Err() == nil {
+		if exceeded, _ := budget.Exceeded(); !exceeded {
+			vres := g.Verify(ctx)
+			verifyErr := ""
+			if !vres.Accepted {
+				verifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
+				waveVerifyErr = verifyErr
+			}
+			if o.runWaveIntegrator(ctx, g, budget, boardURL, liveBoardURL, token, len(waves)-1, verifyErr, allIncomplete) {
+				merged.Add(1)
+				waveVerifyErr = ""
 			}
 		}
 	}
@@ -927,6 +1005,9 @@ func (o *Orchestrator) runSpeculative(
 			if isOpt {
 				prompt += "\n" + optimizationBenchmarkHint
 			}
+			if liveBoardURL != "" {
+				prompt += "\n" + liveBoardWorkerPromptHint
+			}
 			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
@@ -939,7 +1020,7 @@ func (o *Orchestrator) runSpeculative(
 				Model:          o.cfg.ModelWorker,
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
-				ThinkingLevel:  o.cfg.ThinkingLevel,
+				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
 				MaxTurns:       o.maxTurnsForRole("speculative"),
 			})
 			budget.AddResult(wres)
@@ -1062,7 +1143,7 @@ func (o *Orchestrator) runSpeculative(
 			Model:          o.cfg.ModelWorker,
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
-			ThinkingLevel:  o.cfg.ThinkingLevel,
+			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 			MaxTurns:       o.maxTurnsForRole("speculative"),
 		})
 		budget.AddResult(wres)
@@ -1194,7 +1275,7 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 	return sb.String()
 }
 
-func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback string, deferVerify bool) string {
+func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback string, deferVerify, withLiveBoard bool) string {
 	var sb strings.Builder
 	if spec.Prompt != "" {
 		sb.WriteString(spec.Prompt)
@@ -1206,6 +1287,9 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback st
 	} else {
 		fmt.Fprintf(&sb, "\n\n%s", InPlaceEditRule)
 	}
+	if withLiveBoard {
+		fmt.Fprintf(&sb, "\n\n%s", liveBoardWorkerPromptHint)
+	}
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n\n%s", starterSection)
 	}
@@ -1216,6 +1300,38 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback st
 		fmt.Fprintf(&sb, "\n\nPrevious submission was rejected with:\n%s\nPlease rebase mentally on the latest tree and fix.", feedback)
 	}
 	return sb.String()
+}
+
+func hasMissingOwnedFiles(items []incompleteSubtask) bool {
+	for _, it := range items {
+		if len(it.Spec.OwnedPaths) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func formatIncompleteSubtasks(items []incompleteSubtask) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("Incomplete / missing subtasks (these workers failed or returned an empty patch; you MUST implement their missing files and contracts):\n")
+	for _, it := range items {
+		files := strings.Join(it.Spec.OwnedPaths, ", ")
+		if files == "" {
+			files = "(unspecified files)"
+		}
+		fmt.Fprintf(&sb, "- %s [files: %s]", it.Spec.WorkerID, files)
+		if reason := strings.TrimSpace(it.Reason); reason != "" {
+			fmt.Fprintf(&sb, " (failure: %s)", truncateError(reason, 200))
+		}
+		sb.WriteByte('\n')
+		if c := strings.TrimSpace(it.Spec.Contract); c != "" {
+			fmt.Fprintf(&sb, "  Contract: %s\n", c)
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }
 
 const maxInlineStarterBytes = 64 * 1024
@@ -1393,6 +1509,7 @@ func (o *Orchestrator) runWaveIntegrator(
 	boardURL, liveBoardURL, token string,
 	waveIdx int,
 	verifyErr string,
+	incomplete []incompleteSubtask,
 ) bool {
 	baseSHA := g.BaseSHA()
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
@@ -1408,15 +1525,28 @@ func (o *Orchestrator) runWaveIntegrator(
 		}
 	}
 	workerID := fmt.Sprintf("integrator-w%d", waveIdx)
-	starterSection := FormatStarterFiles(o.cfg.RepoDir)
-	prompt := fmt.Sprintf(
-		"%s\n\n%s\n\nParallel wave %d patches were merged, but verification failed:\n%s\n\nFix only the integration, compile, or test failures in place.\n\n%s",
-		o.cfg.Prompt,
-		InPlaceEditRule,
-		waveIdx,
-		truncateError(verifyErr, 4096),
-		starterSection,
-	)
+	starterSection := FormatStarterFiles(wt)
+	var pb strings.Builder
+	pb.WriteString(o.cfg.Prompt)
+	fmt.Fprintf(&pb, "\n\n%s\n", InPlaceEditRule)
+	if incSection := formatIncompleteSubtasks(incomplete); incSection != "" {
+		fmt.Fprintf(&pb, "\n%s\n", incSection)
+	}
+	if strings.TrimSpace(verifyErr) != "" {
+		fmt.Fprintf(&pb, "\nParallel wave %d patches were merged, but verification failed:\n%s\n", waveIdx, truncateError(verifyErr, 4096))
+	} else {
+		fmt.Fprintf(&pb, "\nParallel wave %d completed with incomplete subtasks listed above.\n", waveIdx)
+	}
+	if len(incomplete) > 0 {
+		pb.WriteString("\nWrite any missing files/contracts from the incomplete subtasks above AND fix all integration, compile, or test failures in place.\n")
+	} else {
+		pb.WriteString("\nFix only the integration, compile, or test failures in place.\n")
+	}
+	if starterSection != "" {
+		fmt.Fprintf(&pb, "\n%s", starterSection)
+	}
+	prompt := pb.String()
+
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       workerID,
 		Role:           "integrator",
@@ -1430,7 +1560,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		Model:          o.cfg.ModelWorker,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.cfg.ThinkingLevel,
+		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
 	budget.AddResult(wres)
