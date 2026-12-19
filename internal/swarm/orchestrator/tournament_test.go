@@ -586,8 +586,8 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 			t.Errorf("%s prompt missing incremental-write instruction", id)
 		}
 	}
-	// Phase-1 builders (b1, b2, b3) and w-test use ThinkingLevelWorker (LOW) to prevent
-	// Turn-1 MAX_TOKENS stalls, while Phase-2 synth-r2 and w-review keep ThinkingLevel (MEDIUM).
+	// Phase-1 builders (b1, b2, b3), w-test, and w-review use ThinkingLevelWorker (LOW) to prevent
+	// Turn-1 MAX_TOKENS / timeout stalls, while Phase-2 synth-r2 keeps ThinkingLevel (MEDIUM).
 	check("b1", "gemini-4-neon", "LOW", 0.0)
 	check("b2", "gemini-4-neon", "LOW", 0.2)
 	check("b3", "gemini-3-flash-preview", "LOW", 0.3)
@@ -598,8 +598,8 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 	if sr, ok := tasks["synth-r2"]; !ok || sr.ThinkingLevel != "MEDIUM" {
 		t.Fatalf("synth-r2 expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, sr.ThinkingLevel)
 	}
-	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "MEDIUM" {
-		t.Fatalf("w-review expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, wr.ThinkingLevel)
+	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "LOW" {
+		t.Fatalf("w-review expected ThinkingLevel=LOW, got ok=%v tl=%q", ok, wr.ThinkingLevel)
 	}
 }
 

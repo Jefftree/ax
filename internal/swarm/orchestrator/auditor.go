@@ -118,7 +118,7 @@ func (o *Orchestrator) runSpecAudit(
 		Model:          o.modelForAuditor(),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.thinkingLevelForRole("auditor"),
+		ThinkingLevel:  o.workerThinkingLevel(),
 		MaxTurns:       o.maxTurnsForRole("auditor"),
 	})
 	cancelAudit()
