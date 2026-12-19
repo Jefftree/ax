@@ -1506,6 +1506,12 @@ func (o *Orchestrator) runSpeculative(
 			if liveBoardURL != "" {
 				prompt += "\n" + liveBoardWorkerPromptHint
 			}
+			specThinkingLevel := o.thinkingLevelForRole("speculative")
+			if isOpt {
+				if tl := strings.TrimSpace(o.cfg.ThinkingLevel); tl != "" {
+					specThinkingLevel = tl
+				}
+			}
 			wres, err := o.cfg.Backend.RunWorker(specCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
@@ -1520,7 +1526,7 @@ func (o *Orchestrator) runSpeculative(
 				FallbackModels: o.fallbackModelsFor(modelName),
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
-				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
+				ThinkingLevel:  specThinkingLevel,
 				MaxTurns:       specMaxTurns,
 			})
 			budget.AddWorkerResult(id, o.costModelHint(modelName, agentName), wres)

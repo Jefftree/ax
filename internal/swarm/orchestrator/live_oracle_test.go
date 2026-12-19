@@ -100,17 +100,18 @@ func TestChaos_F8(t *testing.T) { if F8() != 8 { t.Fatal("F8") } }
 			return WorkerResult{Summary: "chaos oracle", Tokens: 20}, nil
 
 		case "b1":
-			// Wait until BOTH live oracle artifacts appear on the board mid-Phase-1.
+			// Wait until the live spec training oracle artifact appears on the board mid-Phase-1
+			// (w-test-chaos is held out blind under H29 Split-Oracle Train/Val).
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) {
 				entries, _ := memBoard.Read(context.Background(), 0, board.Filter{Kind: board.KindArtifact})
 				found := 0
 				for _, e := range entries {
-					if e.Metadata["oracle_file"] == contractSpecTestFilename || e.Metadata["oracle_file"] == contractChaosTestFilename {
+					if e.Metadata["oracle_file"] == contractSpecTestFilename {
 						found++
 					}
 				}
-				if found == 2 {
+				if found == 1 {
 					seenBoardCount.Store(int32(found))
 					break
 				}
@@ -210,18 +211,17 @@ func F8() int { return 8 }
 	if res.CancelledSiblings != 2 {
 		t.Fatalf("CancelledSiblings = %d, want 2", res.CancelledSiblings)
 	}
-	if seenBoardCount.Load() != 2 {
-		t.Fatalf("expected b1 to observe both live oracle artifacts mid-Phase-1, saw %d", seenBoardCount.Load())
+	if seenBoardCount.Load() != 1 {
+		t.Fatalf("expected b1 to observe 1 live spec oracle artifact mid-Phase-1, saw %d", seenBoardCount.Load())
 	}
 
-	// Verify both KindArtifact entries on the board have exact oracle_file and oracle_sha256 metadata.
+	// Verify Split-Oracle Train/Val invariant: ONLY w-test-spec is published as a
+	// live KindArtifact with oracle_file + oracle_sha256 metadata, while w-test-chaos
+	// is kept blind during Phase 1 (logged only as a non-artifact KindFinding with
+	// no oracle_file metadata).
 	artifacts, err := memBoard.Read(context.Background(), 0, board.Filter{Kind: board.KindArtifact})
 	if err != nil {
 		t.Fatal(err)
-	}
-	wantSHAs := map[string]string{
-		contractSpecTestFilename:  sha256HexString(specSrc),
-		contractChaosTestFilename: sha256HexString(chaosSrc),
 	}
 	gotArtifacts := make(map[string]board.Entry)
 	for _, a := range artifacts {
@@ -229,17 +229,34 @@ func F8() int { return 8 }
 			gotArtifacts[f] = a
 		}
 	}
-	if len(gotArtifacts) != 2 {
-		t.Fatalf("expected 2 live oracle KindArtifact entries on board, got %d", len(gotArtifacts))
+	if len(gotArtifacts) != 1 {
+		t.Fatalf("expected exactly 1 live oracle KindArtifact (w-test-spec) on board, got %d: %+v", len(gotArtifacts), gotArtifacts)
 	}
-	for fname, wantSHA := range wantSHAs {
-		entry, ok := gotArtifacts[fname]
-		if !ok {
-			t.Fatalf("missing oracle artifact for %s", fname)
+	specEntry, ok := gotArtifacts[contractSpecTestFilename]
+	if !ok {
+		t.Fatalf("missing oracle artifact for %s", contractSpecTestFilename)
+	}
+	if specEntry.Metadata["oracle_sha256"] != sha256HexString(specSrc) {
+		t.Fatalf("%s oracle_sha256 = %q, want %q", contractSpecTestFilename, specEntry.Metadata["oracle_sha256"], sha256HexString(specSrc))
+	}
+	if _, leakedChaos := gotArtifacts[contractChaosTestFilename]; leakedChaos {
+		t.Fatalf("held-out blind oracle %s must NOT be published as a live KindArtifact", contractChaosTestFilename)
+	}
+	findings, err := memBoard.Read(context.Background(), 0, board.Filter{Kind: board.KindFinding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawHeldOutLog := false
+	for _, f := range findings {
+		if strings.Contains(f.Body, "held-out chaos oracle validated") && strings.Contains(f.Body, contractChaosTestFilename) {
+			if f.Metadata["oracle_file"] != "" {
+				t.Fatalf("held-out chaos finding must not carry oracle_file metadata: %+v", f)
+			}
+			sawHeldOutLog = true
 		}
-		if entry.Metadata["oracle_sha256"] != wantSHA {
-			t.Fatalf("%s oracle_sha256 = %q, want %q", fname, entry.Metadata["oracle_sha256"], wantSHA)
-		}
+	}
+	if !sawHeldOutLog {
+		t.Fatalf("expected held-out blind chaos validation KindFinding on board")
 	}
 
 	mu.Lock()
