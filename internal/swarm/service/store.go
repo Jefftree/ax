@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,14 @@ type SwarmRecord struct {
 	Diff  string
 }
 
+// BoardSummaryCounts holds lightweight per-swarm board aggregates without
+// fetching full entry bodies.
+type BoardSummaryCounts struct {
+	EntryCount       int
+	OracleInjections int
+	ActiveClaimCount int
+}
+
 // SwarmStore persists server-managed swarms and their ordered event logs.
 type SwarmStore interface {
 	CreateSwarm(ctx context.Context, swarm *v1alpha1.Swarm) error
@@ -65,6 +74,7 @@ type SwarmStore interface {
 	ListEvents(ctx context.Context, atespace, swarmID string, sinceSeq int64) ([]*v1alpha1.SwarmEvent, error)
 	SaveBoard(ctx context.Context, atespace, swarmID string, entries []board.Entry, claims []board.Claim) error
 	GetBoard(ctx context.Context, atespace, swarmID string, sinceSeq int64, filter board.Filter) ([]board.Entry, []board.Claim, error)
+	CountBoardSummaryBySwarm(ctx context.Context, atespace string, swarmIDs []string) (map[string]BoardSummaryCounts, error)
 }
 
 type swarmKey struct {
@@ -362,6 +372,38 @@ func (s *MemorySwarmStore) GetBoard(_ context.Context, atespace, swarmID string,
 	}
 	sort.Slice(outClaims, func(i, j int) bool { return outClaims[i].Path < outClaims[j].Path })
 	return outEntries, outClaims, nil
+}
+
+func (s *MemorySwarmStore) CountBoardSummaryBySwarm(_ context.Context, atespace string, swarmIDs []string) (map[string]BoardSummaryCounts, error) {
+	out := make(map[string]BoardSummaryCounts, len(swarmIDs))
+	if len(swarmIDs) == 0 {
+		return out, nil
+	}
+	space := defaultAtespace(atespace)
+	now := time.Now().UTC()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, id := range swarmIDs {
+		entry, ok := s.entries[swarmKey{atespace: space, id: id}]
+		if !ok {
+			continue
+		}
+		var c BoardSummaryCounts
+		c.EntryCount = len(entry.boardEntries)
+		for _, e := range entry.boardEntries {
+			if e.Kind == board.KindArtifact && strings.TrimSpace(e.Metadata["oracle_file"]) != "" {
+				c.OracleInjections++
+			}
+		}
+		for _, cl := range entry.boardClaims {
+			if cl.ExpiresAt.After(now) {
+				c.ActiveClaimCount++
+			}
+		}
+		out[id] = c
+	}
+	return out, nil
 }
 
 // PostgresSwarmStore persists swarms and their event logs in PostgreSQL using
@@ -720,4 +762,72 @@ func (s *PostgresSwarmStore) GetBoard(ctx context.Context, atespace, swarmID str
 		return nil, nil, fmt.Errorf("listing board claims for %s: %w", swarmID, err)
 	}
 	return entries, claims, nil
+}
+
+func (s *PostgresSwarmStore) CountBoardSummaryBySwarm(ctx context.Context, _ string, swarmIDs []string) (map[string]BoardSummaryCounts, error) {
+	out := make(map[string]BoardSummaryCounts, len(swarmIDs))
+	if len(swarmIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT
+			swarm_id,
+			COUNT(*)::int,
+			COUNT(*) FILTER (
+				WHERE kind = 'artifact'
+				  AND NULLIF(btrim(COALESCE(metadata->>'oracle_file', '')), '') IS NOT NULL
+			)::int
+		FROM swarm_board_entries
+		WHERE swarm_id = ANY($1)
+		GROUP BY swarm_id
+	`, swarmIDs)
+	if err != nil {
+		return nil, fmt.Errorf("counting board entries by swarm: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id      string
+			entries int
+			oracles int
+		)
+		if err := rows.Scan(&id, &entries, &oracles); err != nil {
+			return nil, fmt.Errorf("scanning board entry counts: %w", err)
+		}
+		c := out[id]
+		c.EntryCount = entries
+		c.OracleInjections = oracles
+		out[id] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating board entry counts: %w", err)
+	}
+
+	claimRows, err := s.pool.Query(ctx, `
+		SELECT swarm_id, COUNT(*)::int
+		FROM swarm_board_claims
+		WHERE swarm_id = ANY($1) AND expires_at > now()
+		GROUP BY swarm_id
+	`, swarmIDs)
+	if err != nil {
+		return nil, fmt.Errorf("counting board claims by swarm: %w", err)
+	}
+	defer claimRows.Close()
+	for claimRows.Next() {
+		var (
+			id     string
+			claims int
+		)
+		if err := claimRows.Scan(&id, &claims); err != nil {
+			return nil, fmt.Errorf("scanning board claim counts: %w", err)
+		}
+		c := out[id]
+		c.ActiveClaimCount = claims
+		out[id] = c
+	}
+	if err := claimRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating board claim counts: %w", err)
+	}
+	return out, nil
 }

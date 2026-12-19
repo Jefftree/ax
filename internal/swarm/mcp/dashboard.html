@@ -412,6 +412,11 @@ limitations under the License.
   let swarms = [];
   let selectedId = "";
   let selectedBoard = null;
+  let lastLoadedBoardId = "";
+  let lastLoadedBoardTerminal = false;
+  let lastDetailFingerprint = "";
+  let lastDetailSwarmId = "";
+  let lastListFingerprint = "";
   let stateFilter = "all";
   let catFilter = "all";
   let searchQuery = "";
@@ -435,6 +440,10 @@ limitations under the License.
     const d = new Date(iso);
     if (isNaN(d.getTime())) return iso;
     return d.toLocaleTimeString([], { hour12: false });
+  }
+  function isTerminalState(st) {
+    const s = String(st || "").toLowerCase();
+    return s === "succeeded" || s === "failed" || s === "cancelled" || s === "archived";
   }
   function stateClass(st) {
     const s = String(st || "").toLowerCase();
@@ -474,7 +483,7 @@ limitations under the License.
     return await resp.json();
   }
 
-  async function refreshAll() {
+  async function refreshAll(forceBoard) {
     try {
       const data = await fetchJSON("/v1/ui/swarms");
       swarms = Array.isArray(data.swarms) ? data.swarms : [];
@@ -492,7 +501,16 @@ limitations under the License.
       }
       renderSwarmList();
       if (selectedId) {
-        await refreshSelectedBoard();
+        const sw = swarms.find((x) => x.id === selectedId);
+        const alreadyFinal = !forceBoard &&
+          selectedId === lastLoadedBoardId &&
+          lastLoadedBoardTerminal &&
+          sw && isTerminalState(sw.state);
+        if (alreadyFinal) {
+          renderDetail();
+        } else {
+          await refreshSelectedBoard();
+        }
       } else {
         renderDetail();
       }
@@ -503,10 +521,19 @@ limitations under the License.
 
   async function refreshSelectedBoard() {
     if (!selectedId) return;
+    const targetId = selectedId;
+    const sw = swarms.find((x) => x.id === targetId);
     try {
-      selectedBoard = await fetchJSON("/v1/ui/swarms/" + encodeURIComponent(selectedId) + "/board");
+      const board = await fetchJSON("/v1/ui/swarms/" + encodeURIComponent(targetId) + "/board");
+      if (selectedId !== targetId) return;
+      selectedBoard = board;
+      lastLoadedBoardId = targetId;
+      lastLoadedBoardTerminal = Boolean(sw && isTerminalState(sw.state));
     } catch (err) {
+      if (selectedId !== targetId) return;
       selectedBoard = { error: err.message, entries: [], claims: [] };
+      lastLoadedBoardId = targetId;
+      lastLoadedBoardTerminal = false;
     }
     renderDetail();
   }
@@ -526,10 +553,29 @@ limitations under the License.
     });
   }
 
+  function listFingerprint(items) {
+    return selectedId + "::" + items.map((s) => [
+      s.id,
+      s.state || "",
+      s.strategy || "",
+      s.mode || "",
+      s.workers || 0,
+      s.tokens || 0,
+      Number(s.estimated_cost_usd || 0).toFixed(6),
+      s.board_entry_count || 0,
+      s.oracle_injections || 0,
+      s.escalated ? (s.escalation_improved ? 2 : 1) : 0,
+    ].join(",")).join(";");
+  }
+
   function renderSwarmList() {
     const list = el("swarm-list");
     const items = filteredSwarms();
     el("swarm-count").textContent = String(items.length);
+    const fp = listFingerprint(items);
+    if (fp === lastListFingerprint) return;
+    lastListFingerprint = fp;
+    const prevScroll = list.scrollTop;
     list.textContent = "";
     if (items.length === 0) {
       list.appendChild(mk("div", "empty", "No swarms match the current filter."));
@@ -538,7 +584,11 @@ limitations under the License.
     for (const s of items) {
       const card = mk("div", "swarm-card" + (s.id === selectedId ? " selected" : ""));
       card.addEventListener("click", () => {
+        if (selectedId === s.id) return;
         selectedId = s.id;
+        lastLoadedBoardId = "";
+        lastLoadedBoardTerminal = false;
+        lastDetailFingerprint = "";
         renderSwarmList();
         refreshSelectedBoard();
       });
@@ -554,6 +604,9 @@ limitations under the License.
       const meta = mk("div", "swarm-meta");
       const strat = s.strategy || s.mode || "board";
       meta.appendChild(mk("span", "", strat));
+      if (s.workers > 0) {
+        meta.appendChild(mk("span", "", fmtInt(s.workers) + "w"));
+      }
       meta.appendChild(mk("span", "", fmtInt(s.tokens) + " tok"));
       meta.appendChild(mk("span", "", fmtUSD(s.estimated_cost_usd)));
       meta.appendChild(mk("span", "", fmtInt(s.board_entry_count) + " entries"));
@@ -566,12 +619,58 @@ limitations under the License.
       card.appendChild(meta);
       list.appendChild(card);
     }
+    list.scrollTop = prevScroll;
+  }
+
+  function detailFingerprint(sw, board) {
+    if (!sw) return "none";
+    const entries = (board && Array.isArray(board.entries)) ? board.entries : [];
+    const claims = (board && Array.isArray(board.claims)) ? board.claims : [];
+    const lastSeq = entries.length > 0 ? entries[entries.length - 1].seq : 0;
+    const boardErr = (board && board.error) ? String(board.error) : "";
+    return [
+      sw.id,
+      sw.state || "",
+      sw.strategy || "",
+      sw.mode || "",
+      sw.workers || 0,
+      sw.tokens || 0,
+      sw.non_cached_tokens || 0,
+      Number(sw.estimated_cost_usd || 0).toFixed(6),
+      sw.best_worker || "",
+      Number(sw.best_score || 0).toFixed(4),
+      sw.merged || 0,
+      sw.rejected || 0,
+      sw.board_entry_count || 0,
+      sw.oracle_injections || 0,
+      sw.error || "",
+      entries.length,
+      lastSeq,
+      claims.length,
+      boardErr,
+      catFilter,
+    ].join("|");
   }
 
   function renderDetail() {
     const body = el("detail-body");
-    body.textContent = "";
     const sw = swarms.find((x) => x.id === selectedId);
+    const fp = detailFingerprint(sw, selectedBoard);
+    if (fp === lastDetailFingerprint) {
+      return;
+    }
+    const openDetails = new Set();
+    const sameSwarm = sw && sw.id === lastDetailSwarmId;
+    const prevScrollTop = sameSwarm ? body.scrollTop : 0;
+    if (sameSwarm) {
+      body.querySelectorAll("details[data-entry-key]").forEach((d) => {
+        if (d.open) openDetails.add(d.getAttribute("data-entry-key"));
+      });
+    }
+    lastDetailFingerprint = fp;
+    lastDetailSwarmId = sw ? sw.id : "";
+
+    body.textContent = "";
     if (!sw) {
       el("detail-title").textContent = "Board Timeline";
       el("detail-badge").textContent = "Select a swarm";
@@ -594,7 +693,7 @@ limitations under the License.
       box.appendChild(mk("div", "v", v));
       grid.appendChild(box);
     };
-    addMetric("Strategy / Mode", (sw.strategy || "-") + " / " + (sw.mode || "-"));
+    addMetric("Strategy / Mode", (sw.strategy || "-") + " / " + (sw.mode || "-") + (sw.workers > 0 ? " (" + fmtInt(sw.workers) + "w)" : ""));
     addMetric("Tokens (Non-Cached)", fmtInt(sw.tokens) + " (" + fmtInt(sw.non_cached_tokens) + ")");
     addMetric("Est. Cost / Budget", fmtUSD(sw.estimated_cost_usd) + (sw.budget_usd > 0 ? " / " + fmtUSD(sw.budget_usd) : ""));
     addMetric("Best Worker / Score", (sw.best_worker || "-") + (sw.best_score ? " (" + Number(sw.best_score).toFixed(2) + ")" : ""));
@@ -642,6 +741,11 @@ limitations under the License.
       const text = String(e.body || "");
       if (e.category === "oracle" || text.length > 480) {
         const det = document.createElement("details");
+        const entryKey = sw.id + ":" + e.seq;
+        det.setAttribute("data-entry-key", entryKey);
+        if (openDetails.has(entryKey)) {
+          det.open = true;
+        }
         const fileLabel = (e.metadata && e.metadata.oracle_file) ? e.metadata.oracle_file + " (" + text.length + " chars)" : "Expand payload (" + text.length + " chars)";
         det.appendChild(mk("summary", "", fileLabel));
         det.appendChild(mk("pre", "entry-body", text + (e.body_truncated ? "\n... (truncated)" : "")));
@@ -662,6 +766,9 @@ limitations under the License.
       tl.appendChild(card);
     }
     body.appendChild(tl);
+    if (sameSwarm) {
+      body.scrollTop = prevScrollTop;
+    }
   }
 
   function schedulePoll() {
@@ -677,15 +784,15 @@ limitations under the License.
     el("toggle-poll").classList.toggle("active", autoPoll);
     schedulePoll();
   });
-  el("refresh-now").addEventListener("click", refreshAll);
+  el("refresh-now").addEventListener("click", () => refreshAll(true));
   el("apply-token").addEventListener("click", () => {
     adminToken = el("admin-token").value.trim();
-    refreshAll();
+    refreshAll(true);
   });
   el("admin-token").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       adminToken = el("admin-token").value.trim();
-      refreshAll();
+      refreshAll(true);
     }
   });
   el("swarm-search").addEventListener("input", (ev) => {

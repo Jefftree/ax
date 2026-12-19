@@ -48,6 +48,7 @@ const (
 	defaultReconnectBaseDelay     = 200 * time.Millisecond
 	maxReconnectDelay             = 5 * time.Second
 	defaultSessionTTLSeconds      = 600
+	sessionTTLBufferSeconds       = 120
 	maxWorkerStderrBytes          = 16 * 1024
 	defaultWorkerFastMaxTurns     = 25
 	defaultBuilderFastMaxTurns    = 32
@@ -101,6 +102,7 @@ type Config struct {
 	SnapshotFidelity    ateapipb.SnapshotFidelity
 	IdleGraceSeconds    int32
 	TTLSeconds          int32
+	MaxWallClock        time.Duration
 	Env                 map[string]string
 	ReconnectBaseDelay  time.Duration
 }
@@ -162,6 +164,23 @@ type AXBackend struct {
 	logMu sync.Mutex
 }
 
+// ComputeSessionTTLSeconds returns a session TTL covering maxWall plus a
+// teardown buffer, floored at defaultSessionTTLSeconds (600s).
+func ComputeSessionTTLSeconds(maxWall time.Duration) int32 {
+	if maxWall <= 0 {
+		return defaultSessionTTLSeconds
+	}
+	secs := int64(maxWall.Seconds()) + sessionTTLBufferSeconds
+	if secs < defaultSessionTTLSeconds {
+		return defaultSessionTTLSeconds
+	}
+	const maxInt32 = int64(^uint32(0) >> 1)
+	if secs > maxInt32 {
+		return int32(maxInt32)
+	}
+	return int32(secs)
+}
+
 // New constructs an AXBackend with defaults applied.
 func New(cfg Config) (*AXBackend, error) {
 	if cfg.AXClient == nil {
@@ -182,8 +201,8 @@ func New(cfg Config) (*AXBackend, error) {
 	if cfg.ReconnectBaseDelay <= 0 {
 		cfg.ReconnectBaseDelay = defaultReconnectBaseDelay
 	}
-	if cfg.TTLSeconds == 0 {
-		cfg.TTLSeconds = defaultSessionTTLSeconds
+	if cfg.TTLSeconds <= 0 {
+		cfg.TTLSeconds = ComputeSessionTTLSeconds(cfg.MaxWallClock)
 	}
 	return &AXBackend{
 		cfg:          cfg,
@@ -596,7 +615,7 @@ func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName, agentName, mo
 	}
 	b.mu.Unlock()
 
-	req := b.newCreateSessionRequest(wsName, agentName, modelName, map[string]string{
+	req := b.newCreateSessionRequest(ctx, wsName, agentName, modelName, map[string]string{
 		"ax-swarm/role":      "base",
 		"ax-swarm/run":       b.runID,
 		"ax-swarm/workspace": wsName,
@@ -657,7 +676,7 @@ func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, w
 			Labels:          labels,
 		})
 	} else {
-		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(wsName, agentName, modelName, labels))
+		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(ctx, wsName, agentName, modelName, labels))
 	}
 	if err != nil {
 		return nil, err
@@ -700,7 +719,7 @@ func (b *AXBackend) replaceCrashedSession(
 		"ax-swarm/worker": workerID,
 		"ax-swarm/agent":  agentName,
 	}
-	sess, err := b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequestWithEnv(wsName, agentName, modelName, labels, extraEnv))
+	sess, err := b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequestWithEnv(ctx, wsName, agentName, modelName, labels, extraEnv))
 	if err != nil {
 		return nil, err
 	}
@@ -1071,11 +1090,26 @@ func (b *AXBackend) forwardWorkerStderr(workerID string, stderr []byte) {
 	}
 }
 
-func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
-	return b.newCreateSessionRequestWithEnv(wsName, agentName, modelName, labels, nil)
+func (b *AXBackend) newCreateSessionRequest(ctx context.Context, wsName, agentName, modelName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
+	return b.newCreateSessionRequestWithEnv(ctx, wsName, agentName, modelName, labels, nil)
 }
 
-func (b *AXBackend) newCreateSessionRequestWithEnv(wsName, agentName, modelName string, labels, extraEnv map[string]string) *v1alpha1.CreateSessionRequest {
+func (b *AXBackend) effectiveSessionTTL(ctx context.Context) int32 {
+	ttl := b.cfg.TTLSeconds
+	if ttl <= 0 {
+		ttl = defaultSessionTTLSeconds
+	}
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			if ctxTTL := ComputeSessionTTLSeconds(time.Until(deadline)); ctxTTL > ttl {
+				ttl = ctxTTL
+			}
+		}
+	}
+	return ttl
+}
+
+func (b *AXBackend) newCreateSessionRequestWithEnv(ctx context.Context, wsName, agentName, modelName string, labels, extraEnv map[string]string) *v1alpha1.CreateSessionRequest {
 	idle := b.cfg.IdleGraceSeconds
 	sessionAgent := strings.ToLower(strings.TrimSpace(agentName))
 	if sessionAgent == "" {
@@ -1097,8 +1131,8 @@ func (b *AXBackend) newCreateSessionRequestWithEnv(wsName, agentName, modelName 
 		SnapshotFidelity:   b.cfg.SnapshotFidelity,
 		Debug:              true,
 	}
-	if b.cfg.TTLSeconds > 0 {
-		req.TtlSeconds = b.cfg.TTLSeconds
+	if ttl := b.effectiveSessionTTL(ctx); ttl > 0 {
+		req.TtlSeconds = ttl
 	}
 	if b.cfg.Gateway != "" {
 		req.Gateway = &v1alpha1.GatewayRef{Name: b.cfg.Gateway}

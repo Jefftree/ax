@@ -18,8 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/fastagent"
@@ -32,8 +35,10 @@ import (
 )
 
 const (
-	inProcBufSize     = 4 * 1024 * 1024
-	inProcMaxMsgBytes = 32 * 1024 * 1024
+	inProcBufSize            = 4 * 1024 * 1024
+	inProcMaxMsgBytes        = 32 * 1024 * 1024
+	maxMilestoneLogEvents    = 64
+	maxMilestoneMessageBytes = 512
 )
 
 // InProcClients holds zero-hop in-memory gRPC clients wired directly to
@@ -122,12 +127,21 @@ func (c *InProcClients) Close() error {
 }
 
 // InProcBackendDefaults supplies server-level fallback settings when a
-// CreateSwarmRequest leaves image or fidelity unset.
+// CreateSwarmRequest leaves image, agent, model, gateway, or fidelity unset.
 type InProcBackendDefaults struct {
 	Image            string
 	FastImage        string
+	Agent            string
+	Model            string
+	AuditorModel     string
+	EscalationModel  string
+	Gateway          string
 	SnapshotFidelity ateapipb.SnapshotFidelity
 	IdleGraceSeconds int32
+	DefaultTimeout   time.Duration
+	// LogFactory optionally returns a per-swarm io.Writer wired into
+	// axbackend.Config.Log (for example to surface milestone lines as SwarmEvents).
+	LogFactory func(atespace, swarmID string) io.Writer
 }
 
 // BackendFactory constructs the WorkerBackend and optional cleanup callback
@@ -137,7 +151,7 @@ type BackendFactory func(ctx context.Context, swarmID string, req *v1alpha1.Crea
 // NewInProcBackendFactory returns a BackendFactory that creates an
 // axbackend.AXBackend talking to ax-server in-process via clients.
 func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefaults) BackendFactory {
-	return func(_ context.Context, _ string, req *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+	return func(_ context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
 		if clients == nil || clients.AXClient == nil || clients.AgentClient == nil {
 			return nil, nil, errors.New("in-process AXClient and AgentClient are required")
 		}
@@ -153,13 +167,18 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 			fidelity = ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
 		}
 
-		agentName := strings.ToLower(strings.TrimSpace(req.GetAgent()))
-		if agentName == "" {
-			agentName = "agy"
-		}
+		agentName := firstNonEmpty(
+			strings.ToLower(strings.TrimSpace(req.GetAgent())),
+			strings.ToLower(strings.TrimSpace(defaults.Agent)),
+			DefaultSwarmAgent,
+		)
+		escalationModel := firstNonEmpty(
+			strings.TrimSpace(req.GetEscalationModel()),
+			strings.TrimSpace(defaults.EscalationModel),
+		)
 		image := strings.TrimSpace(req.GetImage())
 		if image == "" {
-			if allSwarmAgentsFast(req, agentName) && defaults.FastImage != "" {
+			if allSwarmAgentsFastWithEscalation(req, agentName, escalationModel) && defaults.FastImage != "" {
 				image = defaults.FastImage
 			} else {
 				image = defaults.Image
@@ -167,10 +186,12 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 		}
 
 		useFork := true
+		mode := strings.ToLower(strings.TrimSpace(req.GetMode()))
 		if req.Fork != nil {
 			useFork = req.GetFork()
+		} else if (mode == "smart" || mode == "auto") && req.GetWorkers() == 1 {
+			useFork = false
 		}
-		mode := strings.ToLower(strings.TrimSpace(req.GetMode()))
 		if mode == "single" {
 			useFork = false
 		}
@@ -186,18 +207,19 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 			tbPtr = &v
 		}
 
-		coordModel := strings.TrimSpace(req.GetModelCoordinator())
-		if coordModel == "" {
-			coordModel = strings.TrimSpace(req.GetModel())
-		}
-		workerModel := strings.TrimSpace(req.GetModelWorker())
-		if workerModel == "" {
-			workerModel = strings.TrimSpace(req.GetModel())
-		}
+		defaultModel := firstNonEmpty(
+			strings.TrimSpace(req.GetModel()),
+			strings.TrimSpace(defaults.Model),
+			DefaultSwarmModel,
+		)
+		coordModel := firstNonEmpty(strings.TrimSpace(req.GetModelCoordinator()), defaultModel)
+		workerModel := firstNonEmpty(strings.TrimSpace(req.GetModelWorker()), defaultModel)
+		auditorModel := firstNonEmpty(strings.TrimSpace(req.GetModelAuditor()), strings.TrimSpace(defaults.AuditorModel))
+		gateway := firstNonEmpty(strings.TrimSpace(req.GetGateway()), strings.TrimSpace(defaults.Gateway))
 
 		var extraEnv map[string]string
-		if req.GetModel() != "" && agentName == "agy" {
-			extraEnv = map[string]string{"AGY_MODEL": req.GetModel()}
+		if defaultModel != "" && agentName == "agy" {
+			extraEnv = map[string]string{"AGY_MODEL": defaultModel}
 		}
 
 		idleGrace := defaults.IdleGraceSeconds
@@ -205,17 +227,30 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 			idleGrace = 60
 		}
 
+		defTimeout := defaults.DefaultTimeout
+		if defTimeout <= 0 {
+			defTimeout = defaultSwarmTimeout
+		}
+		maxWall := resolveRequestMaxWall(req, defTimeout)
+		ttlSeconds := axbackend.ComputeSessionTTLSeconds(maxWall)
+
+		atespace := defaultAtespace(req.GetAtespace())
+		var logWriter io.Writer
+		if defaults.LogFactory != nil && swarmID != "" {
+			logWriter = defaults.LogFactory(atespace, swarmID)
+		}
+
 		axb, err := axbackend.New(axbackend.Config{
 			AXClient:            clients.AXClient,
 			AgentClient:         clients.AgentClient,
-			Atespace:            defaultAtespace(req.GetAtespace()),
-			Gateway:             strings.TrimSpace(req.GetGateway()),
+			Atespace:            atespace,
+			Gateway:             gateway,
 			Agent:               agentName,
-			Model:               strings.TrimSpace(req.GetModel()),
+			Model:               defaultModel,
 			ModelCoordinator:    coordModel,
 			ModelWorker:         workerModel,
 			ModelIntegrator:     strings.TrimSpace(req.GetModelIntegrator()),
-			ModelAuditor:        strings.TrimSpace(req.GetModelAuditor()),
+			ModelAuditor:        auditorModel,
 			Temperature:         tempPtr,
 			ThinkingBudget:      tbPtr,
 			ThinkingLevel:       strings.TrimSpace(req.GetThinkingLevel()),
@@ -223,11 +258,14 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 			RequestTimeout:      fastagent.DefaultRequestTimeout,
 			ChunkTimeout:        fastagent.DefaultChunkTimeout,
 			MaxTurns:            int(req.GetMaxTurns()),
+			Log:                 logWriter,
 			Image:               image,
 			WorkspaceName:       strings.TrimSpace(req.GetWorkspaceName()),
 			UseFork:             useFork,
 			SnapshotFidelity:    fidelity,
 			IdleGraceSeconds:    idleGrace,
+			TTLSeconds:          ttlSeconds,
+			MaxWallClock:        maxWall,
 			Env:                 extraEnv,
 		})
 		if err != nil {
@@ -238,6 +276,10 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 }
 
 func allSwarmAgentsFast(req *v1alpha1.CreateSwarmRequest, defaultAgent string) bool {
+	return allSwarmAgentsFastWithEscalation(req, defaultAgent, strings.TrimSpace(req.GetEscalationModel()))
+}
+
+func allSwarmAgentsFastWithEscalation(req *v1alpha1.CreateSwarmRequest, defaultAgent, escalationModel string) bool {
 	if defaultAgent != "fast" {
 		return false
 	}
@@ -252,7 +294,7 @@ func allSwarmAgentsFast(req *v1alpha1.CreateSwarmRequest, defaultAgent string) b
 			return false
 		}
 	}
-	if escAgent, _ := orchestrator.ParseEscalationTarget(req.GetEscalationAgent(), req.GetEscalationModel(), defaultAgent, ""); escAgent != "" && escAgent != "fast" {
+	if escAgent, _ := orchestrator.ParseEscalationTarget(req.GetEscalationAgent(), escalationModel, defaultAgent, ""); escAgent != "" && escAgent != "fast" {
 		return false
 	}
 	for _, ba := range req.GetBuilderAgents() {
@@ -262,4 +304,96 @@ func allSwarmAgentsFast(req *v1alpha1.CreateSwarmRequest, defaultAgent string) b
 		}
 	}
 	return true
+}
+
+// milestoneLogWriter filters axbackend worker stderr lines and forwards key
+// operational milestones (fallback switches, checkpoint restores, crash retries)
+// into a callback, bounded at maxLines emissions per swarm.
+type milestoneLogWriter struct {
+	mu       sync.Mutex
+	buf      strings.Builder
+	emitted  int
+	maxLines int
+	emit     func(workerID, msg string)
+}
+
+func newMilestoneLogWriter(maxLines int, emit func(workerID, msg string)) io.Writer {
+	if maxLines <= 0 {
+		maxLines = maxMilestoneLogEvents
+	}
+	return &milestoneLogWriter{
+		maxLines: maxLines,
+		emit:     emit,
+	}
+}
+
+func (w *milestoneLogWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 || w.emit == nil {
+		return len(p), nil
+	}
+	type pending struct {
+		workerID string
+		msg      string
+	}
+	var toEmit []pending
+
+	w.mu.Lock()
+	if w.emitted >= w.maxLines {
+		w.mu.Unlock()
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	raw := w.buf.String()
+	lastNL := strings.LastIndexByte(raw, '\n')
+	if lastNL >= 0 {
+		complete := raw[:lastNL]
+		w.buf.Reset()
+		w.buf.WriteString(raw[lastNL+1:])
+		for _, line := range strings.Split(complete, "\n") {
+			if w.emitted >= w.maxLines {
+				break
+			}
+			line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+			if line == "" {
+				continue
+			}
+			workerID, msg := parseWorkerLogLine(line)
+			if !isMilestoneLogLine(msg) {
+				continue
+			}
+			if len(msg) > maxMilestoneMessageBytes {
+				msg = msg[:maxMilestoneMessageBytes] + "..."
+			}
+			w.emitted++
+			toEmit = append(toEmit, pending{workerID: workerID, msg: msg})
+		}
+	}
+	w.mu.Unlock()
+
+	for _, item := range toEmit {
+		w.emit(item.workerID, item.msg)
+	}
+	return len(p), nil
+}
+
+func parseWorkerLogLine(line string) (workerID, msg string) {
+	if strings.HasPrefix(line, "[") {
+		if end := strings.IndexByte(line, ']'); end > 1 {
+			candidate := strings.TrimSpace(line[1:end])
+			rest := strings.TrimSpace(line[end+1:])
+			if candidate != "" && rest != "" && candidate != "fastagent" && candidate != "axbackend" {
+				return candidate, rest
+			}
+		}
+	}
+	return "axbackend", line
+}
+
+func isMilestoneLogLine(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "[fastagent] fallback") ||
+		strings.Contains(lower, "[fastagent] restored") ||
+		strings.Contains(lower, "[axbackend] sandbox crashed") ||
+		strings.Contains(lower, "crash retry") ||
+		strings.Contains(lower, "replacing crashed session")
 }

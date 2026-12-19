@@ -69,29 +69,34 @@ func main() {
 	}
 
 	var (
-		listenAddr              string
-		metricsAddr             string
-		swarmBoardAddr          string
-		swarmBoardPublicURL     string
-		swarmBoardAdminToken    string
-		swarmSandboxVerify      string
-		storeURL                string
-		substrateEndpoint       string
-		substrateAuthority      string
-		substrateTokenFile      string
-		substrateCAFile         string
-		substrateInsecureTLS    bool
-		substratePlaintext      bool
-		routerURL               string
-		runnerVolumeImage       string
-		uniharnessImage         string
-		fastAgentImage          string
-		warmPoolSize            int
-		warmPoolGateway         string
-		idleSuspendGrace        time.Duration
-		uniharnessAllowBypass   bool
-		uniharnessAllowExec     bool
-		defaultSnapshotFidelity string
+		listenAddr                  string
+		metricsAddr                 string
+		swarmBoardAddr              string
+		swarmBoardPublicURL         string
+		swarmBoardAdminToken        string
+		swarmSandboxVerify          string
+		swarmDefaultAgent           string
+		swarmDefaultModel           string
+		swarmDefaultAuditorModel    string
+		swarmDefaultEscalationModel string
+		swarmDefaultGateway         string
+		storeURL                    string
+		substrateEndpoint           string
+		substrateAuthority          string
+		substrateTokenFile          string
+		substrateCAFile             string
+		substrateInsecureTLS        bool
+		substratePlaintext          bool
+		routerURL                   string
+		runnerVolumeImage           string
+		uniharnessImage             string
+		fastAgentImage              string
+		warmPoolSize                int
+		warmPoolGateway             string
+		idleSuspendGrace            time.Duration
+		uniharnessAllowBypass       bool
+		uniharnessAllowExec         bool
+		defaultSnapshotFidelity     string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -100,6 +105,11 @@ func main() {
 	flag.StringVar(&swarmBoardPublicURL, "swarm-board-public-url", "", "Optional cluster-reachable base URL of the swarm board passed to sandboxed workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090; env: AX_SWARM_BOARD_PUBLIC_URL)")
 	flag.StringVar(&swarmBoardAdminToken, "swarm-board-admin-token", "", "Optional bearer token required to create swarm boards (env: AX_SWARM_BOARD_ADMIN_TOKEN)")
 	flag.StringVar(&swarmSandboxVerify, "swarm-sandbox-verify", "auto", "SwarmService verification mode: auto (local go if present, else ExecSession sandbox), true, or false (env: AX_SWARM_SANDBOX_VERIFY)")
+	flag.StringVar(&swarmDefaultAgent, "swarm-default-agent", swarmservice.DefaultSwarmAgent, "Default SwarmService agent harness when a request omits agent (fast, agy, claude, or codex; env: AX_SWARM_DEFAULT_AGENT)")
+	flag.StringVar(&swarmDefaultModel, "swarm-default-model", swarmservice.DefaultSwarmModel, "Default SwarmService model when a request omits model (env: AX_SWARM_DEFAULT_MODEL)")
+	flag.StringVar(&swarmDefaultAuditorModel, "swarm-default-auditor-model", "", "Optional default SwarmService model for adversarial spec auditor w-review (env: AX_SWARM_DEFAULT_AUDITOR_MODEL)")
+	flag.StringVar(&swarmDefaultEscalationModel, "swarm-default-escalation-model", "", "Optional default SwarmService heavyweight escalation model (also accepts <agent>/<model>; env: AX_SWARM_DEFAULT_ESCALATION_MODEL)")
+	flag.StringVar(&swarmDefaultGateway, "swarm-default-gateway", "", "Optional default SwarmService AX egress gateway when a request omits gateway (env: AX_SWARM_DEFAULT_GATEWAY)")
 	flag.StringVar(&storeURL, "store", defaultStoreURL, "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
 	flag.StringVar(&substrateAuthority, "substrate-authority", "api.ate-system.svc", "Authority / TLS ServerName for Substrate endpoint")
@@ -133,6 +143,21 @@ func main() {
 	}
 	if envSandboxVerify := os.Getenv("AX_SWARM_SANDBOX_VERIFY"); envSandboxVerify != "" {
 		swarmSandboxVerify = envSandboxVerify
+	}
+	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_AGENT")); v != "" {
+		swarmDefaultAgent = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_MODEL")); v != "" {
+		swarmDefaultModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_AUDITOR_MODEL")); v != "" {
+		swarmDefaultAuditorModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_ESCALATION_MODEL")); v != "" {
+		swarmDefaultEscalationModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_GATEWAY")); v != "" {
+		swarmDefaultGateway = v
 	}
 	// TODO: Reject or warn on passwords embedded in the store URL. They end up
 	// in process args and pod specs; credentials should come from PGPASSWORD,
@@ -186,6 +211,10 @@ func main() {
 	}
 	if err := validateRouterURL(routerURL); err != nil {
 		slog.Error("invalid router URL", "error", err)
+		os.Exit(1)
+	}
+	if err := validateSwarmDefaultAgent(swarmDefaultAgent); err != nil {
+		slog.Error("invalid swarm default agent", "error", err)
 		os.Exit(1)
 	}
 	parsedFidelity, err := parseSnapshotFidelity(defaultSnapshotFidelity)
@@ -299,14 +328,19 @@ func main() {
 		os.Exit(1)
 	}
 	swarmSvc := swarmservice.New(swarmservice.Options{
-		Store:              swarmservice.NewPostgresSwarmStore(backend.Pool()),
-		InProc:             inprocClients,
-		BoardRouter:        swarmBoardRouter,
-		LiveBoardPublicURL: swarmBoardPublicURL,
-		DefaultImage:       uniharnessImage,
-		DefaultFastImage:   fastAgentImage,
-		DefaultFidelity:    parsedFidelity,
-		SandboxVerifyMode:  swarmSandboxVerify,
+		Store:                  swarmservice.NewPostgresSwarmStore(backend.Pool()),
+		InProc:                 inprocClients,
+		BoardRouter:            swarmBoardRouter,
+		LiveBoardPublicURL:     swarmBoardPublicURL,
+		DefaultImage:           uniharnessImage,
+		DefaultFastImage:       fastAgentImage,
+		DefaultAgent:           swarmDefaultAgent,
+		DefaultModel:           swarmDefaultModel,
+		DefaultAuditorModel:    swarmDefaultAuditorModel,
+		DefaultEscalationModel: swarmDefaultEscalationModel,
+		DefaultGateway:         swarmDefaultGateway,
+		DefaultFidelity:        parsedFidelity,
+		SandboxVerifyMode:      swarmSandboxVerify,
 	})
 	v1alpha1.RegisterSwarmServiceServer(srv.GRPCServer(), swarmSvc)
 	if swarmBoardRouter != nil {
@@ -401,6 +435,15 @@ func validateRouterURL(routerURL string) error {
 		return fmt.Errorf("%q must be an http:// or https:// URL", routerURL)
 	}
 	return nil
+}
+
+func validateSwarmDefaultAgent(v string) error {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "fast", "agy", "claude", "codex":
+		return nil
+	default:
+		return fmt.Errorf("%q must be fast, agy, claude, or codex", v)
+	}
 }
 
 func parseSnapshotFidelity(v string) (ateapipb.SnapshotFidelity, error) {

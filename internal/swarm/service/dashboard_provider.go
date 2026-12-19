@@ -28,7 +28,10 @@ type serviceDashboardProvider struct {
 	svc *Service
 }
 
-var _ mcp.DashboardProvider = (*serviceDashboardProvider)(nil)
+var (
+	_ mcp.DashboardProvider     = (*serviceDashboardProvider)(nil)
+	_ mcp.DashboardBoardCounter = (*serviceDashboardProvider)(nil)
+)
 
 // DashboardProvider returns a read-only mcp.DashboardProvider backed by this
 // Service's SwarmStore and live/post-mortem board history.
@@ -105,4 +108,55 @@ func (p *serviceDashboardProvider) GetSwarmBoard(ctx context.Context, atespace, 
 		return nil, nil, err
 	}
 	return entries, claims, nil
+}
+
+func (p *serviceDashboardProvider) CountSwarmBoards(ctx context.Context, atespace string, swarmIDs []string) (map[string]mcp.DashboardBoardCounts, error) {
+	out := make(map[string]mcp.DashboardBoardCounts, len(swarmIDs))
+	if len(swarmIDs) == 0 {
+		return out, nil
+	}
+	space := defaultAtespace(atespace)
+	var storeIDs []string
+	for _, id := range swarmIDs {
+		key := swarmKey{atespace: space, id: id}
+		p.svc.runMu.Lock()
+		active := p.svc.activeBoards[key]
+		p.svc.runMu.Unlock()
+		if active != nil {
+			entries, rerr := active.Read(ctx, 0, board.Filter{})
+			if rerr == nil {
+				claims, cerr := active.ListClaims(ctx)
+				if cerr == nil {
+					oracles := 0
+					for _, e := range entries {
+						if e.Kind == board.KindArtifact && strings.TrimSpace(e.Metadata["oracle_file"]) != "" {
+							oracles++
+						}
+					}
+					out[id] = mcp.DashboardBoardCounts{
+						EntryCount:       len(entries),
+						OracleInjections: oracles,
+						ActiveClaimCount: len(claims),
+					}
+					continue
+				}
+			}
+		}
+		storeIDs = append(storeIDs, id)
+	}
+	if len(storeIDs) == 0 {
+		return out, nil
+	}
+	counts, err := p.svc.store.CountBoardSummaryBySwarm(ctx, space, storeIDs)
+	if err != nil {
+		return nil, err
+	}
+	for id, c := range counts {
+		out[id] = mcp.DashboardBoardCounts{
+			EntryCount:       c.EntryCount,
+			OracleInjections: c.OracleInjections,
+			ActiveClaimCount: c.ActiveClaimCount,
+		}
+	}
+	return out, nil
 }

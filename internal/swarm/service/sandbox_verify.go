@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -31,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -68,6 +70,7 @@ type SandboxVerifyConfig struct {
 	Agent            string
 	SnapshotFidelity ateapipb.SnapshotFidelity
 	MaxSlots         int
+	TTLSeconds       int32
 }
 
 // SandboxVerifyRunner streams worktree snapshots as tar.gz archives into a
@@ -101,6 +104,9 @@ func NewSandboxVerifyRunner(cfg SandboxVerifyConfig) (*SandboxVerifyRunner, erro
 	}
 	if cfg.SnapshotFidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
 		cfg.SnapshotFidelity = ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	}
+	if cfg.TTLSeconds <= 0 {
+		cfg.TTLSeconds = axbackend.ComputeSessionTTLSeconds(0)
 	}
 	maxSlots := cfg.MaxSlots
 	if maxSlots <= 0 {
@@ -159,7 +165,7 @@ func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, arg
 		if err != nil {
 			isNotFound := status.Code(err) == codes.NotFound
 			r.discardSession(ctx, sessID, isNotFound)
-			if attempt == 0 && isNotFound {
+			if attempt == 0 && isRetryableVerifyExecErr(ctx, err) {
 				continue
 			}
 			return "", fmt.Errorf("sandbox verify exec: %w", err)
@@ -257,6 +263,15 @@ func (r *SandboxVerifyRunner) checkoutSession(ctx context.Context) (string, erro
 	if err != nil {
 		return "", err
 	}
+	ttl := r.cfg.TTLSeconds
+	if ttl <= 0 {
+		ttl = axbackend.ComputeSessionTTLSeconds(0)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if ctxTTL := axbackend.ComputeSessionTTLSeconds(time.Until(deadline)); ctxTTL > ttl {
+			ttl = ctxTTL
+		}
+	}
 	idle := int32(60)
 	req := &v1alpha1.CreateSessionRequest{
 		Atespace:           r.cfg.Atespace,
@@ -266,7 +281,7 @@ func (r *SandboxVerifyRunner) checkoutSession(ctx context.Context) (string, erro
 		IdleSuspendSeconds: &idle,
 		SnapshotFidelity:   r.cfg.SnapshotFidelity,
 		Debug:              true,
-		TtlSeconds:         600,
+		TtlSeconds:         ttl,
 	}
 	if wsName != "" {
 		req.Workspace = &v1alpha1.WorkspaceRef{Name: wsName}
@@ -367,6 +382,25 @@ func (r *SandboxVerifyRunner) ensureWorkspaceLocked(ctx context.Context) (string
 		return "", fmt.Errorf("creating verify workspace %s: %w", wsName, err)
 	}
 	return wsName, nil
+}
+
+func isRetryableVerifyExecErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.NotFound, codes.Unavailable:
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := err.Error()
+	upper := strings.ToUpper(msg)
+	return strings.Contains(upper, "TASK_STATE_CRASHED") ||
+		strings.Contains(upper, "RST_STREAM") ||
+		strings.Contains(strings.ToLower(msg), "transport is closing") ||
+		strings.Contains(upper, "EOF")
 }
 
 func tarDirGzip(root string) ([]byte, error) {

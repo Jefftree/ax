@@ -40,11 +40,26 @@ const (
 
 var bearerValueRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}`)
 
+// DashboardBoardCounts holds lightweight aggregate board counts for one swarm
+// without loading full board entry bodies.
+type DashboardBoardCounts struct {
+	EntryCount       int
+	OracleInjections int
+	ActiveClaimCount int
+}
+
 // DashboardProvider supplies read-only swarm summaries and persisted board
 // history to the embedded /ui dashboard on SwarmBoardRouter.
 type DashboardProvider interface {
 	ListSwarmSummaries(ctx context.Context, atespace string, limit int) ([]DashboardSwarmSummary, error)
 	GetSwarmBoard(ctx context.Context, atespace, swarmID string, sinceSeq int64) ([]board.Entry, []board.Claim, error)
+}
+
+// DashboardBoardCounter is an optional extension to DashboardProvider that
+// computes batched entry, oracle, and active claim counts for multiple swarms
+// in a single query, avoiding N+1 full-body reads on /v1/ui/swarms.
+type DashboardBoardCounter interface {
+	CountSwarmBoards(ctx context.Context, atespace string, swarmIDs []string) (map[string]DashboardBoardCounts, error)
 }
 
 // DashboardSwarmSummary is a sanitized, read-only operational summary of one
@@ -205,24 +220,23 @@ func (r *SwarmBoardRouter) handleDashboardSwarms(w http.ResponseWriter, req *htt
 		})
 	}
 
-	// Enrich every summary with board entry count, oracle injection count, and
-	// active claims count without leaking any tokens.
+	// Enrich every summary with batched board entry count, oracle injection count,
+	// and active claims count without fetching full entry payloads or leaking tokens.
+	swarmIDs := make([]string, 0, len(summaries))
+	for _, item := range summaries {
+		swarmIDs = append(swarmIDs, item.ID)
+	}
+	boardCounts := r.countDashboardBoards(ctx, atespace, swarmIDs, provider)
+
 	resp := DashboardSummaryResponse{
 		GeneratedAt: time.Now().UTC(),
 		Swarms:      make([]DashboardSwarmSummary, 0, len(summaries)),
 	}
 	for _, item := range summaries {
-		entries, claims, err := r.readDashboardBoard(ctx, atespace, item.ID, 0, provider)
-		if err == nil {
-			item.BoardEntryCount = len(entries)
-			item.ActiveClaimCount = len(claims)
-			oracles := 0
-			for _, e := range entries {
-				if isOracleBoardEntry(e) {
-					oracles++
-				}
-			}
-			item.OracleInjections = oracles
+		if c, ok := boardCounts[item.ID]; ok {
+			item.BoardEntryCount = c.EntryCount
+			item.ActiveClaimCount = c.ActiveClaimCount
+			item.OracleInjections = c.OracleInjections
 		}
 
 		resp.TotalSwarms++
@@ -343,6 +357,136 @@ func (r *SwarmBoardRouter) snapshotSwarmIDs(ctx context.Context, limit int) []ro
 	return out
 }
 
+func (r *SwarmBoardRouter) countDashboardBoards(ctx context.Context, atespace string, swarmIDs []string, provider DashboardProvider) map[string]DashboardBoardCounts {
+	out := make(map[string]DashboardBoardCounts, len(swarmIDs))
+	if len(swarmIDs) == 0 {
+		return out
+	}
+
+	// When backed by Postgres, count all swarms in a single batched query
+	// (letting a DashboardBoardCounter inspect in-memory active boards first).
+	if r.pool != nil {
+		if counter, ok := provider.(DashboardBoardCounter); ok {
+			if counts, err := counter.CountSwarmBoards(ctx, atespace, swarmIDs); err == nil {
+				return counts
+			}
+		}
+		if counts, err := r.countPostgresBoards(ctx, swarmIDs); err == nil {
+			return counts
+		}
+	}
+
+	// For in-memory router boards, read directly from RAM; batch the remaining
+	// provider-backed IDs through DashboardBoardCounter when available.
+	var remaining []string
+	for _, id := range swarmIDs {
+		if r.pool == nil && r.HasBoard(id) {
+			if entries, claims, err := r.ReadBoard(ctx, id, 0, board.Filter{}); err == nil {
+				out[id] = summarizeBoardCounts(entries, claims)
+				continue
+			}
+		}
+		remaining = append(remaining, id)
+	}
+	if len(remaining) == 0 {
+		return out
+	}
+
+	if counter, ok := provider.(DashboardBoardCounter); ok {
+		if counts, err := counter.CountSwarmBoards(ctx, atespace, remaining); err == nil {
+			for id, c := range counts {
+				out[id] = c
+			}
+			return out
+		}
+	}
+
+	// Fallback for legacy DashboardProvider implementations that do not
+	// implement DashboardBoardCounter.
+	for _, id := range remaining {
+		if entries, claims, err := r.readDashboardBoard(ctx, atespace, id, 0, provider); err == nil {
+			out[id] = summarizeBoardCounts(entries, claims)
+		}
+	}
+	return out
+}
+
+func (r *SwarmBoardRouter) countPostgresBoards(ctx context.Context, swarmIDs []string) (map[string]DashboardBoardCounts, error) {
+	out := make(map[string]DashboardBoardCounts, len(swarmIDs))
+	if r.pool == nil || len(swarmIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT
+			swarm_id,
+			COUNT(*)::int,
+			COUNT(*) FILTER (
+				WHERE kind = 'artifact'
+				  AND NULLIF(btrim(COALESCE(metadata->>'oracle_file', '')), '') IS NOT NULL
+			)::int
+		FROM swarm_board_entries
+		WHERE swarm_id = ANY($1)
+		GROUP BY swarm_id
+	`, swarmIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var entries, oracles int
+		if err := rows.Scan(&id, &entries, &oracles); err != nil {
+			return nil, err
+		}
+		c := out[id]
+		c.EntryCount = entries
+		c.OracleInjections = oracles
+		out[id] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	claimRows, err := r.pool.Query(ctx, `
+		SELECT swarm_id, COUNT(*)::int
+		FROM swarm_board_claims
+		WHERE swarm_id = ANY($1) AND expires_at > now()
+		GROUP BY swarm_id
+	`, swarmIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer claimRows.Close()
+	for claimRows.Next() {
+		var id string
+		var claims int
+		if err := claimRows.Scan(&id, &claims); err != nil {
+			return nil, err
+		}
+		c := out[id]
+		c.ActiveClaimCount = claims
+		out[id] = c
+	}
+	if err := claimRows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func summarizeBoardCounts(entries []board.Entry, claims []board.Claim) DashboardBoardCounts {
+	oracles := 0
+	for _, e := range entries {
+		if isOracleBoardEntry(e) {
+			oracles++
+		}
+	}
+	return DashboardBoardCounts{
+		EntryCount:       len(entries),
+		OracleInjections: oracles,
+		ActiveClaimCount: len(claims),
+	}
+}
+
 func (r *SwarmBoardRouter) readDashboardBoard(ctx context.Context, atespace, swarmID string, sinceSeq int64, provider DashboardProvider) ([]board.Entry, []board.Claim, error) {
 	if r.HasBoard(swarmID) {
 		return r.ReadBoard(ctx, swarmID, sinceSeq, board.Filter{})
@@ -372,10 +516,7 @@ func isActiveDashboardState(state string) bool {
 }
 
 func isOracleBoardEntry(e board.Entry) bool {
-	if e.Kind == board.KindArtifact && strings.TrimSpace(e.Metadata["oracle_file"]) != "" {
-		return true
-	}
-	return strings.Contains(strings.ToLower(e.Body), "live oracle")
+	return e.Kind == board.KindArtifact && strings.TrimSpace(e.Metadata["oracle_file"]) != ""
 }
 
 func classifyDashboardEntry(e board.Entry) string {

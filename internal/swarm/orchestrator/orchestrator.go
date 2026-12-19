@@ -484,6 +484,8 @@ type Config struct {
 // RunResult summarizes a completed swarm run.
 type RunResult struct {
 	Strategy           Strategy           `json:"strategy"`
+	Profile            string             `json:"profile,omitempty"`
+	Workers            int                `json:"workers,omitempty"`
 	Success            bool               `json:"success"`
 	BaseSHA            string             `json:"base_sha,omitempty"`
 	BestWorker         string             `json:"best_worker,omitempty"`
@@ -796,7 +798,23 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 			strat = StrategyTournament
 		}
 	}
-	res := RunResult{Strategy: strat}
+	resolvedWorkers := eff.cfg.Workers
+	if strat == StrategySingle {
+		resolvedWorkers = 1
+	} else if resolvedWorkers <= 0 {
+		if strat == StrategyTournament {
+			resolvedWorkers = 2
+		} else {
+			resolvedWorkers = 3
+		}
+	}
+	res := RunResult{
+		Strategy: strat,
+		Workers:  resolvedWorkers,
+	}
+	if smartPlan != nil {
+		res.Profile = smartPlan.Profile
+	}
 
 	if eff.cfg.MaxWallClock > 0 {
 		var cancel context.CancelFunc
