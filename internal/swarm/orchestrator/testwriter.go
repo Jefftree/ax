@@ -229,7 +229,7 @@ func (o *Orchestrator) startContractTests(
 					ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
 					MaxTurns:       j.MaxTurns,
 				})
-				budget.AddWorkerResult(j.WorkerID, CostModelHint(o.cfg.ModelWorker, twAgent), wres)
+				budget.AddWorkerResult(j.WorkerID, o.costModelHint(o.cfg.ModelWorker, twAgent), wres)
 				if err != nil && strings.TrimSpace(wres.Patch) == "" {
 					errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, err)
 					return
@@ -554,7 +554,12 @@ func (o *Orchestrator) runContractTestBarrier(
 
 	if vres.Accepted && !needTakeover {
 		postBoardFinding(ctx, b, fmt.Sprintf("contract tests (%s) passed under -race", strings.Join(installedNames, ", ")))
-		o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
+		if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged); auditOut.escalated && res != nil {
+			res.Escalated = true
+			if auditOut.escalationImproved {
+				res.EscalationImproved = true
+			}
+		}
 		cleanup()
 		return true, ""
 	}
@@ -609,7 +614,7 @@ func (o *Orchestrator) runContractTestBarrier(
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 			MaxTurns:       o.maxTurnsForRole("integrator"),
 		})
-		budget.AddWorkerResult(workerID, CostModelHint(integModel, integAgent), wres)
+		budget.AddWorkerResult(workerID, o.costModelHint(integModel, integAgent), wres)
 
 		var patch string
 		if werr == nil {
@@ -665,7 +670,12 @@ func (o *Orchestrator) runContractTestBarrier(
 		if vres.Accepted {
 			merged.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("contract tests passed under -race after %s", workerID))
-			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
+			if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged); auditOut.escalated && res != nil {
+				res.Escalated = true
+				if auditOut.escalationImproved {
+					res.EscalationImproved = true
+				}
+			}
 			cleanup()
 			return true, ""
 		}
@@ -707,7 +717,12 @@ func (o *Orchestrator) runContractTestBarrier(
 			}
 			if allPass {
 				postBoardFinding(ctx, b, "contract tests passed under -race after synth-escalate")
-				o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
+				if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged); auditOut.escalated && res != nil {
+					res.Escalated = true
+					if auditOut.escalationImproved {
+						res.EscalationImproved = true
+					}
+				}
 				cleanup()
 				return true, ""
 			}
@@ -777,7 +792,7 @@ func (o *Orchestrator) runCollabEscalation(
 		ThinkingLevel:  strings.TrimSpace(o.cfg.ThinkingLevel),
 		MaxTurns:       o.maxTurnsForEscalation(),
 	})
-	budget.AddWorkerResult("synth-escalate", CostModelHint(escModel, escAgent), wres)
+	budget.AddWorkerResult("synth-escalate", o.costModelHint(escModel, escAgent), wres)
 
 	var patch string
 	salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""

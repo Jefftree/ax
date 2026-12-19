@@ -97,7 +97,7 @@ func (o *Orchestrator) planContractFirst(
 		ThinkingLevel:  o.thinkingLevelForRole("coordinator"),
 		MaxTurns:       o.maxTurnsForRole("coordinator"),
 	})
-	budget.AddWorkerResult("coordinator", CostModelHint(o.cfg.ModelCoordinator, coordAgent), wres)
+	budget.AddWorkerResult("coordinator", o.costModelHint(o.cfg.ModelCoordinator, coordAgent), wres)
 	if err != nil {
 		postCoordinatorFallback(ctx, b, "coordinator error: "+err.Error())
 		return nil, "", ""

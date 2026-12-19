@@ -25,6 +25,7 @@ import (
 
 var (
 	goFileLineRefRe = regexp.MustCompile(`(?:^|[\s(\['"<>])([^\s:(\['"<>]+\.go):\d+`)
+	goFileRefRe     = regexp.MustCompile(`(?:^|[\s(\['"<>` + "`" + `])([A-Za-z0-9_./-]+\.go)(?:$|[\s:),.\]}'"<>` + "`" + `])`)
 	anyPassLineRe   = regexp.MustCompile(`^\s*--- PASS:\s+(\S+)`)
 	anyFailLineRe   = regexp.MustCompile(`^\s*--- FAIL:\s+(\S+)`)
 	anyRunLineRe    = regexp.MustCompile(`^\s*===\s+(?:RUN|CONT)\s+(\S+)`)
@@ -55,16 +56,69 @@ func localizeFailingFiles(repoDir, testOutput string) []string {
 	return ExtractCulpritFiles(testOutput, listRepoFiles(repoDir))
 }
 
-// ExtractCulpritFiles parses compiler errors (./conn.go:233:...), panic stacks
-// (conn.go:233), WARNING: DATA RACE stacks, and --- FAIL: blocks in testOutput
-// and returns unique non-test repository .go filenames matched against
-// repoFiles in first-seen order. Test files (including swarm_contract_*_test.go)
-// and Go stdlib/module-cache paths are excluded.
-func ExtractCulpritFiles(testOutput string, repoFiles []string) []string {
-	if strings.TrimSpace(testOutput) == "" || len(repoFiles) == 0 {
+// localizeAuditCulpritFiles combines culprit files extracted from failed
+// verification/race output with non-test repo .go filenames referenced directly
+// in spec audit gap descriptions.
+func localizeAuditCulpritFiles(repoDir, failOutput string, gaps []string) []string {
+	if strings.TrimSpace(repoDir) == "" {
 		return nil
 	}
+	repoFiles := listRepoFiles(repoDir)
+	if len(repoFiles) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	appendUnique := func(items []string) {
+		for _, f := range items {
+			if _, dup := seen[f]; dup {
+				continue
+			}
+			seen[f] = struct{}{}
+			out = append(out, f)
+		}
+	}
+	if strings.TrimSpace(failOutput) != "" {
+		appendUnique(ExtractCulpritFiles(failOutput, repoFiles))
+	}
+	if len(gaps) > 0 {
+		appendUnique(ExtractGapCulpritFiles(gaps, repoFiles))
+	}
+	return out
+}
 
+// ExtractGapCulpritFiles matches non-test repository .go filenames mentioned in
+// spec audit gap descriptions against repoFiles in first-seen order.
+func ExtractGapCulpritFiles(gaps []string, repoFiles []string) []string {
+	if len(gaps) == 0 || len(repoFiles) == 0 {
+		return nil
+	}
+	known, exactSet, byBase := buildRepoGoFileIndex(repoFiles)
+	if len(known) == 0 {
+		return nil
+	}
+	var culprits []string
+	seen := make(map[string]struct{})
+	for _, gap := range gaps {
+		for _, m := range goFileRefRe.FindAllStringSubmatch(gap, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			matched, ok := matchRepoGoFile(m[1], exactSet, known, byBase)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[matched]; dup {
+				continue
+			}
+			seen[matched] = struct{}{}
+			culprits = append(culprits, matched)
+		}
+	}
+	return culprits
+}
+
+func buildRepoGoFileIndex(repoFiles []string) ([]string, map[string]struct{}, map[string][]string) {
 	known := make([]string, 0, len(repoFiles))
 	seenKnown := make(map[string]struct{}, len(repoFiles))
 	exactSet := make(map[string]struct{}, len(repoFiles))
@@ -83,10 +137,6 @@ func ExtractCulpritFiles(testOutput string, repoFiles []string) []string {
 		base := path.Base(norm)
 		byBase[base] = append(byBase[base], norm)
 	}
-	if len(known) == 0 {
-		return nil
-	}
-
 	// Prefer longest suffix match first so nested files (e.g. pkg/conn.go)
 	// take precedence over a root file with the same basename (conn.go).
 	sort.SliceStable(known, func(i, j int) bool {
@@ -95,6 +145,23 @@ func ExtractCulpritFiles(testOutput string, repoFiles []string) []string {
 		}
 		return known[i] < known[j]
 	})
+	return known, exactSet, byBase
+}
+
+// ExtractCulpritFiles parses compiler errors (./conn.go:233:...), panic stacks
+// (conn.go:233), WARNING: DATA RACE stacks, and --- FAIL: blocks in testOutput
+// and returns unique non-test repository .go filenames matched against
+// repoFiles in first-seen order. Test files (including swarm_contract_*_test.go)
+// and Go stdlib/module-cache paths are excluded.
+func ExtractCulpritFiles(testOutput string, repoFiles []string) []string {
+	if strings.TrimSpace(testOutput) == "" || len(repoFiles) == 0 {
+		return nil
+	}
+
+	known, exactSet, byBase := buildRepoGoFileIndex(repoFiles)
+	if len(known) == 0 {
+		return nil
+	}
 
 	relevant := extractFailureRelevantLines(testOutput)
 	var culprits []string

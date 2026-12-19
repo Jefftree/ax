@@ -42,7 +42,7 @@ const (
 	minTournamentSynthR3Remaining = 90 * time.Second
 	tournamentEvalCmdTimeout      = 60 * time.Second
 	tournamentVetCmdTimeout       = 20 * time.Second
-	minEarlyPassOracleTests       = 6
+	minEarlyPassOracleTests       = 8
 	liveOracleFileMetaKey         = "oracle_file"
 	liveOracleSHA256MetaKey       = "oracle_sha256"
 
@@ -653,7 +653,7 @@ func (o *Orchestrator) runTournament(
 				ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
 				MaxTurns:       j.MaxTurns,
 			})
-			budget.AddWorkerResult(j.WorkerID, CostModelHint(o.cfg.ModelWorker, twAgent), wres)
+			budget.AddWorkerResult(j.WorkerID, o.costModelHint(o.cfg.ModelWorker, twAgent), wres)
 			if werr != nil && strings.TrimSpace(wres.Patch) == "" {
 				twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, werr)
 				return
@@ -749,7 +749,7 @@ func (o *Orchestrator) runTournament(
 				ThinkingLevel:  spec.thinkingLevel,
 				MaxTurns:       builderMaxTurns,
 			})
-			budget.AddWorkerResult(spec.id, CostModelHint(spec.model, spec.agent), wres)
+			budget.AddWorkerResult(spec.id, o.costModelHint(spec.model, spec.agent), wres)
 
 			salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
 			if werr != nil && !salvaged {
@@ -803,10 +803,11 @@ func (o *Orchestrator) runTournament(
 			stall.RecordProgress(spec.id)
 
 			// Round-1 Early-Pass Short-Circuit: evaluate finished builders
-			// immediately against the pristine gate oracle once oracle test
-			// writers complete. On clean 100% pass (>=6 tests, 0 API drift,
-			// 0 data races), immediately cancel remaining Phase-1 builders and
-			// skip synth-r2.
+			// immediately against the pristine gate oracle once ALL oracle test
+			// writers complete. On clean 100% pass across every expected oracle
+			// (e.g. both w-test-spec and w-test-chaos when dual-lens is enabled,
+			// >=8 combined tests under -race, 0 API drift, 0 data races),
+			// immediately cancel remaining Phase-1 builders and skip synth-r2.
 			if liveOracleStream && earlyWin.Load() < 0 && buildersCtx.Err() == nil {
 				candPatch := out.patch
 				candSummary := out.summary
@@ -858,11 +859,11 @@ func (o *Orchestrator) runTournament(
 						valid: true,
 						slot:  slot,
 					}
-					if isEarlyPassWinner(ev, phase1ContractTests) && earlyWin.CompareAndSwap(-1, int32(idx)) {
+					if isEarlyPassWinner(ev, phase1ContractTests, len(twJobs)) && earlyWin.CompareAndSwap(-1, int32(idx)) {
 						quorum.stop()
 						cancelBuilders()
 						cancelEarlyEval()
-						postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass short-circuit: %s passed %d/%d oracle tests under -race (0 API drift, 0 races); cancelling remaining Phase-1 builders", spec.id, ev.matrix.passCount, ev.matrix.totalCount))
+						postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass short-circuit: %s passed %d/%d oracle tests under -race across %d/%d oracle(s) (0 API drift, 0 races); cancelling remaining Phase-1 builders", spec.id, ev.matrix.passCount, ev.matrix.totalCount, len(ev.compiledFiles), len(twJobs)))
 					}
 				}()
 			}
@@ -1023,11 +1024,20 @@ func (o *Orchestrator) runTournament(
 		best.matrix.totalCount == 0 &&
 		best.matrix.testCmdOK
 
+	recordAuditOutcome := func(auditOut specAuditOutcome) {
+		if auditOut.escalated {
+			res.Escalated = true
+			if auditOut.escalationImproved {
+				res.EscalationImproved = true
+			}
+		}
+	}
+
 	if isTournamentAllPass(best.matrix) {
 		// Case A1: Round-1 winner compiles cleanly with 0 API drift and passes 100% of tests.
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament winner %s passed %d/%d tests under -race", best.worker, best.matrix.passCount, best.matrix.totalCount))
 		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
-			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
+			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged))
 		}
 	} else if testFreeNoContract {
 		// Case A2: contract test writers failed/timed out on a test-free repo. Avoid wasting
@@ -1035,7 +1045,7 @@ func (o *Orchestrator) runTournament(
 		// best compiling, API-clean builder ranked via build + API + vet + diff heuristics.
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament w-test unavailable; running w-review + integrator-audit directly on top compiling builder %s (vet_ok=%v)", best.worker, best.matrix.vetOK))
 		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
-			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
+			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged))
 		}
 	} else {
 		// Case B: Run Round 2 Cross-Pollination Repair/Synthesis (synth-r2).
@@ -1111,7 +1121,7 @@ func (o *Orchestrator) runTournament(
 			len(best.matrix.apiViolations) == 0 &&
 			(isTournamentAllPass(best.matrix) || (!contractInstalled && best.matrix.totalCount == 0 && best.matrix.testCmdOK))
 		if readyForAudit && o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
-			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
+			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged))
 		}
 	}
 
@@ -1630,7 +1640,7 @@ func (o *Orchestrator) runTournamentRepairPass(
 		MaxTurns:       spec.maxTurns,
 	})
 	cancelWorker()
-	budget.AddWorkerResult(workerID, CostModelHint(spec.model, spec.agent), wres)
+	budget.AddWorkerResult(workerID, o.costModelHint(spec.model, spec.agent), wres)
 
 	var patch string
 	salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
@@ -1721,12 +1731,15 @@ func (o *Orchestrator) runTournamentRepairPass(
 	var synthMatrix testMatrix
 	if hasGo {
 		vetOut, vetErr := o.runEvalCmd(ctx, evalWT, env, tournamentVetCmdTimeout, "go", "vet", "./...")
+		testStart := time.Now()
 		testOut, testErr := o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 		if testErr != nil {
 			if cleaned, cerr := gate.CleanUnusedImports(evalWT, testOut); cerr == nil && cleaned {
+				testStart = time.Now()
 				testOut, testErr = o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 			}
 		}
+		testDur := time.Since(testStart)
 		synthMatrix = parseGoTestMatrix(testOut, true, testErr)
 		if !synthMatrix.testCmdOK {
 			synthMatrix.output = fastagent.DistillGoroutineDump(synthMatrix.output)
@@ -1735,6 +1748,18 @@ func (o *Orchestrator) runTournamentRepairPass(
 		if !synthMatrix.vetOK {
 			synthMatrix.vetIssues = countVetIssues(vetOut)
 			synthMatrix.vetOutput = strings.TrimSpace(vetOut)
+		}
+		// Enforce adaptive -race -count=3 stress verification on 100%-passing
+		// synth-escalate patches before adopting.
+		if spec.escalate && isTournamentAllPass(synthMatrix) {
+			if stressCmd, stressCount := chooseAdaptiveAuditRaceCmd(ctx, testDur); len(stressCmd) > 0 {
+				stressOut, stressErr := o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, stressCmd[0], stressCmd[1:]...)
+				if stressErr != nil || hasRaceOutput(stressOut) {
+					rejected.Add(1)
+					postBoardFinding(ctx, b, fmt.Sprintf("%s failed `go test -race -count=%d -timeout 45s ./...` stress gate; keeping %s", workerID, stressCount, best.worker))
+					return best, false
+				}
+			}
 		}
 	} else {
 		synthMatrix = testMatrix{compiles: true, testCompiles: true, testCmdOK: true, vetOK: true, passedTests: make(map[string]bool)}
@@ -1827,11 +1852,25 @@ func publishLiveOracle(ctx context.Context, b board.Store, workerID, filename, c
 	return err == nil
 }
 
-func isEarlyPassWinner(ev tournamentEvalResult, contractTests []contractTestFile) bool {
-	return len(contractTests) > 0 &&
-		len(ev.failedCompile) == 0 &&
-		isTournamentAllPass(ev.matrix) &&
-		ev.matrix.passCount >= minEarlyPassOracleTests
+func isEarlyPassWinner(ev tournamentEvalResult, contractTests []contractTestFile, expectedOracles int) bool {
+	if expectedOracles <= 0 || len(contractTests) < expectedOracles {
+		return false
+	}
+	if ev.collided || len(ev.failedCompile) > 0 || !isTournamentAllPass(ev.matrix) {
+		return false
+	}
+	if ev.matrix.passCount < minEarlyPassOracleTests {
+		return false
+	}
+	for _, cf := range contractTests {
+		if !ev.compiledFiles[cf.Filename] {
+			return false
+		}
+		if countGoTestFuncs(cf.Filename, cf.Content) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func buildTournamentBuilderPrompt(rootPrompt, starterSection string, spec tournamentBuilderSpec, withLiveBoard, withLiveOracle bool) string {
