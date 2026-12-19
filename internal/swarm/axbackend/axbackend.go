@@ -50,6 +50,7 @@ const (
 	maxWorkerStderrBytes          = 16 * 1024
 	defaultWorkerFastMaxTurns     = 25
 	coordinatorFastMaxTurns       = 3
+	auditorFastMaxTurns           = 4
 	defaultIntegratorFastMaxTurns = 30
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
@@ -95,6 +96,7 @@ type Config struct {
 
 type workerSession struct {
 	id               string
+	agent            string
 	lastSeq          int64
 	workspaceHasBase bool
 }
@@ -104,11 +106,12 @@ type AXBackend struct {
 	cfg   Config
 	runID string
 
-	mu           sync.Mutex
-	origWSName   string                    // workspace rooted at OrigBaseSHA (reused across waves)
-	wsCache      map[string]string         // content hash -> workspace name
-	baseSessions map[string]string         // workspace name -> warm base session ID
-	sessions     map[string]*workerSession // workerID -> active session state
+	mu              sync.Mutex
+	origWSName      string                    // workspace rooted at OrigBaseSHA (reused across waves)
+	wsCache         map[string]string         // content hash -> workspace name
+	baseSessions    map[string]string         // wsName + "\x00" + agent -> warm base session ID
+	sessions        map[string]*workerSession // workerID -> active session state
+	retiredSessions []string                  // previous session IDs replaced on agent switch
 
 	logMu sync.Mutex
 }
@@ -171,7 +174,9 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring workspace for %s: %w", task.WorkerID, err)
 	}
 
-	ws, err := b.ensureWorkerSession(ctx, task.WorkerID, wsName, wsHasBase)
+	agentName := b.resolveAgent(task)
+	modelName := b.resolveModel(task)
+	ws, err := b.ensureWorkerSessionForAgent(ctx, task.WorkerID, wsName, agentName, modelName, wsHasBase)
 	if err != nil {
 		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
 	}
@@ -193,29 +198,10 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		usage   tokenUsage
 		turnErr error
 	)
-	if b.isFastAgent() {
+	if agentName == "fast" {
 		summary, usage, turnErr = b.runFastWorker(ctx, ws.id, task)
 	} else {
-		idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
-		sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
-			Atespace:       b.cfg.Atespace,
-			SessionId:      ws.id,
-			PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS,
-			IdempotencyKey: idemKey,
-			Event: &v1alpha1.SendEventsRequest_Input{
-				Input: &v1alpha1.InputEvent{Text: task.Prompt},
-			},
-		})
-		if err != nil {
-			return orchestrator.WorkerResult{}, fmt.Errorf("sending prompt to %s: %w", task.WorkerID, err)
-		}
-
-		sinceSeq := max(ws.lastSeq, sent.GetLastSeq())
-		var nextSeq int64
-		summary, usage, nextSeq, turnErr = b.streamTurn(ctx, ws.id, sinceSeq)
-		b.mu.Lock()
-		ws.lastSeq = nextSeq
-		b.mu.Unlock()
+		summary, usage, turnErr = b.runSessionWorker(ctx, ws, task)
 	}
 	if turnErr != nil {
 		return orchestrator.WorkerResult{
@@ -257,15 +243,17 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 // Cached Workspaces are intentionally preserved for reuse across runs/reps.
 func (b *AXBackend) Close(ctx context.Context) error {
 	b.mu.Lock()
-	ids := make([]string, 0, len(b.sessions)+len(b.baseSessions))
+	ids := make([]string, 0, len(b.sessions)+len(b.baseSessions)+len(b.retiredSessions))
 	for _, ws := range b.sessions {
 		ids = append(ids, ws.id)
 	}
 	for _, id := range b.baseSessions {
 		ids = append(ids, id)
 	}
+	ids = append(ids, b.retiredSessions...)
 	b.sessions = make(map[string]*workerSession)
 	b.baseSessions = make(map[string]string)
+	b.retiredSessions = nil
 	b.mu.Unlock()
 
 	var errs []error
@@ -378,26 +366,32 @@ func (b *AXBackend) cacheWorkspace(hash, wsName string) {
 	b.mu.Unlock()
 }
 
-func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName string) (string, error) {
+func baseSessionKey(wsName, agentName string) string {
+	return wsName + "\x00" + agentName
+}
+
+func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName, agentName, modelName string) (string, error) {
+	key := baseSessionKey(wsName, agentName)
 	b.mu.Lock()
-	if id, ok := b.baseSessions[wsName]; ok {
+	if id, ok := b.baseSessions[key]; ok {
 		b.mu.Unlock()
 		return id, nil
 	}
 	b.mu.Unlock()
 
-	req := b.newCreateSessionRequest(wsName, map[string]string{
+	req := b.newCreateSessionRequest(wsName, agentName, modelName, map[string]string{
 		"ax-swarm/role":      "base",
 		"ax-swarm/run":       b.runID,
 		"ax-swarm/workspace": wsName,
+		"ax-swarm/agent":     agentName,
 	})
 	sess, err := b.cfg.AgentClient.CreateSession(ctx, req)
 	if err != nil {
-		return "", fmt.Errorf("creating base session for %s: %w", wsName, err)
+		return "", fmt.Errorf("creating base session for %s (%s): %w", wsName, agentName, err)
 	}
 
 	b.mu.Lock()
-	if existing, ok := b.baseSessions[wsName]; ok {
+	if existing, ok := b.baseSessions[key]; ok {
 		b.mu.Unlock()
 		// Another concurrent worker won the race; clean up our extra base session.
 		_, _ = b.cfg.AgentClient.DeleteSession(context.WithoutCancel(ctx), &v1alpha1.DeleteSessionRequest{
@@ -406,14 +400,18 @@ func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName string) (strin
 		})
 		return existing, nil
 	}
-	b.baseSessions[wsName] = sess.GetId()
+	b.baseSessions[key] = sess.GetId()
 	b.mu.Unlock()
 	return sess.GetId(), nil
 }
 
 func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName string, wsHasBase bool) (*workerSession, error) {
+	return b.ensureWorkerSessionForAgent(ctx, workerID, wsName, strings.ToLower(strings.TrimSpace(b.cfg.Agent)), b.cfg.Model, wsHasBase)
+}
+
+func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, wsName, agentName, modelName string, wsHasBase bool) (*workerSession, error) {
 	b.mu.Lock()
-	if ws, ok := b.sessions[workerID]; ok {
+	if ws, ok := b.sessions[workerID]; ok && ws.agent == agentName {
 		b.mu.Unlock()
 		return ws, nil
 	}
@@ -423,12 +421,13 @@ func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName st
 		"ax-swarm/role":   "worker",
 		"ax-swarm/run":    b.runID,
 		"ax-swarm/worker": workerID,
+		"ax-swarm/agent":  agentName,
 	}
 
 	var sess *v1alpha1.Session
 	var err error
 	if b.cfg.UseFork {
-		baseID, berr := b.ensureBaseSession(ctx, wsName)
+		baseID, berr := b.ensureBaseSession(ctx, wsName, agentName, modelName)
 		if berr != nil {
 			return nil, berr
 		}
@@ -439,31 +438,63 @@ func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName st
 			Labels:          labels,
 		})
 	} else {
-		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(wsName, labels))
+		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(wsName, agentName, modelName, labels))
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	ws := &workerSession{id: sess.GetId(), lastSeq: sess.GetLastSeq(), workspaceHasBase: wsHasBase}
+	ws := &workerSession{id: sess.GetId(), agent: agentName, lastSeq: sess.GetLastSeq(), workspaceHasBase: wsHasBase}
 	b.mu.Lock()
+	if prev, ok := b.sessions[workerID]; ok && prev.id != ws.id {
+		b.retiredSessions = append(b.retiredSessions, prev.id)
+	}
 	b.sessions[workerID] = ws
 	b.mu.Unlock()
 	return ws, nil
 }
 
-func (b *AXBackend) isFastAgent() bool {
-	return strings.EqualFold(strings.TrimSpace(b.cfg.Agent), "fast")
+func (b *AXBackend) resolveAgent(task orchestrator.WorkerTask) string {
+	if a := strings.ToLower(strings.TrimSpace(task.Agent)); a != "" {
+		return a
+	}
+	return strings.ToLower(strings.TrimSpace(b.cfg.Agent))
+}
+
+func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, task orchestrator.WorkerTask) (string, tokenUsage, error) {
+	idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
+	sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		Atespace:       b.cfg.Atespace,
+		SessionId:      ws.id,
+		PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS,
+		IdempotencyKey: idemKey,
+		Event: &v1alpha1.SendEventsRequest_Input{
+			Input: &v1alpha1.InputEvent{Text: task.Prompt},
+		},
+	})
+	if err != nil {
+		return "", tokenUsage{}, fmt.Errorf("sending prompt to %s: %w", task.WorkerID, err)
+	}
+
+	b.mu.Lock()
+	prevSeq := ws.lastSeq
+	b.mu.Unlock()
+	sinceSeq := max(prevSeq, sent.GetLastSeq())
+	summary, usage, nextSeq, turnErr := b.streamTurn(ctx, ws.id, sinceSeq)
+	b.mu.Lock()
+	ws.lastSeq = nextSeq
+	b.mu.Unlock()
+	return summary, usage, turnErr
 }
 
 func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
 	if task.Model != "" {
 		return task.Model
 	}
-	if task.Role == "coordinator" && b.cfg.ModelCoordinator != "" {
+	if (task.Role == "coordinator" || task.Role == "auditor") && b.cfg.ModelCoordinator != "" {
 		return b.cfg.ModelCoordinator
 	}
-	if task.Role != "coordinator" && b.cfg.ModelWorker != "" {
+	if task.Role != "coordinator" && task.Role != "auditor" && b.cfg.ModelWorker != "" {
 		return b.cfg.ModelWorker
 	}
 	return b.cfg.Model
@@ -482,7 +513,7 @@ func (b *AXBackend) resolveThinkingLevel(task orchestrator.WorkerTask) string {
 		return tl
 	}
 	switch task.Role {
-	case "coordinator", "integrator", "single":
+	case "coordinator", "auditor", "integrator", "single":
 		return strings.TrimSpace(b.cfg.ThinkingLevel)
 	default:
 		if tl := strings.TrimSpace(b.cfg.ThinkingLevelWorker); tl != "" {
@@ -529,6 +560,8 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		switch task.Role {
 		case "coordinator":
 			maxTurns = coordinatorFastMaxTurns
+		case "auditor":
+			maxTurns = auditorFastMaxTurns
 		case "integrator", "single":
 			if b.cfg.MaxTurns > 0 {
 				maxTurns = b.cfg.MaxTurns
@@ -544,7 +577,7 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		}
 	}
 	args = append(args, "--max-turns", strconv.Itoa(maxTurns))
-	if task.Role == "coordinator" {
+	if task.AllowTextOnly || task.Role == "coordinator" || task.Role == "auditor" {
 		args = append(args, "--allow-text-only")
 	}
 	if deadline, ok := ctx.Deadline(); ok {
@@ -557,7 +590,7 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		}
 		args = append(args, "--timeout", rem.Truncate(time.Second).String())
 	}
-	if b.cfg.FastPreflight != "" && task.Role != "coordinator" && task.Role != "test-writer" {
+	if b.cfg.FastPreflight != "" && !task.AllowTextOnly && task.Role != "coordinator" && task.Role != "test-writer" && task.Role != "auditor" {
 		args = append(args, "--preflight", b.cfg.FastPreflight)
 	}
 
@@ -657,14 +690,21 @@ func (b *AXBackend) forwardWorkerStderr(workerID string, stderr []byte) {
 	}
 }
 
-func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
+func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
 	idle := b.cfg.IdleGraceSeconds
-	sessionAgent := b.cfg.Agent
+	sessionAgent := strings.ToLower(strings.TrimSpace(agentName))
+	if sessionAgent == "" {
+		sessionAgent = strings.ToLower(strings.TrimSpace(b.cfg.Agent))
+	}
+	sessionModel := strings.TrimSpace(modelName)
+	if sessionModel == "" {
+		sessionModel = b.cfg.Model
+	}
 	req := &v1alpha1.CreateSessionRequest{
 		Atespace:           b.cfg.Atespace,
 		Agent:              sessionAgent,
 		SessionId:          uuid.NewString(),
-		Model:              b.cfg.Model,
+		Model:              sessionModel,
 		Workspace:          &v1alpha1.WorkspaceRef{Name: wsName},
 		Labels:             labels,
 		IdleSuspendSeconds: &idle,
@@ -677,14 +717,23 @@ func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]str
 	if b.cfg.Gateway != "" {
 		req.Gateway = &v1alpha1.GatewayRef{Name: b.cfg.Gateway}
 	}
-	if len(b.cfg.Env) > 0 {
-		keys := make([]string, 0, len(b.cfg.Env))
-		for k := range b.cfg.Env {
+	envMap := make(map[string]string, len(b.cfg.Env)+1)
+	for k, v := range b.cfg.Env {
+		envMap[k] = v
+	}
+	if sessionAgent == "agy" && sessionModel != "" {
+		if _, exists := envMap["AGY_MODEL"]; !exists {
+			envMap["AGY_MODEL"] = sessionModel
+		}
+	}
+	if len(envMap) > 0 {
+		keys := make([]string, 0, len(envMap))
+		for k := range envMap {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			req.Env = append(req.Env, &v1alpha1.EnvVar{Name: k, Value: b.cfg.Env[k]})
+			req.Env = append(req.Env, &v1alpha1.EnvVar{Name: k, Value: envMap[k]})
 		}
 	}
 	return req

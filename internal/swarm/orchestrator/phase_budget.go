@@ -1,0 +1,182 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package orchestrator
+
+import (
+	"context"
+	"time"
+)
+
+const (
+	coordBudgetPercent       = 12
+	coordBudgetFloor         = 30 * time.Second
+	coordBudgetCap           = 60 * time.Second
+	waveBudgetPercent        = 45
+	waveBudgetFloor          = 60 * time.Second
+	waveBudgetCap            = 210 * time.Second
+	specRound1BudgetPercent  = 55
+	auditorBudgetCap         = 60 * time.Second
+	minBudgetForHardPhaseMin = 120 * time.Second
+)
+
+// phaseBudget partitions a run's total wall-clock budget across orchestrator
+// phases so no stalled worker or coordinator can starve integration or Round 2
+// synthesis. When neither ctx nor Config.WallBudget provides a deadline,
+// enabled is false and no phase clamping is applied.
+type phaseBudget struct {
+	enabled  bool
+	total    time.Duration
+	deadline time.Time
+}
+
+func newPhaseBudget(ctx context.Context, wallBudget time.Duration, now time.Time) phaseBudget {
+	ctxDeadline, hasCtxDeadline := ctx.Deadline()
+	if wallBudget > 0 {
+		dl := now.Add(wallBudget)
+		total := wallBudget
+		if hasCtxDeadline && ctxDeadline.Before(dl) {
+			dl = ctxDeadline
+			if rem := dl.Sub(now); rem < total {
+				total = max(rem, 0)
+			}
+		}
+		if total <= 0 {
+			return phaseBudget{}
+		}
+		return phaseBudget{enabled: true, total: total, deadline: dl}
+	}
+	if !hasCtxDeadline {
+		return phaseBudget{}
+	}
+	rem := ctxDeadline.Sub(now)
+	if rem <= 0 {
+		return phaseBudget{}
+	}
+	return phaseBudget{enabled: true, total: rem, deadline: ctxDeadline}
+}
+
+func (p phaseBudget) remaining(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.deadline.Sub(now)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// coordinatorTimeout returns min(12% of total budget, 60s) with a 30s floor on
+// real (>=120s) budgets, clamped to remaining budget.
+func (p phaseBudget) coordinatorTimeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := p.total * coordBudgetPercent / 100
+	if p.total >= minBudgetForHardPhaseMin && d < coordBudgetFloor {
+		d = coordBudgetFloor
+	}
+	if d > coordBudgetCap {
+		d = coordBudgetCap
+	}
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
+// waveTimeout returns 45% of remaining budget (split across remainingWaves),
+// with a 60s floor (clamped to keep >=45% of remaining budget for integration)
+// on real (>=120s) budgets and a 210s cap.
+func (p phaseBudget) waveTimeout(now time.Time, remainingWaves int) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	if remainingWaves < 1 {
+		remainingWaves = 1
+	}
+	d := rem * waveBudgetPercent / 100 / time.Duration(remainingWaves)
+	if remainingWaves == 1 && p.total >= minBudgetForHardPhaseMin {
+		floor := min(waveBudgetFloor, rem*55/100)
+		if d < floor {
+			d = floor
+		}
+	}
+	if d > waveBudgetCap {
+		d = waveBudgetCap
+	}
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
+// specRound1Timeout returns 55% of remaining budget so Round 2 synthesis always
+// receives ~45% of the budget when Rounds > 1.
+func (p phaseBudget) specRound1Timeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := rem * specRound1BudgetPercent / 100
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
+// hasSpecAuditorBudget reports whether at least 25% of the total wall budget
+// remains for running the adversarial spec auditor and optional repair pass.
+func (p phaseBudget) hasSpecAuditorBudget(now time.Time) bool {
+	if !p.enabled {
+		return true
+	}
+	rem := p.remaining(now)
+	return rem > 0 && rem*4 >= p.total
+}
+
+// auditorTimeout bounds w-review itself so it cannot starve integrator-audit.
+func (p phaseBudget) auditorTimeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := min(rem/3, auditorBudgetCap)
+	if d <= 0 {
+		return rem
+	}
+	return d
+}
+
+func withPhaseTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}

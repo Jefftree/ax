@@ -79,13 +79,6 @@ var (
 	optPromptRe      = regexp.MustCompile(`(?i)(\b(optimi[sz]e|optimi[sz]ation|speedup|speed\s+up|throughput|benchmark|faster\s+than|performance\s+target|reduce\s+latency|reduce\s+allocations?)\b|ns/op|<\s*=?\s*\d+(?:\.\d+)?\s*ms\b)`)
 )
 
-var hypothesisAngles = []string{
-	"Focus on the smallest, most surgical fix preserving existing structure.",
-	"Focus on a clean structural or algorithmic redesign targeting the root cause.",
-	"Focus on low-allocation, minimal-contention concurrency and fast-path execution.",
-	"Focus on a defensive implementation with strict invariants and edge-case coverage.",
-}
-
 // SelectStrategy resolves StrategyAuto from prompt intent.
 func SelectStrategy(prompt string, requested Strategy) Strategy {
 	return SelectStrategyForRepo(prompt, "", requested)
@@ -232,7 +225,9 @@ func hasNonStubGoFiles(repoDir string) bool {
 // WorkerTask describes a single worker execution unit.
 type WorkerTask struct {
 	WorkerID       string
-	Role           string // "coordinator", "worker", "test-writer", "integrator", "speculative", or "single"
+	Role           string // "coordinator", "auditor", "worker", "test-writer", "integrator", "speculative", or "single"
+	Agent          string // optional per-role harness override: "fast", "agy", "claude", or "codex"
+	AllowTextOnly  bool
 	Prompt         string
 	WorkDir        string
 	BaseSHA        string
@@ -311,6 +306,12 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	if task.Role != "" {
 		cmd.Env = append(cmd.Env, "AX_SWARM_ROLE="+task.Role)
 	}
+	if task.Agent != "" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_AGENT="+task.Agent)
+	}
+	if task.AllowTextOnly {
+		cmd.Env = append(cmd.Env, "AX_SWARM_ALLOW_TEXT_ONLY=1")
+	}
 	if task.Model != "" {
 		cmd.Env = append(cmd.Env, "AX_SWARM_MODEL="+task.Model)
 	}
@@ -377,15 +378,20 @@ type Config struct {
 	VerifyTimeout       time.Duration
 	MaxTokens           int64
 	MaxWallClock        time.Duration
+	WallBudget          time.Duration
 	StallTimeout        time.Duration
 	StallMaxRepeats     int
 	ClaimTTL            time.Duration
 	ContractFirst       *bool
 	WithTestWriter      *bool
+	WithSpecAuditor     *bool
 	StopOnFirstPass     *bool
 	Rounds              int
 	AutoSingleThreshold int
 	MaxTurns            int
+	AgentCoordinator    string
+	AgentWorker         string
+	AgentIntegrator     string
 	ModelCoordinator    string
 	ModelWorker         string
 	Temperature         *float64
@@ -451,7 +457,7 @@ func New(cfg Config) (*Orchestrator, error) {
 
 func (o *Orchestrator) thinkingLevelForRole(role string) string {
 	switch role {
-	case "coordinator", "integrator", "single":
+	case "coordinator", "auditor", "integrator", "single":
 		return strings.TrimSpace(o.cfg.ThinkingLevel)
 	default:
 		if tl := strings.TrimSpace(o.cfg.ThinkingLevelWorker); tl != "" {
@@ -461,9 +467,26 @@ func (o *Orchestrator) thinkingLevelForRole(role string) string {
 	}
 }
 
+func (o *Orchestrator) agentForRole(role string) string {
+	switch role {
+	case "coordinator", "auditor":
+		return strings.TrimSpace(o.cfg.AgentCoordinator)
+	case "integrator":
+		if a := strings.TrimSpace(o.cfg.AgentIntegrator); a != "" {
+			return a
+		}
+		return strings.TrimSpace(o.cfg.AgentWorker)
+	default:
+		return strings.TrimSpace(o.cfg.AgentWorker)
+	}
+}
+
 func (o *Orchestrator) maxTurnsForRole(role string) int {
 	if role == "coordinator" {
 		return DefaultCoordinatorMaxTurns
+	}
+	if role == "auditor" {
+		return DefaultAuditorMaxTurns
 	}
 	if o.cfg.MaxTurns > 0 {
 		return o.cfg.MaxTurns
@@ -489,6 +512,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		ctx, cancel = context.WithTimeout(ctx, o.cfg.MaxWallClock)
 		defer cancel()
 	}
+	pb := newPhaseBudget(ctx, o.cfg.WallBudget, start)
 
 	origBoard := o.cfg.Board
 	ownsBoard := false
@@ -577,11 +601,11 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	switch strat {
 	case StrategySpeculative:
-		o.runSpeculative(ctx, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+		o.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
 	case StrategySingle:
-		o.runCollab(ctx, b, g, budget, stall, boardURL, "", token, &res, true)
+		o.runCollab(ctx, pb, b, g, budget, stall, boardURL, "", token, &res, true)
 	default:
-		o.runCollab(ctx, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res, false)
+		o.runCollab(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res, false)
 	}
 
 	res.BaseSHA = g.BaseSHA()
@@ -594,6 +618,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 func (o *Orchestrator) runCollab(
 	ctx context.Context,
+	pb phaseBudget,
 	b board.Store,
 	g *gate.Gate,
 	budget *BudgetTracker,
@@ -607,7 +632,7 @@ func (o *Orchestrator) runCollab(
 	if singleOnly {
 		subtasks = []SubtaskSpec{{WorkerID: "single-1", Prompt: o.cfg.Prompt}}
 	} else if len(subtasks) == 0 && o.useContractFirst() {
-		subtasks, sharedTypes, committedPath = o.planContractFirst(ctx, b, g, budget, boardURL, token)
+		subtasks, sharedTypes, committedPath = o.planContractFirst(ctx, pb, b, g, budget, boardURL, token)
 	}
 	if len(subtasks) == 0 {
 		subtasks = decomposeFiles(o.cfg.RepoDir, o.cfg.Prompt, o.cfg.Workers)
@@ -662,7 +687,18 @@ func (o *Orchestrator) runCollab(
 	}
 
 	withTestWriter := o.useTestWriter(singleOnly)
-	twCtx, cancelTW := context.WithCancel(ctx)
+	var (
+		twCtx    context.Context
+		cancelTW context.CancelFunc
+	)
+	if !singleOnly && pb.enabled {
+		if twDur := pb.waveTimeout(time.Now(), 1); twDur > 0 {
+			twCtx, cancelTW = context.WithTimeout(ctx, twDur)
+		}
+	}
+	if twCtx == nil {
+		twCtx, cancelTW = context.WithCancel(ctx)
+	}
 	var twCh <-chan testWriterOutcome
 	defer func() {
 		cancelTW()
@@ -687,6 +723,11 @@ func (o *Orchestrator) runCollab(
 		if waveIdx == 0 && withTestWriter {
 			twCh = o.startTestWriter(twCtx, g, budget, boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath, subtasks)
 		}
+		waveCtx := ctx
+		cancelWave := func() {}
+		if !singleOnly && pb.enabled {
+			waveCtx, cancelWave = withPhaseTimeout(ctx, pb.waveTimeout(time.Now(), len(waves)-waveIdx))
+		}
 		deferVerify := len(wave) > 1 && len(o.cfg.VerifyCmd) > 0
 		var (
 			wg         sync.WaitGroup
@@ -696,16 +737,18 @@ func (o *Orchestrator) runCollab(
 			wg.Add(1)
 			go func(spec SubtaskSpec) {
 				defer wg.Done()
-				wt, err := createWorktree(ctx, o.cfg.RepoDir, g.BaseSHA())
+				wt, err := createWorktree(waveCtx, o.cfg.RepoDir, g.BaseSHA())
 				if err != nil {
 					recordErr(spec.WorkerID, err.Error())
-					stall.RecordError(spec.WorkerID, err.Error())
+					if waveCtx.Err() == nil {
+						stall.RecordError(spec.WorkerID, err.Error())
+					}
 					return
 				}
 				defer removeWorktree(o.cfg.RepoDir, wt)
 
 				if len(spec.OwnedPaths) > 0 {
-					if _, err := b.Claim(ctx, spec.WorkerID, spec.OwnedPaths, o.cfg.ClaimTTL); err != nil {
+					if _, err := b.Claim(waveCtx, spec.WorkerID, spec.OwnedPaths, o.cfg.ClaimTTL); err != nil {
 						_, _ = b.Post(ctx, board.Entry{
 							Kind: board.KindMessage,
 							From: "orchestrator",
@@ -713,7 +756,9 @@ func (o *Orchestrator) runCollab(
 							Body: "claim conflict: " + err.Error(),
 						})
 						recordErr(spec.WorkerID, "claim conflict: "+err.Error())
-						stall.RecordError(spec.WorkerID, err.Error())
+						if waveCtx.Err() == nil {
+							stall.RecordError(spec.WorkerID, err.Error())
+						}
 						return
 					}
 					defer func() { _ = b.Release(context.Background(), spec.WorkerID, nil) }()
@@ -725,27 +770,30 @@ func (o *Orchestrator) runCollab(
 						recordErr(spec.WorkerID, "budget exceeded: "+reason)
 						return
 					}
-					if ctx.Err() != nil {
-						recordErr(spec.WorkerID, ctx.Err().Error())
+					if waveCtx.Err() != nil {
+						recordErr(spec.WorkerID, waveCtx.Err().Error())
 						return
 					}
 					baseSHA := g.BaseSHA()
 					if attempt > 0 {
-						if err := resetWorktree(ctx, wt, baseSHA); err != nil {
+						if err := resetWorktree(waveCtx, wt, baseSHA); err != nil {
 							recordErr(spec.WorkerID, err.Error())
-							stall.RecordError(spec.WorkerID, err.Error())
+							if waveCtx.Err() == nil {
+								stall.RecordError(spec.WorkerID, err.Error())
+							}
 							return
 						}
 					}
 					var basePatch string
 					if baseSHA != g.OrigBaseSHA() {
-						if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
+						if p, perr := gitDiffBetween(waveCtx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
 							basePatch = p
 						}
 					}
 					task := WorkerTask{
 						WorkerID:       spec.WorkerID,
 						Role:           workerRole,
+						Agent:          o.agentForRole(workerRole),
 						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback, deferVerify, liveBoardURL != ""),
 						WorkDir:        wt,
 						BaseSHA:        baseSHA,
@@ -762,12 +810,15 @@ func (o *Orchestrator) runCollab(
 						ThinkingLevel:  o.thinkingLevelForRole(workerRole),
 						MaxTurns:       o.maxTurnsForRole(workerRole),
 					}
-					wres, err := o.cfg.Backend.RunWorker(ctx, task)
+					wres, err := o.cfg.Backend.RunWorker(waveCtx, task)
 					budget.AddResult(wres)
 					if err != nil {
 						feedback = err.Error()
 						recordErr(spec.WorkerID, feedback)
 						rejected.Add(1)
+						if waveCtx.Err() != nil {
+							return
+						}
 						if stall.RecordError(spec.WorkerID, feedback) {
 							return
 						}
@@ -784,10 +835,13 @@ func (o *Orchestrator) runCollab(
 					patch := wres.Patch
 					if patch == "" {
 						var perr error
-						patch, perr = gate.CaptureDiff(ctx, wt)
+						patch, perr = gate.CaptureDiff(waveCtx, wt)
 						if perr != nil {
 							feedback = perr.Error()
 							recordErr(spec.WorkerID, feedback)
+							if waveCtx.Err() != nil {
+								return
+							}
 							if stall.RecordError(spec.WorkerID, feedback) {
 								return
 							}
@@ -798,7 +852,7 @@ func (o *Orchestrator) runCollab(
 						recordErr(spec.WorkerID, "empty patch")
 						return
 					}
-					gres := g.Submit(ctx, gate.Submission{
+					gres := g.Submit(waveCtx, gate.Submission{
 						Worker:     spec.WorkerID,
 						BaseSHA:    baseSHA,
 						Patch:      patch,
@@ -817,6 +871,9 @@ func (o *Orchestrator) runCollab(
 					rejected.Add(1)
 					feedback = strings.TrimSpace(gres.Error + "\n" + gres.Output)
 					recordErr(spec.WorkerID, feedback)
+					if waveCtx.Err() != nil {
+						return
+					}
 					if stall.RecordError(spec.WorkerID, feedback) {
 						return
 					}
@@ -824,6 +881,7 @@ func (o *Orchestrator) runCollab(
 			}(st)
 		}
 		wg.Wait()
+		cancelWave()
 
 		isLastWave := waveIdx == len(waves)-1
 		waveIncomplete := collectIncomplete(wave)
@@ -863,7 +921,7 @@ func (o *Orchestrator) runCollab(
 			twOut := <-twCh
 			twCh = nil
 			if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
-				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, b, g, budget, boardURL, liveBoardURL, token, twOut.content, allIncomplete, &merged)
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.content, allIncomplete, &merged)
 				if fallbackErr != "" {
 					waveVerifyErr = fallbackErr
 				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
@@ -928,17 +986,19 @@ func (o *Orchestrator) runCollab(
 }
 
 type specAttempt struct {
-	worker  string
-	patch   string
-	score   float64
-	runtime time.Duration
-	passed  bool
-	output  string
-	errMsg  string
+	worker         string
+	patch          string
+	score          float64
+	runtime        time.Duration
+	profileSummary string
+	passed         bool
+	output         string
+	errMsg         string
 }
 
 func (o *Orchestrator) runSpeculative(
 	ctx context.Context,
+	pb phaseBudget,
 	b board.Store,
 	g *gate.Gate,
 	budget *BudgetTracker,
@@ -959,9 +1019,21 @@ func (o *Orchestrator) runSpeculative(
 		attemptsMu.Unlock()
 	}
 
+	rounds := max(1, o.cfg.Rounds)
 	isOpt := isOptimizationPrompt(o.cfg.Prompt)
 	stopOnFirst := (o.cfg.StopOnFirstPass == nil || *o.cfg.StopOnFirstPass) && !isOpt
-	roundCtx, cancelRound := context.WithCancel(ctx)
+	var (
+		roundCtx    context.Context
+		cancelRound context.CancelFunc
+	)
+	if rounds > 1 && pb.enabled {
+		if r1Dur := pb.specRound1Timeout(time.Now()); r1Dur > 0 {
+			roundCtx, cancelRound = context.WithTimeout(ctx, r1Dur)
+		}
+	}
+	if roundCtx == nil {
+		roundCtx, cancelRound = context.WithCancel(ctx)
+	}
 	defer cancelRound()
 
 	var (
@@ -977,9 +1049,9 @@ func (o *Orchestrator) runSpeculative(
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	for i := 0; i < o.cfg.Workers; i++ {
 		workerID := fmt.Sprintf("spec-%d", i+1)
-		angle := hypothesisAngles[i%len(hypothesisAngles)]
+		persona := speculativePersona(i, isOpt)
 		wg.Add(1)
-		go func(id, hint string) {
+		go func(id string, p specPersona) {
 			defer wg.Done()
 			if exceeded, _ := budget.Exceeded(); exceeded {
 				return
@@ -1001,7 +1073,7 @@ func (o *Orchestrator) runSpeculative(
 			}
 			defer removeWorktree(o.cfg.RepoDir, wt)
 
-			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, hint)
+			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle (%s): %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, p.Name, p.Instruction)
 			if isOpt {
 				prompt += "\n" + optimizationBenchmarkHint
 			}
@@ -1011,6 +1083,7 @@ func (o *Orchestrator) runSpeculative(
 			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
+				Agent:          o.agentForRole("speculative"),
 				Prompt:         prompt,
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
@@ -1026,7 +1099,8 @@ func (o *Orchestrator) runSpeculative(
 			budget.AddResult(wres)
 			if err != nil {
 				if roundCtx.Err() != nil && ctx.Err() == nil {
-					// Cancelled early because a sibling already passed with Score >= 1.0.
+					// Cancelled early because a sibling already passed with Score >= 1.0
+					// or Round 1 hit its phase budget ceiling.
 					if earlyStopped.Load() {
 						cancelledSiblings.Add(1)
 					}
@@ -1085,13 +1159,14 @@ func (o *Orchestrator) runSpeculative(
 				Summary: wres.Summary,
 			})
 			recordAttempt(specAttempt{
-				worker:  id,
-				patch:   patch,
-				score:   gres.Score,
-				runtime: gres.Runtime,
-				passed:  gres.Accepted,
-				output:  gres.Output,
-				errMsg:  gres.Error,
+				worker:         id,
+				patch:          patch,
+				score:          gres.Score,
+				runtime:        gres.Runtime,
+				profileSummary: gres.ProfileSummary,
+				passed:         gres.Accepted,
+				output:         gres.Output,
+				errMsg:         gres.Error,
 			})
 			if gres.Accepted {
 				accepted.Add(1)
@@ -1107,13 +1182,12 @@ func (o *Orchestrator) runSpeculative(
 					cancelledSiblings.Add(1)
 				}
 			}
-		}(workerID, angle)
+		}(workerID, persona)
 	}
 	wg.Wait()
 	cancelRound()
 	res.CancelledSiblings = int(cancelledSiblings.Load())
 
-	rounds := max(1, o.cfg.Rounds)
 	for round := 2; round <= rounds; round++ {
 		if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
 			break
@@ -1134,6 +1208,7 @@ func (o *Orchestrator) runSpeculative(
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       synthID,
 			Role:           "speculative",
+			Agent:          o.agentForRole("integrator"),
 			Prompt:         synthPrompt,
 			WorkDir:        wt,
 			BaseSHA:        origSHA,
@@ -1175,13 +1250,14 @@ func (o *Orchestrator) runSpeculative(
 			Summary: wres.Summary,
 		})
 		recordAttempt(specAttempt{
-			worker:  synthID,
-			patch:   patch,
-			score:   gres.Score,
-			runtime: gres.Runtime,
-			passed:  gres.Accepted,
-			output:  gres.Output,
-			errMsg:  gres.Error,
+			worker:         synthID,
+			patch:          patch,
+			score:          gres.Score,
+			runtime:        gres.Runtime,
+			profileSummary: gres.ProfileSummary,
+			passed:         gres.Accepted,
+			output:         gres.Output,
+			errMsg:         gres.Error,
 		})
 		if gres.Accepted {
 			accepted.Add(1)
@@ -1247,7 +1323,7 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 		} else {
 			fmt.Fprintf(&sb, "\nRound %d synthesis (optimization): previous attempts did not reach SCORE >= 1.0. ", round)
 		}
-		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below and optimize further.\n")
+		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below, use the benchmark/profile hotspots to eliminate remaining CPU and allocation bottlenecks, and optimize further.\n")
 		sb.WriteString(optimizationBenchmarkHint + "\n")
 	} else {
 		fmt.Fprintf(&sb, "\nRound %d synthesis: previous attempts did not reach SCORE >= 1.0. ", round)
@@ -1262,6 +1338,11 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 			}
 		}
 		fmt.Fprintf(&sb, "\n### Attempt %d (%s, %s, score=%.4f)\n", i+1, a.worker, status, a.score)
+		if ps := strings.TrimSpace(a.profileSummary); ps != "" {
+			sb.WriteString("Profile & benchmark summary:\n```\n")
+			sb.WriteString(truncateError(ps, 2048))
+			sb.WriteString("\n```\n")
+		}
 		sb.WriteString("Diff:\n```diff\n")
 		sb.WriteString(truncateError(a.patch, 12*1024))
 		sb.WriteString("\n```\n")
@@ -1550,6 +1631,7 @@ func (o *Orchestrator) runWaveIntegrator(
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       workerID,
 		Role:           "integrator",
+		Agent:          o.agentForRole("integrator"),
 		Prompt:         prompt,
 		WorkDir:        wt,
 		BaseSHA:        baseSHA,

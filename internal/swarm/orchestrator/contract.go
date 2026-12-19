@@ -22,6 +22,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/gate"
@@ -57,6 +58,7 @@ func (o *Orchestrator) useContractFirst() bool {
 // it returns nil so the caller falls back to round-robin decomposition.
 func (o *Orchestrator) planContractFirst(
 	ctx context.Context,
+	pb phaseBudget,
 	b board.Store,
 	g *gate.Gate,
 	budget *BudgetTracker,
@@ -65,8 +67,11 @@ func (o *Orchestrator) planContractFirst(
 	if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
 		return nil, "", ""
 	}
+	coordCtx, cancelCoord := withPhaseTimeout(ctx, pb.coordinatorTimeout(time.Now()))
+	defer cancelCoord()
+
 	baseSHA := g.BaseSHA()
-	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
+	wt, err := createWorktree(coordCtx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
 		return nil, "", ""
 	}
@@ -75,9 +80,11 @@ func (o *Orchestrator) planContractFirst(
 	files := listRepoFiles(o.cfg.RepoDir)
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	coordPrompt := buildCoordinatorPrompt(o.cfg.Prompt, files, starterSection, o.cfg.Workers)
-	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+	wres, err := o.cfg.Backend.RunWorker(coordCtx, WorkerTask{
 		WorkerID:       "coordinator",
 		Role:           "coordinator",
+		Agent:          o.agentForRole("coordinator"),
+		AllowTextOnly:  true,
 		Prompt:         coordPrompt,
 		WorkDir:        wt,
 		BaseSHA:        baseSHA,

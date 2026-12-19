@@ -184,6 +184,9 @@ func runSwarm(ctx context.Context, args []string) error {
 	atespace := fs.String("atespace", v1alpha1.DefaultAtespace, "AX atespace (ax backend)")
 	gateway := fs.String("gateway", "gemini-gw", "AX egress gateway name (ax backend)")
 	agentName := fs.String("agent", "agy", "agent harness name: agy, claude, codex, or fast (ax backend)")
+	agentCoordinator := fs.String("agent-coordinator", "", "optional agent harness override for coordinator and spec auditor: fast, agy, claude, or codex")
+	agentWorker := fs.String("agent-worker", "", "optional agent harness override for workers, test-writer, and speculative attempts: fast, agy, claude, or codex")
+	agentIntegrator := fs.String("agent-integrator", "", "optional agent harness override for integrator and speculative synthesis turns: fast, agy, claude, or codex")
 	modelName := fs.String("model", "", "optional model override (ax backend)")
 	modelCoordinator := fs.String("model-coordinator", "", "optional model override for coordinator turns")
 	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
@@ -195,6 +198,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	chunkTimeout := fs.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout for fast agent workers")
 	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 3 coordinator, 30 integrator/single)")
 	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab mode when repo has zero *_test.go files")
+	withSpecAuditor := fs.Bool("with-spec-auditor", true, "run a fast adversarial spec auditor (w-review) after contract tests pass in collab mode")
 	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
 	rounds := fs.Int("rounds", 1, "speculative rounds (>1 runs cross-branch synthesis on top 2 attempts when SCORE < 1.0)")
 	autoSingleThreshold := fs.Int("auto-single-threshold", 0, "when --mode=auto and total starter .go bytes <= threshold (and <=6 files), route directly to single (0 disables)")
@@ -207,6 +211,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
 	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
+	wallBudget := fs.Duration("wall-budget", 0, "optional explicit wall-time budget for per-phase deadline partitioning (e.g. 460s; defaults to --timeout)")
 	liveBoardURL := fs.String("live-board-url", os.Getenv("AX_SWARM_LIVE_BOARD_URL"), "optional in-cluster live swarm board base URL passed to workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090)")
 	boardAdminURL := fs.String("board-admin-url", os.Getenv("AX_SWARM_BOARD_ADMIN_URL"), "optional local/admin URL for registering swarm boards (e.g. http://127.0.0.1:18090; defaults to --live-board-url)")
 	boardAdminToken := fs.String("board-admin-token", os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"), "optional admin bearer token for swarm board registration")
@@ -235,6 +240,32 @@ func runSwarm(ctx context.Context, args []string) error {
 	promptBytes, err := os.ReadFile(pp)
 	if err != nil {
 		return fmt.Errorf("read prompt %s: %w", pp, err)
+	}
+
+	defaultAgent, err := parseAgentFlag("--agent", *agentName, false)
+	if err != nil {
+		return err
+	}
+	coordAgent, err := parseAgentFlag("--agent-coordinator", *agentCoordinator, true)
+	if err != nil {
+		return err
+	}
+	if coordAgent == "" {
+		coordAgent = defaultAgent
+	}
+	workerAgent, err := parseAgentFlag("--agent-worker", *agentWorker, true)
+	if err != nil {
+		return err
+	}
+	if workerAgent == "" {
+		workerAgent = defaultAgent
+	}
+	integAgent, err := parseAgentFlag("--agent-integrator", *agentIntegrator, true)
+	if err != nil {
+		return err
+	}
+	if integAgent == "" {
+		integAgent = defaultAgent
 	}
 
 	var tempPtr *float64
@@ -277,7 +308,7 @@ func runSwarm(ctx context.Context, args []string) error {
 		}
 		defer conn.Close()
 		var extraEnv map[string]string
-		if *modelName != "" && *agentName == "agy" {
+		if *modelName != "" && defaultAgent == "agy" {
 			extraEnv = map[string]string{"AGY_MODEL": *modelName}
 		}
 		axb, berr := axbackend.New(axbackend.Config{
@@ -285,7 +316,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			AgentClient:         v1alpha1.NewAgentServiceClient(conn),
 			Atespace:            *atespace,
 			Gateway:             *gateway,
-			Agent:               *agentName,
+			Agent:               defaultAgent,
 			Model:               *modelName,
 			ModelCoordinator:    coordModel,
 			ModelWorker:         workerModel,
@@ -352,6 +383,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			wres, werr = backend.RunWorker(runCtx, orchestrator.WorkerTask{
 				WorkerID:       "single-1",
 				Role:           "single",
+				Agent:          workerAgent,
 				Prompt:         prompt,
 				WorkDir:        absDir,
 				Attempt:        attempt,
@@ -425,6 +457,7 @@ func runSwarm(ctx context.Context, args []string) error {
 
 	stopFirst := *stopOnFirstPass
 	withTW := *withTestWriter
+	withSA := *withSpecAuditor
 	orch, err := orchestrator.New(orchestrator.Config{
 		RepoDir:             absDir,
 		Prompt:              string(promptBytes),
@@ -436,11 +469,16 @@ func runSwarm(ctx context.Context, args []string) error {
 		VerifyTimeout:       2 * time.Minute,
 		MaxTokens:           *maxTokens,
 		MaxWallClock:        *timeout,
+		WallBudget:          *wallBudget,
 		WithTestWriter:      &withTW,
+		WithSpecAuditor:     &withSA,
 		StopOnFirstPass:     &stopFirst,
 		Rounds:              *rounds,
 		AutoSingleThreshold: *autoSingleThreshold,
 		MaxTurns:            *maxTurns,
+		AgentCoordinator:    coordAgent,
+		AgentWorker:         workerAgent,
+		AgentIntegrator:     integAgent,
 		ModelCoordinator:    coordModel,
 		ModelWorker:         workerModel,
 		Temperature:         tempPtr,
@@ -529,6 +567,22 @@ func shellArgv(cmd string) []string {
 		return nil
 	}
 	return []string{"bash", "-c", cmd}
+}
+
+func parseAgentFlag(flagName, raw string, allowEmpty bool) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		if allowEmpty {
+			return "", nil
+		}
+		return "", fmt.Errorf("%s is required (want fast, agy, claude, or codex)", flagName)
+	}
+	switch v {
+	case "fast", "agy", "claude", "codex":
+		return v, nil
+	default:
+		return "", fmt.Errorf("unsupported %s %q (want fast, agy, claude, or codex)", flagName, raw)
+	}
 }
 
 func defaultEnv(key, fallback string) string {
