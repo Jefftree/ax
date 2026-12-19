@@ -61,12 +61,15 @@ type mockAXServer struct {
 	execCalls       []mockExecCall
 
 	// Stream scripting per sessionID.
-	eventsBySession map[string][]*v1alpha1.Event
-	streamDrops     map[string][]error // injected once per StreamEvents call when non-empty
-	diffBySession   map[string]string
-	fastAgentStdout string
-	fastAgentStderr string
-	streamSinceSeqs []int64
+	eventsBySession   map[string][]*v1alpha1.Event
+	streamDrops       map[string][]error // injected once per StreamEvents call when non-empty
+	diffBySession     map[string]string
+	fastAgentStdout   string
+	fastAgentStderr   string
+	fastAgentExitCode int32
+	execHook          func(ctx context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error)
+	idleErr           string
+	streamSinceSeqs   []int64
 }
 
 func newMockAXServer() *mockAXServer {
@@ -164,6 +167,7 @@ func (m *mockAXServer) SendEvents(_ context.Context, req *v1alpha1.SendEventsReq
 			Type: &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{
 				State: v1alpha1.SessionState_SESSION_STATE_IDLE,
 				Usage: &v1alpha1.Usage{TotalTokens: 1234},
+				Error: m.idleErr,
 			}},
 		},
 	)
@@ -204,9 +208,8 @@ func (m *mockAXServer) StreamEvents(req *v1alpha1.StreamEventsRequest, stream gr
 	return nil
 }
 
-func (m *mockAXServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+func (m *mockAXServer) ExecSession(ctx context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	envCopy := make(map[string]string, len(req.GetEnv()))
 	for k, v := range req.GetEnv() {
 		envCopy[k] = v
@@ -218,12 +221,23 @@ func (m *mockAXServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionR
 		stdin:     string(req.GetStdin()),
 		env:       envCopy,
 	})
+	hook := m.execHook
+	fastStdout := m.fastAgentStdout
+	fastStderr := m.fastAgentStderr
+	fastExit := m.fastAgentExitCode
+	diff := m.diffBySession[req.GetSessionId()]
+	m.mu.Unlock()
+
+	if hook != nil {
+		if resp, err := hook(ctx, req); resp != nil || err != nil {
+			return resp, err
+		}
+	}
 	joined := strings.Join(req.GetCommand(), " ")
-	if strings.Contains(joined, "ax-swarm-agent") && m.fastAgentStdout != "" {
-		return &v1alpha1.ExecSessionResponse{ExitCode: 0, Stdout: []byte(m.fastAgentStdout), Stderr: []byte(m.fastAgentStderr)}, nil
+	if strings.Contains(joined, "ax-swarm-agent") && (fastStdout != "" || fastExit != 0) {
+		return &v1alpha1.ExecSessionResponse{ExitCode: fastExit, Stdout: []byte(fastStdout), Stderr: []byte(fastStderr)}, nil
 	}
 	if strings.Contains(joined, "git diff") {
-		diff := m.diffBySession[req.GetSessionId()]
 		if diff == "" {
 			diff = "diff --git a/main.go b/main.go\n+edited\n"
 		}
@@ -1045,4 +1059,148 @@ func TestAXBackendHeterogeneousModelsAndRoleModels(t *testing.T) {
 	if !sawSynthCarbon || !sawAuditNeon {
 		t.Fatalf("expected ModelIntegrator=gemini-4-carbon (%v) and ModelAuditor=gemini-4-neon (%v)", sawSynthCarbon, sawAuditNeon)
 	}
+}
+
+func TestAXBackendPartialDiffSalvageAndBuilderMaxTurns(t *testing.T) {
+	t.Run("salvages diff on fast worker max turns error and defaults builder to 32 turns", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		mock.fastAgentExitCode = 1
+		mock.fastAgentStdout = `{"summary":"partial","tokens":500,"prompt_tokens":400,"output_tokens":100,"error":"max turns reached (32)"}` + "\n"
+		var logBuf bytes.Buffer
+		dir := makeStarterDir(t)
+
+		b, err := New(Config{
+			AXClient:    axClient,
+			AgentClient: agentClient,
+			Agent:       "fast",
+			Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+			Log:         &logBuf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, werr := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+			WorkerID: "b1",
+			Role:     "builder",
+			Prompt:   "implement all",
+			WorkDir:  dir,
+		})
+		if werr == nil || !strings.Contains(werr.Error(), "salvaged=true") || !strings.Contains(werr.Error(), "max turns reached (32)") {
+			t.Fatalf("expected salvaged max-turns error, got werr=%v", werr)
+		}
+		if !res.Partial || !strings.Contains(res.Patch, "+edited") {
+			t.Fatalf("expected Partial=true with salvaged patch, got %+v", res)
+		}
+		if res.Tokens != 500 || res.Error != "max turns reached (32)" {
+			t.Fatalf("unexpected token/error fields: %+v", res)
+		}
+		if !strings.Contains(logBuf.String(), "salvaged=true") {
+			t.Fatalf("expected salvaged=true log entry, got %q", logBuf.String())
+		}
+		if len(mock.execCalls) < 2 || !strings.Contains(strings.Join(mock.execCalls[0].command, " "), "--max-turns 32") {
+			t.Fatalf("expected builder default --max-turns 32, got execCalls=%+v", mock.execCalls)
+		}
+	})
+
+	t.Run("salvages diff on cancelled straggler context via WithoutCancel", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		var (
+			mu            sync.Mutex
+			diffCtxAlive  bool
+			agentReturned bool
+		)
+		mock.execHook = func(ctx context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+			joined := strings.Join(req.GetCommand(), " ")
+			if strings.Contains(joined, "ax-swarm-agent") {
+				<-ctx.Done()
+				mu.Lock()
+				agentReturned = true
+				mu.Unlock()
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			if strings.Contains(joined, "git diff") {
+				mu.Lock()
+				diffCtxAlive = ctx.Err() == nil
+				mu.Unlock()
+				return &v1alpha1.ExecSessionResponse{ExitCode: 0, Stdout: []byte("diff --git a/main.go b/main.go\n+salvaged-from-cancel\n")}, nil
+			}
+			return nil, nil
+		}
+
+		dir := makeStarterDir(t)
+		b, err := New(Config{
+			AXClient:    axClient,
+			AgentClient: agentClient,
+			Agent:       "fast",
+			Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+
+		res, werr := b.RunWorker(ctx, orchestrator.WorkerTask{
+			WorkerID: "b3",
+			Role:     "builder",
+			Prompt:   "slow work",
+			WorkDir:  dir,
+		})
+		if werr == nil || !strings.Contains(werr.Error(), "salvaged=true") {
+			t.Fatalf("expected salvaged error on cancelled context, got %v", werr)
+		}
+		if !res.Partial || !strings.Contains(res.Patch, "+salvaged-from-cancel") {
+			t.Fatalf("expected salvaged patch on cancel, got %+v", res)
+		}
+		mu.Lock()
+		gotAlive, gotReturned := diffCtxAlive, agentReturned
+		mu.Unlock()
+		if !gotReturned || !gotAlive {
+			t.Fatalf("expected live WithoutCancel context on salvage captureDiff (returned=%v alive=%v)", gotReturned, gotAlive)
+		}
+	})
+
+	t.Run("salvages diff on session worker error and skips salvage on text-only auditor", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		mock.idleErr = "stuck loop detected"
+		dir := makeStarterDir(t)
+
+		b, err := New(Config{
+			AXClient:           axClient,
+			AgentClient:        agentClient,
+			Agent:              "agy",
+			Image:              "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+			ReconnectBaseDelay: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, werr := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+			WorkerID: "b1",
+			Role:     "builder",
+			Prompt:   "fix",
+			WorkDir:  dir,
+		})
+		if werr == nil || !res.Partial || !strings.Contains(res.Patch, "+edited") {
+			t.Fatalf("expected session worker partial salvage, got res=%+v err=%v", res, werr)
+		}
+
+		beforeCalls := len(mock.execCalls)
+		audRes, audErr := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+			WorkerID:      "w-review",
+			Role:          "auditor",
+			AllowTextOnly: true,
+			Prompt:        "audit",
+			WorkDir:       dir,
+		})
+		if audErr == nil || audRes.Partial || audRes.Patch != "" {
+			t.Fatalf("expected auditor to skip partial diff salvage, got res=%+v err=%v", audRes, audErr)
+		}
+		if len(mock.execCalls) != beforeCalls {
+			t.Fatalf("expected zero ExecSession calls on failed auditor, got +%d", len(mock.execCalls)-beforeCalls)
+		}
+	})
 }

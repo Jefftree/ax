@@ -184,6 +184,48 @@ func TestAXSwarmCLISubcommands(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), `"hello "`) {
 		t.Fatalf("diff --apply did not patch greet.go: %s (err=%v)", string(data), err)
 	}
+
+	// Test `ax swarm board` (human-readable, --kind filter, and --json).
+	stdout.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "board", []string{"cli-swarm-1"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm board: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Swarm: cli-swarm-1 (Succeeded)") || !strings.Contains(stdout.String(), "artifact") {
+		t.Fatalf("unexpected board output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "board", []string{"cli-swarm-1", "--kind", "artifact", "--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm board --json: %v", err)
+	}
+	var boardOut swarmBoardJSON
+	if err := json.Unmarshal(stdout.Bytes(), &boardOut); err != nil {
+		t.Fatalf("unmarshal board JSON %q: %v", stdout.String(), err)
+	}
+	if boardOut.SwarmID != "cli-swarm-1" || len(boardOut.Entries) == 0 || boardOut.Entries[0].Kind != "artifact" {
+		t.Fatalf("unexpected board JSON: %+v", boardOut)
+	}
+
+	// Test `ax swarm metrics` (single-swarm and fleet, human-readable and --json).
+	stdout.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "metrics", []string{"cli-swarm-1"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm metrics <id>: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "850 total") || !strings.Contains(stdout.String(), "cache hit") {
+		t.Fatalf("unexpected single metrics output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "metrics", []string{"--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm metrics --json: %v", err)
+	}
+	var fleetOut swarmFleetMetricsJSON
+	if err := json.Unmarshal(stdout.Bytes(), &fleetOut); err != nil {
+		t.Fatalf("unmarshal fleet metrics JSON %q: %v", stdout.String(), err)
+	}
+	if fleetOut.TotalSwarms != 1 || fleetOut.Succeeded != 1 || fleetOut.TotalTokens != 850 {
+		t.Fatalf("unexpected fleet metrics JSON: %+v", fleetOut)
+	}
 }
 
 func TestAXSwarmCLIAsyncAndCancel(t *testing.T) {
@@ -278,5 +320,42 @@ func TestAXSwarmCLIHeterogeneousFlags(t *testing.T) {
 	}
 	if gotModels["spec-2"] != "gemini-4-neon" || gotAgents["spec-2"] != "agy" {
 		t.Fatalf("spec-2 got (%q, %q), want (gemini-4-neon, agy)", gotModels["spec-2"], gotAgents["spec-2"])
+	}
+}
+
+func TestAXSwarmCLIStragglerGraceFlag(t *testing.T) {
+	sc := startTestSwarmCLI(t, func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		fixed := "package greeter\n\nfunc Greet(name string) string { return \"hello \" + name }\n"
+		if err := os.WriteFile(filepath.Join(task.WorkDir, "greet.go"), []byte(fixed), 0o644); err != nil {
+			return orchestrator.WorkerResult{}, err
+		}
+		return orchestrator.WorkerResult{Summary: "fixed", Tokens: 50}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	taskDir := writeSampleTaskDir(t)
+	var stdout, stderr bytes.Buffer
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-grace-0",
+		"--dir", taskDir,
+		"--mode", "tournament",
+		"--workers", "2",
+		"--straggler-grace", "0",
+		"--with-test-writer=false",
+		"--with-spec-auditor=false",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm run --straggler-grace 0: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-grace-neg",
+		"--dir", taskDir,
+		"--mode", "tournament",
+		"--straggler-grace", "-5s",
+	}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for negative --straggler-grace")
 	}
 }

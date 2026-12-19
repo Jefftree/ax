@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/gate"
 )
 
@@ -419,7 +420,7 @@ func buildContractRepairPrompt(rootPrompt string, round int, failingTests []stri
 	if strings.TrimSpace(errMsg) != "" {
 		fmt.Fprintf(&sb, "\nGate error: %s\n", truncateError(errMsg, 1024))
 	}
-	if strings.TrimSpace(testOutput) != "" {
+	if testOutput = fastagent.DistillGoroutineDump(strings.TrimSpace(testOutput)); testOutput != "" {
 		fmt.Fprintf(&sb, "\nTest / compiler output (stderr & stdout):\n```\n%s\n```\n", truncateHeadTailError(testOutput, maxRepairOutputBytes))
 	}
 	if strings.TrimSpace(repoStatus) != "" {

@@ -39,6 +39,7 @@ const (
 	SwarmService_CancelSwarm_FullMethodName       = "/ax.v1alpha1.SwarmService/CancelSwarm"
 	SwarmService_GetSwarmDiff_FullMethodName      = "/ax.v1alpha1.SwarmService/GetSwarmDiff"
 	SwarmService_StreamSwarmEvents_FullMethodName = "/ax.v1alpha1.SwarmService/StreamSwarmEvents"
+	SwarmService_GetSwarmBoard_FullMethodName     = "/ax.v1alpha1.SwarmService/GetSwarmBoard"
 )
 
 // SwarmServiceClient is the client API for SwarmService service.
@@ -63,6 +64,9 @@ type SwarmServiceClient interface {
 	// Streams a swarm's retained events after since_seq, followed by live events
 	// until the swarm reaches a terminal state.
 	StreamSwarmEvents(ctx context.Context, in *StreamSwarmEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SwarmEvent], error)
+	// Returns a swarm's coordination board entries and active file-scope claims,
+	// including post-mortem board history after completion.
+	GetSwarmBoard(ctx context.Context, in *GetSwarmBoardRequest, opts ...grpc.CallOption) (*GetSwarmBoardResponse, error)
 }
 
 type swarmServiceClient struct {
@@ -142,6 +146,16 @@ func (c *swarmServiceClient) StreamSwarmEvents(ctx context.Context, in *StreamSw
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SwarmService_StreamSwarmEventsClient = grpc.ServerStreamingClient[SwarmEvent]
 
+func (c *swarmServiceClient) GetSwarmBoard(ctx context.Context, in *GetSwarmBoardRequest, opts ...grpc.CallOption) (*GetSwarmBoardResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetSwarmBoardResponse)
+	err := c.cc.Invoke(ctx, SwarmService_GetSwarmBoard_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SwarmServiceServer is the server API for SwarmService service.
 // All implementations must embed UnimplementedSwarmServiceServer
 // for forward compatibility.
@@ -164,6 +178,9 @@ type SwarmServiceServer interface {
 	// Streams a swarm's retained events after since_seq, followed by live events
 	// until the swarm reaches a terminal state.
 	StreamSwarmEvents(*StreamSwarmEventsRequest, grpc.ServerStreamingServer[SwarmEvent]) error
+	// Returns a swarm's coordination board entries and active file-scope claims,
+	// including post-mortem board history after completion.
+	GetSwarmBoard(context.Context, *GetSwarmBoardRequest) (*GetSwarmBoardResponse, error)
 	mustEmbedUnimplementedSwarmServiceServer()
 }
 
@@ -191,6 +208,9 @@ func (UnimplementedSwarmServiceServer) GetSwarmDiff(context.Context, *GetSwarmDi
 }
 func (UnimplementedSwarmServiceServer) StreamSwarmEvents(*StreamSwarmEventsRequest, grpc.ServerStreamingServer[SwarmEvent]) error {
 	return status.Error(codes.Unimplemented, "method StreamSwarmEvents not implemented")
+}
+func (UnimplementedSwarmServiceServer) GetSwarmBoard(context.Context, *GetSwarmBoardRequest) (*GetSwarmBoardResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetSwarmBoard not implemented")
 }
 func (UnimplementedSwarmServiceServer) mustEmbedUnimplementedSwarmServiceServer() {}
 func (UnimplementedSwarmServiceServer) testEmbeddedByValue()                      {}
@@ -314,6 +334,24 @@ func _SwarmService_StreamSwarmEvents_Handler(srv interface{}, stream grpc.Server
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SwarmService_StreamSwarmEventsServer = grpc.ServerStreamingServer[SwarmEvent]
 
+func _SwarmService_GetSwarmBoard_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetSwarmBoardRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SwarmServiceServer).GetSwarmBoard(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SwarmService_GetSwarmBoard_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SwarmServiceServer).GetSwarmBoard(ctx, req.(*GetSwarmBoardRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SwarmService_ServiceDesc is the grpc.ServiceDesc for SwarmService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -340,6 +378,10 @@ var SwarmService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSwarmDiff",
 			Handler:    _SwarmService_GetSwarmDiff_Handler,
+		},
+		{
+			MethodName: "GetSwarmBoard",
+			Handler:    _SwarmService_GetSwarmBoard_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

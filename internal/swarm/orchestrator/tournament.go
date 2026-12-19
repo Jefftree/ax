@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/gate"
 )
 
@@ -46,11 +47,110 @@ const (
 var (
 	runTestLineRe  = regexp.MustCompile(`(?m)^=== RUN\s+(\S+)`)
 	passTestLineRe = regexp.MustCompile(`(?m)^--- PASS:\s+(\S+)`)
+	goCompileErrRe = regexp.MustCompile(`(?m)^(?:\./)?[^\s:]+\.go:\d+(?::\d+)?:`)
 )
+
+// stragglerQuorum cancels slow straggler builders after a grace period once
+// auxiliary workers (w-test or w-equiv) finish and a quorum of >=2 builders
+// have already produced valid non-empty patches.
+type stragglerQuorum struct {
+	mu        sync.Mutex
+	grace     time.Duration
+	total     int
+	quorum    int
+	finished  int
+	withPatch int
+	auxDone   bool
+	timer     *time.Timer
+	stopped   bool
+	triggered bool
+	onCancel  func()
+}
+
+func newStragglerQuorum(grace time.Duration, total int, hasAux bool, onCancel func()) *stragglerQuorum {
+	return &stragglerQuorum{
+		grace:    grace,
+		total:    total,
+		quorum:   2,
+		auxDone:  !hasAux,
+		onCancel: onCancel,
+	}
+}
+
+func (q *stragglerQuorum) markAuxDone() {
+	q.mu.Lock()
+	q.auxDone = true
+	q.maybeArmLocked()
+	q.mu.Unlock()
+}
+
+func (q *stragglerQuorum) markBuilderDone(hasPatch bool) {
+	q.mu.Lock()
+	q.finished++
+	if hasPatch {
+		q.withPatch++
+	}
+	q.maybeArmLocked()
+	q.mu.Unlock()
+}
+
+func (q *stragglerQuorum) maybeArmLocked() {
+	if q.grace <= 0 || q.total < 3 || q.stopped {
+		return
+	}
+	if q.finished >= q.total {
+		if q.timer != nil {
+			q.timer.Stop()
+			q.timer = nil
+		}
+		return
+	}
+	if q.timer != nil || q.triggered {
+		return
+	}
+	if q.auxDone && q.withPatch >= q.quorum {
+		q.timer = time.AfterFunc(q.grace, func() {
+			q.mu.Lock()
+			if q.stopped || q.finished >= q.total || q.triggered {
+				q.mu.Unlock()
+				return
+			}
+			q.triggered = true
+			cb := q.onCancel
+			q.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		})
+	}
+}
+
+func (q *stragglerQuorum) stop() {
+	q.mu.Lock()
+	q.stopped = true
+	if q.timer != nil {
+		q.timer.Stop()
+		q.timer = nil
+	}
+	q.mu.Unlock()
+}
+
+func (q *stragglerQuorum) wasTriggered() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.triggered
+}
+
+func (q *stragglerQuorum) patchCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.withPatch
+}
 
 // testMatrix captures the per-test pass/fail results for one candidate build.
 type testMatrix struct {
 	compiles      bool
+	compileErrors int
 	testCompiles  bool
 	testCmdOK     bool
 	hasDataRace   bool
@@ -68,11 +168,13 @@ type testMatrix struct {
 }
 
 type tournamentCandidate struct {
-	worker  string
-	order   int
-	patch   string
-	summary string
-	matrix  testMatrix
+	worker        string
+	order         int
+	patch         string
+	summary       string
+	partial       bool
+	salvageReason string
+	matrix        testMatrix
 }
 
 type tournamentBuilderSpec struct {
@@ -235,6 +337,9 @@ func rankTournamentCandidates(cands []tournamentCandidate) {
 		if a.compiles != b.compiles {
 			return a.compiles
 		}
+		if !a.compiles && !b.compiles && a.compileErrors != b.compileErrors {
+			return a.compileErrors < b.compileErrors
+		}
 		aCleanAPI := len(a.apiViolations) == 0
 		bCleanAPI := len(b.apiViolations) == 0
 		if aCleanAPI != bCleanAPI {
@@ -305,10 +410,28 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 	if workerModel == "" {
 		workerModel = primaryModel
 	}
-	// Phase-1 builders run with ThinkingLevelWorker (when set, e.g. LOW) to avoid
-	// 180s+ Turn-1 MAX_TOKENS stalls, reserving ThinkingLevel (MEDIUM) for Phase-2
-	// synthesis (synth-r2/synth-r3) and adversarial spec audit (w-review).
+	// Phase-1 builders default to ThinkingLevelWorker (e.g. LOW) to avoid 180s+
+	// Turn-1 stalls. When running 3+ homogeneous builders (no explicit
+	// BuilderModels and unified model), assign b1/b2 to worker thinking (LOW,
+	// temp 0.0/0.25) for fast quorum and b3 to primary ThinkingLevel (MEDIUM,
+	// temp 0.1) for deep reasoning bounded by straggler grace.
 	workerTL := o.thinkingLevelForRole("worker")
+	homogeneousMix := n >= 3 && len(cleanNonEmptyStrings(o.cfg.BuilderModels, false)) == 0 && primaryModel == workerModel
+	b2Temp := 0.2
+	b3Temp := 0.3
+	b3TL := workerTL
+	b3Name := "Fast Pragmatic Alternative"
+	b3Focus := "Take an independent, pragmatic architectural approach using straightforward state structures and defensive input validation, and verify thoroughly under go test -race ./...."
+	if homogeneousMix {
+		b2Temp = 0.25
+		b3Temp = 0.1
+		b3TL = strings.TrimSpace(o.cfg.ThinkingLevel)
+		if b3TL == "" && workerTL != "" {
+			b3TL = "MEDIUM"
+		}
+		b3Name = "Deep Reasoning & Invariant Architect"
+		b3Focus = "Reason carefully through subtle algorithmic invariants, edge cases, state-machine transitions, and concurrency protocols before implementing cleanly and verifying under go test -race ./...."
+	}
 
 	all := []tournamentBuilderSpec{
 		{
@@ -324,17 +447,17 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			id:            "b2",
 			name:          "Concurrency-First & Defensive Edge-Cases",
 			focus:         "Design lock hierarchy, lifecycle/shutdown ordering, boundary conditions, error semantics, and go test -race memory safety first, then implement every requirement in PROMPT.md defensively.",
-			temp:          0.2,
+			temp:          b2Temp,
 			thinkingLevel: workerTL,
 			model:         o.builderModel(1, primaryModel),
 			agent:         o.builderAgent(1, "worker"),
 		},
 		{
 			id:            "b3",
-			name:          "Fast Pragmatic Alternative",
-			focus:         "Take an independent, pragmatic architectural approach using straightforward state structures and defensive input validation, and verify thoroughly under go test -race ./....",
-			temp:          0.3,
-			thinkingLevel: workerTL,
+			name:          b3Name,
+			focus:         b3Focus,
+			temp:          b3Temp,
+			thinkingLevel: b3TL,
 			model:         o.builderModel(2, workerModel),
 			agent:         o.builderAgent(2, "worker"),
 		},
@@ -373,21 +496,24 @@ func (o *Orchestrator) runTournament(
 	defer cancelPhase1()
 
 	type rawBuilderResult struct {
-		spec    tournamentBuilderSpec
-		order   int
-		patch   string
-		summary string
-		err     string
+		spec          tournamentBuilderSpec
+		order         int
+		patch         string
+		summary       string
+		partial       bool
+		salvageReason string
+		err           string
 	}
 
 	var (
-		wg          sync.WaitGroup
-		rawResults  = make([]rawBuilderResult, len(specs))
-		rejected    atomic.Int64
-		merged      atomic.Int64
-		errMu       sync.Mutex
-		workerErr   = make(map[string]string)
-		twOutcomeCh chan testWriterOutcome
+		wg                sync.WaitGroup
+		rawResults        = make([]rawBuilderResult, len(specs))
+		rejected          atomic.Int64
+		merged            atomic.Int64
+		cancelledSiblings atomic.Int64
+		errMu             sync.Mutex
+		workerErr         = make(map[string]string)
+		twOutcomeCh       chan testWriterOutcome
 	)
 	recordErr := func(id, msg string) {
 		msg = strings.TrimSpace(msg)
@@ -399,12 +525,19 @@ func (o *Orchestrator) runTournament(
 		errMu.Unlock()
 	}
 
+	useTW := o.useTournamentTestWriter()
+	buildersCtx, cancelBuilders := context.WithCancel(phase1Ctx)
+	defer cancelBuilders()
+	quorum := newStragglerQuorum(o.cfg.StragglerGrace, len(specs), useTW, cancelBuilders)
+	defer quorum.stop()
+
 	// Launch independent adversarial w-test in parallel at t=0 (zero added wall time).
-	if o.useTournamentTestWriter() {
+	if useTW {
 		twOutcomeCh = make(chan testWriterOutcome, 1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer quorum.markAuxDone()
 			defer close(twOutcomeCh)
 			if exceeded, reason := budget.Exceeded(); exceeded {
 				twOutcomeCh <- testWriterOutcome{err: fmt.Errorf("budget exceeded: %s", reason)}
@@ -439,38 +572,57 @@ func (o *Orchestrator) runTournament(
 				MaxTurns:       o.maxTurnsForRole("test-writer"),
 			})
 			budget.AddResult(wres)
-			if werr != nil {
+			if werr != nil && strings.TrimSpace(wres.Patch) == "" {
 				twOutcomeCh <- testWriterOutcome{err: werr}
 				return
 			}
-			content, cerr := extractContractTest(phase1Ctx, wt, wres.Patch)
+			extractCtx, extractCancel := context.WithTimeout(context.WithoutCancel(phase1Ctx), 5*time.Second)
+			content, cerr := extractContractTest(extractCtx, wt, wres.Patch)
+			extractCancel()
+			if cerr != nil && werr != nil {
+				twOutcomeCh <- testWriterOutcome{err: werr}
+				return
+			}
 			twOutcomeCh <- testWriterOutcome{content: content, err: cerr}
 		}()
 	}
 
 	// Launch N parallel full-package builders at t=0.
+	builderMaxTurns := o.maxTurnsForRole("builder")
 	for i, sp := range specs {
 		wg.Add(1)
 		go func(idx int, spec tournamentBuilderSpec) {
 			defer wg.Done()
 			out := rawBuilderResult{spec: spec, order: idx}
-			defer func() { rawResults[idx] = out }()
+			hasValidPatch := false
+			defer func() {
+				rawResults[idx] = out
+				quorum.markBuilderDone(hasValidPatch)
+			}()
 
 			if exceeded, reason := budget.Exceeded(); exceeded {
 				out.err = "budget exceeded: " + reason
 				recordErr(spec.id, out.err)
 				return
 			}
-			if phase1Ctx.Err() != nil {
-				out.err = phase1Ctx.Err().Error()
+			if buildersCtx.Err() != nil {
+				if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+					return
+				}
+				out.err = buildersCtx.Err().Error()
 				recordErr(spec.id, out.err)
 				return
 			}
-			wt, err := createWorktree(phase1Ctx, o.cfg.RepoDir, origSHA)
+			wt, err := createWorktree(buildersCtx, o.cfg.RepoDir, origSHA)
 			if err != nil {
+				if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+					return
+				}
 				out.err = err.Error()
 				recordErr(spec.id, out.err)
-				if phase1Ctx.Err() == nil {
+				if buildersCtx.Err() == nil {
 					stall.RecordError(spec.id, out.err)
 				}
 				return
@@ -479,7 +631,7 @@ func (o *Orchestrator) runTournament(
 
 			temp := spec.temp
 			prompt := buildTournamentBuilderPrompt(o.cfg.Prompt, starterSection, spec, liveBoardURL != "")
-			wres, werr := o.cfg.Backend.RunWorker(phase1Ctx, WorkerTask{
+			wres, werr := o.cfg.Backend.RunWorker(buildersCtx, WorkerTask{
 				WorkerID:       spec.id,
 				Role:           "builder",
 				Agent:          spec.agent,
@@ -493,14 +645,20 @@ func (o *Orchestrator) runTournament(
 				Temperature:    &temp,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  spec.thinkingLevel,
-				MaxTurns:       o.maxTurnsForRole("worker"),
+				MaxTurns:       builderMaxTurns,
 			})
 			budget.AddResult(wres)
-			if werr != nil {
+
+			salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
+			if werr != nil && !salvaged {
+				if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+					cancelledSiblings.Add(1)
+					return
+				}
 				out.err = werr.Error()
 				recordErr(spec.id, out.err)
 				rejected.Add(1)
-				if phase1Ctx.Err() == nil {
+				if buildersCtx.Err() == nil {
 					stall.RecordError(spec.id, out.err)
 				}
 				return
@@ -529,12 +687,29 @@ func (o *Orchestrator) runTournament(
 			}
 			out.patch = patch
 			out.summary = wres.Summary
+			if salvaged || wres.Partial {
+				out.partial = true
+				if werr != nil {
+					out.salvageReason = werr.Error()
+					if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+						cancelledSiblings.Add(1)
+					}
+					postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", spec.id, len(patch), truncateError(werr.Error(), 160)))
+				}
+			}
+			hasValidPatch = true
 			stall.RecordProgress(spec.id)
 		}(i, sp)
 	}
 
 	wg.Wait()
+	quorum.stop()
+	cancelBuilders()
 	cancelPhase1()
+	res.CancelledSiblings = int(cancelledSiblings.Load())
+	if quorum.wasTriggered() {
+		postBoardFinding(ctx, b, fmt.Sprintf("tournament straggler quorum reached (%d/%d builders finished with patches); cancelled straggler(s) after %s grace", quorum.patchCount(), len(specs), o.cfg.StragglerGrace))
+	}
 
 	var contractTestContent string
 	if twOutcomeCh != nil {
@@ -575,11 +750,13 @@ func (o *Orchestrator) runTournament(
 			}
 			slots[idx] = evalSlot{
 				cand: tournamentCandidate{
-					worker:  r.spec.id,
-					order:   r.order,
-					patch:   prodPatch,
-					summary: r.summary,
-					matrix:  mat,
+					worker:        r.spec.id,
+					order:         r.order,
+					patch:         prodPatch,
+					summary:       r.summary,
+					partial:       r.partial,
+					salvageReason: r.salvageReason,
+					matrix:        mat,
 				},
 				cleanedTest: cleanedTest,
 				valid:       true,
@@ -623,7 +800,7 @@ func (o *Orchestrator) runTournament(
 		Patch:        best.patch,
 		Summary:      best.summary,
 		SkipVerify:   true,
-		SkipAPICheck: len(best.matrix.apiViolations) > 0,
+		SkipAPICheck: len(best.matrix.apiViolations) > 0 || !best.matrix.compiles,
 	})
 	if !gres.Accepted {
 		res.Rejected = int(rejected.Load()) + 1
@@ -791,6 +968,7 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 		}
 		return prodPatch, "", testMatrix{
 			compiles:      false,
+			compileErrors: countCompileErrors(buildOut),
 			apiViolations: apiViolations,
 			diffIssues:    diffIssues,
 			passedTests:   make(map[string]bool),
@@ -846,6 +1024,9 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	}
 
 	mat = parseGoTestMatrix(testOut, true, testErr)
+	if !mat.testCmdOK {
+		mat.output = fastagent.DistillGoroutineDump(mat.output)
+	}
 	mat.apiViolations = apiViolations
 	mat.vetOK = vetOK
 	mat.vetIssues = vetIssues
@@ -912,7 +1093,10 @@ func (o *Orchestrator) runTournamentSynthRound(
 	budget.AddResult(wres)
 
 	var patch string
-	if werr == nil {
+	salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
+	if salvaged {
+		patch = wres.Patch
+	} else if werr == nil {
 		patch = wres.Patch
 		if patch == "" {
 			patch, werr = gate.CaptureDiff(ctx, wt)
@@ -920,12 +1104,15 @@ func (o *Orchestrator) runTournamentSynthRound(
 	}
 	removeWorktree(o.cfg.RepoDir, wt)
 
-	if werr != nil || strings.TrimSpace(patch) == "" {
+	if (werr != nil && !salvaged) || strings.TrimSpace(patch) == "" {
 		if werr != nil {
 			rejected.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("%s failed: %v; keeping %s (%d/%d)", workerID, werr, best.worker, best.matrix.passCount, best.matrix.totalCount))
 		}
 		return best, contractTestContent
+	}
+	if salvaged {
+		postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", workerID, len(patch), truncateError(werr.Error(), 160)))
 	}
 	if contractInstalled && patchDeletesFile(patch, contractTestFilename) {
 		rejected.Add(1)
@@ -999,6 +1186,9 @@ func (o *Orchestrator) runTournamentSynthRound(
 			}
 		}
 		synthMatrix = parseGoTestMatrix(testOut, true, testErr)
+		if !synthMatrix.testCmdOK {
+			synthMatrix.output = fastagent.DistillGoroutineDump(synthMatrix.output)
+		}
 		synthMatrix.vetOK = vetErr == nil
 		if !synthMatrix.vetOK {
 			synthMatrix.vetIssues = countVetIssues(vetOut)
@@ -1130,6 +1320,13 @@ func buildTournamentSynthPrompt(
 
 	fmt.Fprintf(&sb, "\nTournament Round %d Cross-Pollination Synthesis: the current workspace contains winner %s (compiles=%v, passed %d/%d tests).\n",
 		round, best.worker, best.matrix.compiles, best.matrix.passCount, best.matrix.totalCount)
+	if best.partial {
+		reason := strings.TrimSpace(best.salvageReason)
+		if reason == "" {
+			reason = "partial turn output"
+		}
+		fmt.Fprintf(&sb, "Note: %s was salvaged as a partial diff (%s). Finish any remaining implementation or compile errors, ensure zero exported API drift, and make all tests pass under -race.\n", best.worker, truncateError(reason, 160))
+	}
 
 	if len(best.matrix.apiViolations) > 0 {
 		sb.WriteString("\nExported API contract violations (MUST fix first — restore exact starter signatures):\n")
@@ -1143,7 +1340,7 @@ func buildTournamentSynthPrompt(
 	if best.matrix.hasDataRace {
 		sb.WriteString("Data race detected under `go test -race`.\n")
 	}
-	if out := strings.TrimSpace(best.matrix.output); out != "" {
+	if out := fastagent.DistillGoroutineDump(strings.TrimSpace(best.matrix.output)); out != "" {
 		fmt.Fprintf(&sb, "\nCurrent test / compiler output:\n```\n%s\n```\n", truncateHeadTailError(out, maxRepairOutputBytes))
 	}
 
@@ -1182,9 +1379,21 @@ func buildTournamentSynthPrompt(
 func formatTournamentMatrixSummary(cands []tournamentCandidate) string {
 	parts := make([]string, 0, len(cands))
 	for _, c := range cands {
-		parts = append(parts, fmt.Sprintf("%s=%d/%d(compiles=%v,api_drift=%d,vet=%v,race=%v)", c.worker, c.matrix.passCount, c.matrix.totalCount, c.matrix.compiles, len(c.matrix.apiViolations), c.matrix.vetOK, c.matrix.hasDataRace))
+		extra := ""
+		if c.partial {
+			extra = ",salvaged=true"
+		}
+		parts = append(parts, fmt.Sprintf("%s=%d/%d(compiles=%v,api_drift=%d,vet=%v,race=%v%s)", c.worker, c.matrix.passCount, c.matrix.totalCount, c.matrix.compiles, len(c.matrix.apiViolations), c.matrix.vetOK, c.matrix.hasDataRace, extra))
 	}
 	return fmt.Sprintf("tournament Round 1 matrix: %s; winner=%s", strings.Join(parts, ", "), cands[0].worker)
+}
+
+func countCompileErrors(buildOut string) int {
+	matches := goCompileErrRe.FindAllString(buildOut, -1)
+	if len(matches) == 0 {
+		return 1
+	}
+	return len(matches)
 }
 
 func countVetIssues(vetOut string) int {

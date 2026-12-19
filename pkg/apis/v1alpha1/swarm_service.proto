@@ -44,6 +44,10 @@ service SwarmService {
   // Streams a swarm's retained events after since_seq, followed by live events
   // until the swarm reaches a terminal state.
   rpc StreamSwarmEvents(StreamSwarmEventsRequest) returns (stream SwarmEvent);
+
+  // Returns a swarm's coordination board entries and active file-scope claims,
+  // including post-mortem board history after completion.
+  rpc GetSwarmBoard(GetSwarmBoardRequest) returns (GetSwarmBoardResponse);
 }
 
 // SwarmState is the lifecycle state of a server-managed swarm.
@@ -200,6 +204,9 @@ message CreateSwarmRequest {
   repeated string builder_models = 39;
   // Optional round-robin agent harness list for parallel tournament/speculative builders.
   repeated string builder_agents = 40;
+  // Optional grace period in seconds before cancelling straggler builders once
+  // quorum is reached in 3+ builder tournaments (default 30 when unset; 0 disables).
+  optional int32 straggler_grace_seconds = 41;
 }
 
 message GetSwarmRequest {
@@ -258,4 +265,46 @@ message StreamSwarmEventsRequest {
   string id = 2;
   // Stream only events with seq > since_seq.
   int64 since_seq = 3;
+}
+
+// SwarmBoardEntry is an ordered entry posted to a swarm's coordination board.
+message SwarmBoardEntry {
+  // Monotonically increasing board entry sequence number.
+  int64 seq = 1;
+  // Category: finding, message, or artifact.
+  string kind = 2;
+  // Originating worker or component ID.
+  string from = 3;
+  // Optional recipient (@worker or @all).
+  string to = 4;
+  // Entry body text.
+  string body = 5;
+  map<string, string> metadata = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+// SwarmBoardClaim represents active advisory file-scope leases held by a worker.
+message SwarmBoardClaim {
+  // Owning worker ID.
+  string worker = 1;
+  // Repository-relative file or directory paths currently leased by worker.
+  repeated string paths = 2;
+  // Lease expiration timestamp.
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+message GetSwarmBoardRequest {
+  string atespace = 1;
+  string id = 2;
+  // Optional kind filter: finding, message, or artifact. Empty returns all kinds.
+  string kind = 3;
+  // Return only entries with seq > since_seq.
+  int64 since_seq = 4;
+}
+
+message GetSwarmBoardResponse {
+  string swarm_id = 1;
+  SwarmState state = 2;
+  repeated SwarmBoardEntry entries = 3;
+  repeated SwarmBoardClaim claims = 4;
 }

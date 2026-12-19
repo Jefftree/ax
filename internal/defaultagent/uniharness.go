@@ -187,6 +187,15 @@ type UniharnessOptions struct {
 	DefaultBudgetTokens int64
 	// ReapInterval overrides how often expired sessions are reaped (defaults to 30s).
 	ReapInterval time.Duration
+	// WarmPoolSize enables a background standby pool of up to N pre-booted,
+	// RUNNING fast-agent tasks when > 0 and FastImage != "". 0 disables pooling.
+	WarmPoolSize int
+	// WarmPoolGateway sets the Gateway name bound to standby warm pool tasks
+	// (defaults to DefaultWarmPoolGateway, "gemini-gw", when empty).
+	WarmPoolGateway string
+	// WarmPoolAtespace sets the atespace for standby warm pool tasks (defaults
+	// to v1alpha1.DefaultAtespace when empty).
+	WarmPoolAtespace string
 }
 
 type cachedForkTag struct {
@@ -230,6 +239,7 @@ type UniharnessServer struct {
 	allowBypass             bool
 	allowExec               bool
 	defaultSnapshotFidelity ateapipb.SnapshotFidelity
+	pool                    *SessionPool
 
 	mu          sync.Mutex
 	closed      bool
@@ -315,14 +325,44 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 	if opts.DefaultBudgetTokens > 0 {
 		srv.SetBudget(v1alpha1.DefaultAtespace, opts.DefaultBudgetTokens)
 	}
+	if opts.WarmPoolSize > 0 && strings.TrimSpace(opts.FastImage) != "" {
+		warmGW := strings.TrimSpace(opts.WarmPoolGateway)
+		if warmGW == "" {
+			warmGW = DefaultWarmPoolGateway
+		}
+		// Pre-warm lazy validator initialization so the first hot-path warm
+		// claim does not pay one-time regex compilation overhead.
+		_ = apivalidation.ValidateCreateSessionRequest(context.Background(), &v1alpha1.CreateSessionRequest{
+			Agent:   "fast",
+			Gateway: &v1alpha1.GatewayRef{Name: warmGW},
+		})
+		srv.pool = newSessionPool(sessionPoolConfig{
+			size:     opts.WarmPoolSize,
+			atespace: atespaceOrDefault(opts.WarmPoolAtespace),
+			image:    opts.FastImage,
+			gateway:  warmGW,
+			fidelity: opts.DefaultSnapshotFidelity,
+			tasks:    tasks,
+		})
+	}
 	srv.wg.Add(1)
 	go srv.reapLoop(reapInterval)
 	return srv
 }
 
+// WarmPoolStats returns point-in-time counters for the standby actor pool
+// (all zeros when WarmPoolSize == 0).
+func (s *UniharnessServer) WarmPoolStats() SessionPoolStats {
+	return s.pool.Stats()
+}
+
 // Close cancels all background session watchers, stops idle-suspend timers,
-// waits for in-flight goroutines to exit, and closes pooled router connections.
+// cleans up any unused warm-pool standby actors, waits for in-flight goroutines
+// to exit, and closes pooled router connections.
 func (s *UniharnessServer) Close() {
+	if s.pool != nil {
+		s.pool.Close()
+	}
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
@@ -351,8 +391,13 @@ func (s *UniharnessServer) Recover(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing tasks for session recovery: %w", err)
 	}
+	var warmTasks []*v1alpha1.Task
 	for _, t := range tasks {
 		name := t.GetMetadata().GetName()
+		if strings.HasPrefix(name, warmPoolTaskPrefix) {
+			warmTasks = append(warmTasks, t)
+			continue
+		}
 		if !strings.HasPrefix(name, sessionTaskPrefix) {
 			continue
 		}
@@ -365,7 +410,48 @@ func (s *UniharnessServer) Recover(ctx context.Context) error {
 			slog.Warn("recovering session", "session", sessionID, "error", err)
 		}
 	}
+	if len(warmTasks) > 0 {
+		// Reconcile warm-fast-* tasks left over from a prior server process:
+		// recover any claimed session pointing to them and delete unclaimed orphans.
+		bySpace := make(map[string][]*v1alpha1.Task)
+		for _, t := range warmTasks {
+			space := atespaceOrDefault(t.GetMetadata().GetAtespace())
+			bySpace[space] = append(bySpace[space], t)
+		}
+		for space, spaceTasks := range bySpace {
+			claimedByTask := make(map[string]string)
+			if recs, lErr := s.store.ListSessions(ctx, space); lErr == nil {
+				for _, rec := range recs {
+					if st, sErr := s.loadState(ctx, rec); sErr == nil && st.TaskName != "" {
+						claimedByTask[st.TaskName] = rec.Session.GetId()
+					}
+				}
+			}
+			for _, t := range spaceTasks {
+				name := t.GetMetadata().GetName()
+				if s.pool != nil && s.pool.OwnsTask(name) {
+					continue
+				}
+				if sid, ok := claimedByTask[name]; ok {
+					if err := s.recoverSession(ctx, space, sid); err != nil && !errors.Is(err, store.ErrNotFound) {
+						slog.Warn("recovering pooled session", "session", sid, "task", name, "error", err)
+					}
+					continue
+				}
+				if _, err := s.tasks.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Atespace: space, Name: name}); err != nil && status.Code(err) != codes.NotFound {
+					slog.Warn("deleting orphaned warm pool task", "atespace", space, "task", name, "error", err)
+				}
+			}
+		}
+	}
 	return ctx.Err()
+}
+
+func (s *UniharnessServer) resolveTaskName(ctx context.Context, rec *store.SessionRecord) string {
+	if st, err := s.loadState(ctx, rec); err == nil {
+		return taskNameForState(rec.Session.GetId(), st)
+	}
+	return SessionTaskName(rec.Session.GetId())
 }
 
 func (s *UniharnessServer) recoverSession(ctx context.Context, space, id string) error {
@@ -378,24 +464,25 @@ func (s *UniharnessServer) recoverSession(ctx context.Context, space, id string)
 	if err != nil {
 		return err
 	}
-	if st, lErr := s.loadState(ctx, rec); lErr == nil && st.TTLSeconds > 0 {
-		s.setSessionTTL(space, id, time.Duration(st.TTLSeconds)*time.Second)
+	state, stateErr := s.loadState(ctx, rec)
+	if stateErr == nil && state.TTLSeconds > 0 {
+		s.setSessionTTL(space, id, time.Duration(state.TTLSeconds)*time.Second)
 	}
 	switch rec.Session.GetState() {
 	case v1alpha1.SessionState_SESSION_STATE_RUNNING:
-		state, err := s.loadState(ctx, rec)
-		if err != nil {
-			return err
+		if stateErr != nil {
+			return stateErr
 		}
 		s.startWatcher(rec, state, nil)
 	case v1alpha1.SessionState_SESSION_STATE_IDLE:
 		// The task store intentionally omits actor state.
-		task, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: space, Name: SessionTaskName(id)})
+		taskName := taskNameForState(id, state)
+		task, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: space, Name: taskName})
 		if err != nil {
 			return err
 		}
 		if task.GetStatus().GetState() == v1alpha1.TaskState_TASK_STATE_RUNNING {
-			s.suspendTask(space, id)
+			s.suspendTask(space, id, taskName)
 		}
 	}
 	return nil
@@ -455,6 +542,30 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		v := req.GetIdleSuspendSeconds()
 		idleSec = &v
 	}
+	fidelity := req.GetSnapshotFidelity()
+	if fidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+		fidelity = s.defaultSnapshotFidelity
+	}
+	reqGatewayName := profile.gatewayName
+	if req.GetGateway() != nil && req.GetGateway().GetName() != "" {
+		reqGatewayName = req.GetGateway().GetName()
+	}
+
+	// Fast path: claim a pre-booted RUNNING standby fast-agent actor from the
+	// warm pool when the request has matching image/gateway and no workspace,
+	// source_tag, custom command, custom env, or custom resources.
+	var claimed warmActor
+	var claimedFromPool bool
+	if s.pool != nil &&
+		profile.name == "fast" &&
+		req.GetSourceTag() == "" &&
+		req.GetWorkspace().GetName() == "" &&
+		len(req.GetCommands()) == 0 &&
+		len(req.GetEnv()) == 0 &&
+		req.GetResources() == nil {
+		claimed, claimedFromPool = s.pool.Claim(atespace, taskImage, reqGatewayName, fidelity)
+	}
+
 	rec := &store.SessionRecord{Session: &v1alpha1.Session{
 		Id:              id,
 		Atespace:        atespace,
@@ -465,21 +576,38 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		ParentSessionId: req.GetParentSessionId(),
 		BudgetTokens:    req.GetBudgetTokens(),
 	}}
-	state, err := json.Marshal(harnessState{
+	hs := harnessState{
 		Model:              req.GetModel(),
 		Agent:              profile.name,
 		BudgetTokens:       req.GetBudgetTokens(),
 		IdleSuspendSeconds: idleSec,
 		TTLSeconds:         req.GetTtlSeconds(),
-	})
+	}
+	if claimedFromPool {
+		hs.TaskName = claimed.TaskName
+	}
+	state, err := json.Marshal(hs)
 	if err != nil {
+		if claimedFromPool {
+			s.pool.Return(claimed)
+		}
 		return nil, err
 	}
 	if err := s.store.CreateSession(ctx, rec, nil, state); err != nil {
+		if claimedFromPool {
+			s.pool.Return(claimed)
+		}
 		if errors.Is(err, store.ErrConflict) {
 			return nil, status.Errorf(codes.AlreadyExists, "session %q already exists", id)
 		}
 		return nil, status.Errorf(codes.Internal, "creating session: %v", err)
+	}
+
+	if claimedFromPool {
+		if req.GetTtlSeconds() > 0 {
+			s.setSessionTTL(atespace, id, time.Duration(req.GetTtlSeconds())*time.Second)
+		}
+		return rec.Session, nil
 	}
 
 	taskName := SessionTaskName(id)
@@ -512,10 +640,6 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		gwRef = &v1alpha1.GatewayRef{Name: profile.gatewayName}
 	}
 	envVars := mergeSessionEnv(profile.envVar, req.GetEnv())
-	fidelity := req.GetSnapshotFidelity()
-	if fidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
-		fidelity = s.defaultSnapshotFidelity
-	}
 	task := &v1alpha1.Task{
 		ApiVersion: v1alpha1.APIVersion,
 		Kind:       v1alpha1.KindTask,
@@ -643,7 +767,8 @@ func (s *UniharnessServer) GetSession(ctx context.Context, req *v1alpha1.GetSess
 		return nil, status.Errorf(codes.Internal, "getting session: %v", err)
 	}
 	if rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_RUNNING {
-		if client, closeFn, err := s.dial(ctx, atespace, SessionTaskName(id)); err == nil {
+		taskName := s.resolveTaskName(ctx, rec)
+		if client, closeFn, err := s.dial(ctx, atespace, taskName); err == nil {
 			live, liveErr := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: id})
 			closeFn()
 			if liveErr == nil {
@@ -721,28 +846,29 @@ func (s *UniharnessServer) StreamEvents(req *v1alpha1.StreamEventsRequest, strea
 // ensureRunningForControl checks both stored session state and live backing
 // Task state before dialing the router so CancelSession / AnswerPermission
 // never accidentally wake a suspended actor.
-func (s *UniharnessServer) ensureRunningForControl(ctx context.Context, atespace, id string) error {
+func (s *UniharnessServer) ensureRunningForControl(ctx context.Context, atespace, id string) (string, error) {
 	rec, err := s.store.GetSession(ctx, atespace, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return status.Errorf(codes.NotFound, "session %q not found in atespace %q", id, atespace)
+			return "", status.Errorf(codes.NotFound, "session %q not found in atespace %q", id, atespace)
 		}
-		return status.Errorf(codes.Internal, "getting session: %v", err)
+		return "", status.Errorf(codes.Internal, "getting session: %v", err)
 	}
 	if rec.Session.GetState() != v1alpha1.SessionState_SESSION_STATE_RUNNING {
-		return status.Errorf(codes.FailedPrecondition, "session %q is not running", id)
+		return "", status.Errorf(codes.FailedPrecondition, "session %q is not running", id)
 	}
-	task, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: SessionTaskName(id)})
+	taskName := s.resolveTaskName(ctx, rec)
+	task, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: taskName})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			return status.Errorf(codes.FailedPrecondition, "session %q task is not running", id)
+			return "", status.Errorf(codes.FailedPrecondition, "session %q task is not running", id)
 		}
-		return err
+		return "", err
 	}
 	if st := task.GetStatus().GetState(); st != v1alpha1.TaskState_TASK_STATE_RUNNING {
-		return status.Errorf(codes.FailedPrecondition, "session %q task is not running (%s)", id, st)
+		return "", status.Errorf(codes.FailedPrecondition, "session %q task is not running (%s)", id, st)
 	}
-	return nil
+	return taskName, nil
 }
 
 // CancelSession implements v1alpha1.AgentServiceServer.
@@ -752,10 +878,11 @@ func (s *UniharnessServer) CancelSession(ctx context.Context, req *v1alpha1.Canc
 		return nil, status.Error(codes.InvalidArgument, "session_id: required")
 	}
 	atespace := atespaceOrDefault(req.GetAtespace())
-	if err := s.ensureRunningForControl(ctx, atespace, id); err != nil {
+	taskName, err := s.ensureRunningForControl(ctx, atespace, id)
+	if err != nil {
 		return nil, err
 	}
-	client, closeFn, err := s.dial(ctx, atespace, SessionTaskName(id))
+	client, closeFn, err := s.dial(ctx, atespace, taskName)
 	if err != nil {
 		return nil, err
 	}
@@ -770,10 +897,11 @@ func (s *UniharnessServer) AnswerPermission(ctx context.Context, req *v1alpha1.A
 		return nil, status.Error(codes.InvalidArgument, "session_id: required")
 	}
 	atespace := atespaceOrDefault(req.GetAtespace())
-	if err := s.ensureRunningForControl(ctx, atespace, id); err != nil {
+	taskName, err := s.ensureRunningForControl(ctx, atespace, id)
+	if err != nil {
 		return nil, err
 	}
-	client, closeFn, err := s.dial(ctx, atespace, SessionTaskName(id))
+	client, closeFn, err := s.dial(ctx, atespace, taskName)
 	if err != nil {
 		return nil, err
 	}
@@ -830,11 +958,11 @@ func (s *UniharnessServer) DeleteSession(ctx context.Context, req *v1alpha1.Dele
 	s.stopWatcher(atespace, id)
 
 	var reservedToRelease int64
+	taskName := SessionTaskName(id)
 	if st, lErr := s.loadState(ctx, rec); lErr == nil {
 		reservedToRelease = st.ReservedTokens
+		taskName = taskNameForState(id, st)
 	}
-
-	taskName := SessionTaskName(id)
 	if rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_RUNNING {
 		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if client, closeFn, err := s.dial(notifyCtx, atespace, taskName); err == nil {
@@ -996,7 +1124,8 @@ func (s *UniharnessServer) snapshotSourceSession(ctx context.Context, atespace, 
 	if err != nil {
 		return cachedForkTag{}, status.Errorf(codes.Internal, "loading source session state: %v", err)
 	}
-	srcTask, err := s.store.GetTask(ctx, atespace, SessionTaskName(sourceID))
+	srcTaskName := taskNameForState(sourceID, srcState)
+	srcTask, err := s.store.GetTask(ctx, atespace, srcTaskName)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return cachedForkTag{}, status.Errorf(codes.NotFound, "source task for session %q not found", sourceID)
@@ -1005,7 +1134,7 @@ func (s *UniharnessServer) snapshotSourceSession(ctx context.Context, atespace, 
 	}
 	s.cancelIdleTimer(atespace, sourceID)
 	tagName := "fork-" + strings.ToLower(sourceID) + "-" + uuid.NewString()[:8]
-	if err := snapshotter.SnapshotTask(ctx, atespace, SessionTaskName(sourceID), tagName); err != nil {
+	if err := snapshotter.SnapshotTask(ctx, atespace, srcTaskName, tagName); err != nil {
 		return cachedForkTag{}, fmt.Errorf("snapshotting source session %s: %w", sourceID, err)
 	}
 	return cachedForkTag{
@@ -1140,7 +1269,7 @@ func (s *UniharnessServer) ExecSession(ctx context.Context, req *v1alpha1.ExecSe
 		}
 		return nil, status.Errorf(codes.Internal, "getting session: %v", err)
 	}
-	taskName := SessionTaskName(id)
+	taskName := s.resolveTaskName(ctx, rec)
 	storedTask, err := s.store.GetTask(ctx, atespace, taskName)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1290,7 +1419,8 @@ func (s *UniharnessServer) suspendIfStillIdle(atespace, id string, expectedVersi
 	if err != nil || rec.Session.GetState() != v1alpha1.SessionState_SESSION_STATE_IDLE || rec.Version != expectedVersion {
 		return
 	}
-	s.suspendTask(atespace, id)
+	taskName := s.resolveTaskName(context.Background(), rec)
+	s.suspendTask(atespace, id, taskName)
 }
 
 // SetBudget configures a hard token budget ceiling for atespace (0 disables the
@@ -1352,14 +1482,17 @@ func (s *UniharnessServer) reconcileBudget(space string, reserved, actual int64)
 	s.budgetMu.Unlock()
 }
 
-func (s *UniharnessServer) suspendTask(atespace, id string) {
+func (s *UniharnessServer) suspendTask(atespace, id, taskName string) {
+	if taskName == "" {
+		taskName = SessionTaskName(id)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := s.tasks.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{
 		Atespace: atespace,
-		Name:     SessionTaskName(id),
+		Name:     taskName,
 	}); err != nil && status.Code(err) != codes.NotFound {
-		slog.Warn("suspending idle session task", "atespace", atespace, "session", id, "error", err)
+		slog.Warn("suspending idle session task", "atespace", atespace, "session", id, "task", taskName, "error", err)
 	}
 }
 

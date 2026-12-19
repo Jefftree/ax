@@ -763,6 +763,7 @@ func Validate_CreateSwarmRequest(
 	// field v1alpha1.CreateSwarmRequest.ModelAuditor has no validation
 	// field v1alpha1.CreateSwarmRequest.BuilderModels has no validation
 	// field v1alpha1.CreateSwarmRequest.BuilderAgents has no validation
+	// field v1alpha1.CreateSwarmRequest.StragglerGraceSeconds has no validation
 	return errs
 }
 

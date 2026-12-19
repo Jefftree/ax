@@ -42,6 +42,7 @@ type queuedInput struct {
 type harnessState struct {
 	Model               string           `json:"Model,omitempty"`
 	Agent               string           `json:"Agent,omitempty"`
+	TaskName            string           `json:"TaskName,omitempty"`
 	Seq                 int64            `json:"Seq,omitempty"`
 	Compaction          bool             `json:"Compaction,omitempty"`
 	Interrupted         bool             `json:"Interrupted,omitempty"`
@@ -70,8 +71,15 @@ func (s *UniharnessServer) loadState(ctx context.Context, rec *store.SessionReco
 	return state, err
 }
 
+func taskNameForState(sessionID string, state harnessState) string {
+	if state.TaskName != "" {
+		return state.TaskName
+	}
+	return SessionTaskName(sessionID)
+}
+
 func (s *UniharnessServer) ensureTaskRunning(ctx context.Context, space, name string, state harnessState) error {
-	if s.idleSuspendGraceFor(state) != 0 {
+	if s.idleSuspendGraceFor(state) != 0 || state.TaskName != "" {
 		if task, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: space, Name: name}); err == nil &&
 			task.GetStatus().GetState() == v1alpha1.TaskState_TASK_STATE_RUNNING {
 			return nil
@@ -213,7 +221,7 @@ func (s *UniharnessServer) dispatchInputLocked(
 	permMode v1alpha1.PermissionMode,
 ) (*v1alpha1.Session, error) {
 	s.cancelIdleTimer(space, id)
-	name := SessionTaskName(id)
+	name := taskNameForState(id, state)
 	if err := s.ensureTaskRunning(ctx, space, name, state); err != nil {
 		return nil, fmt.Errorf("resuming task for session %s: %w", id, err)
 	}
@@ -386,7 +394,7 @@ func (s *UniharnessServer) run(ctx context.Context, space, id string, compact bo
 		return nil, err
 	}
 	s.cancelIdleTimer(space, id)
-	name := SessionTaskName(id)
+	name := taskNameForState(id, state)
 	if err = s.ensureTaskRunning(ctx, space, name, state); err != nil {
 		return nil, fmt.Errorf("resuming task for session %s: %w", id, err)
 	}

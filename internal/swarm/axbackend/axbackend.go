@@ -49,9 +49,11 @@ const (
 	defaultSessionTTLSeconds      = 600
 	maxWorkerStderrBytes          = 16 * 1024
 	defaultWorkerFastMaxTurns     = 25
+	defaultBuilderFastMaxTurns    = 32
 	coordinatorFastMaxTurns       = 3
 	auditorFastMaxTurns           = 4
 	defaultIntegratorFastMaxTurns = 30
+	partialDiffSalvageTimeout     = 10 * time.Second
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
@@ -208,7 +210,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		summary, usage, turnErr = b.runSessionWorker(ctx, ws, task)
 	}
 	if turnErr != nil {
-		return orchestrator.WorkerResult{
+		res := orchestrator.WorkerResult{
 			Summary:       summary,
 			Tokens:        usage.total,
 			PromptTokens:  usage.prompt,
@@ -216,7 +218,19 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 			CachedTokens:  usage.cached,
 			ThoughtTokens: usage.thought,
 			Error:         turnErr.Error(),
-		}, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
+		}
+		if shouldSalvagePartialDiff(task) {
+			salvageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialDiffSalvageTimeout)
+			patch, serr := b.captureDiff(salvageCtx, ws.id)
+			cancel()
+			if serr == nil && strings.TrimSpace(patch) != "" {
+				res.Patch = patch
+				res.Partial = true
+				b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] salvaged=true bytes=%d err=%q\n", len(patch), turnErr.Error())))
+				return res, fmt.Errorf("worker %s turn failed (salvaged=true): %w", task.WorkerID, turnErr)
+			}
+		}
+		return res, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
 	}
 
 	patch, err := b.captureDiff(ctx, ws.id)
@@ -579,6 +593,12 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 			maxTurns = coordinatorFastMaxTurns
 		case "auditor":
 			maxTurns = auditorFastMaxTurns
+		case "builder":
+			if b.cfg.MaxTurns > 0 {
+				maxTurns = b.cfg.MaxTurns
+			} else {
+				maxTurns = defaultBuilderFastMaxTurns
+			}
 		case "integrator", "single":
 			if b.cfg.MaxTurns > 0 {
 				maxTurns = b.cfg.MaxTurns
@@ -815,6 +835,18 @@ func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq i
 			return strings.TrimSpace(out.String()), tokenUsage{}, sinceSeq, err
 		}
 		delay = min(delay*2, maxReconnectDelay)
+	}
+}
+
+func shouldSalvagePartialDiff(task orchestrator.WorkerTask) bool {
+	if task.AllowTextOnly {
+		return false
+	}
+	switch task.Role {
+	case "coordinator", "auditor":
+		return false
+	default:
+		return true
 	}
 }
 

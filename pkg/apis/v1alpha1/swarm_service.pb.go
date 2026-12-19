@@ -549,8 +549,11 @@ type CreateSwarmRequest struct {
 	BuilderModels []string `protobuf:"bytes,39,rep,name=builder_models,json=builderModels,proto3" json:"builder_models,omitempty"`
 	// Optional round-robin agent harness list for parallel tournament/speculative builders.
 	BuilderAgents []string `protobuf:"bytes,40,rep,name=builder_agents,json=builderAgents,proto3" json:"builder_agents,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional grace period in seconds before cancelling straggler builders once
+	// quorum is reached in 3+ builder tournaments (default 30 when unset; 0 disables).
+	StragglerGraceSeconds *int32 `protobuf:"varint,41,opt,name=straggler_grace_seconds,json=stragglerGraceSeconds,proto3,oneof" json:"straggler_grace_seconds,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -861,6 +864,13 @@ func (x *CreateSwarmRequest) GetBuilderAgents() []string {
 		return x.BuilderAgents
 	}
 	return nil
+}
+
+func (x *CreateSwarmRequest) GetStragglerGraceSeconds() int32 {
+	if x != nil && x.StragglerGraceSeconds != nil {
+		return *x.StragglerGraceSeconds
+	}
+	return 0
 }
 
 type GetSwarmRequest struct {
@@ -1355,6 +1365,306 @@ func (x *StreamSwarmEventsRequest) GetSinceSeq() int64 {
 	return 0
 }
 
+// SwarmBoardEntry is an ordered entry posted to a swarm's coordination board.
+type SwarmBoardEntry struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Monotonically increasing board entry sequence number.
+	Seq int64 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	// Category: finding, message, or artifact.
+	Kind string `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	// Originating worker or component ID.
+	From string `protobuf:"bytes,3,opt,name=from,proto3" json:"from,omitempty"`
+	// Optional recipient (@worker or @all).
+	To string `protobuf:"bytes,4,opt,name=to,proto3" json:"to,omitempty"`
+	// Entry body text.
+	Body          string                 `protobuf:"bytes,5,opt,name=body,proto3" json:"body,omitempty"`
+	Metadata      map[string]string      `protobuf:"bytes,6,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SwarmBoardEntry) Reset() {
+	*x = SwarmBoardEntry{}
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SwarmBoardEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SwarmBoardEntry) ProtoMessage() {}
+
+func (x *SwarmBoardEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SwarmBoardEntry.ProtoReflect.Descriptor instead.
+func (*SwarmBoardEntry) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *SwarmBoardEntry) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *SwarmBoardEntry) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *SwarmBoardEntry) GetFrom() string {
+	if x != nil {
+		return x.From
+	}
+	return ""
+}
+
+func (x *SwarmBoardEntry) GetTo() string {
+	if x != nil {
+		return x.To
+	}
+	return ""
+}
+
+func (x *SwarmBoardEntry) GetBody() string {
+	if x != nil {
+		return x.Body
+	}
+	return ""
+}
+
+func (x *SwarmBoardEntry) GetMetadata() map[string]string {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *SwarmBoardEntry) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+// SwarmBoardClaim represents active advisory file-scope leases held by a worker.
+type SwarmBoardClaim struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Owning worker ID.
+	Worker string `protobuf:"bytes,1,opt,name=worker,proto3" json:"worker,omitempty"`
+	// Repository-relative file or directory paths currently leased by worker.
+	Paths []string `protobuf:"bytes,2,rep,name=paths,proto3" json:"paths,omitempty"`
+	// Lease expiration timestamp.
+	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SwarmBoardClaim) Reset() {
+	*x = SwarmBoardClaim{}
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SwarmBoardClaim) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SwarmBoardClaim) ProtoMessage() {}
+
+func (x *SwarmBoardClaim) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SwarmBoardClaim.ProtoReflect.Descriptor instead.
+func (*SwarmBoardClaim) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *SwarmBoardClaim) GetWorker() string {
+	if x != nil {
+		return x.Worker
+	}
+	return ""
+}
+
+func (x *SwarmBoardClaim) GetPaths() []string {
+	if x != nil {
+		return x.Paths
+	}
+	return nil
+}
+
+func (x *SwarmBoardClaim) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
+type GetSwarmBoardRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Atespace string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	Id       string                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	// Optional kind filter: finding, message, or artifact. Empty returns all kinds.
+	Kind string `protobuf:"bytes,3,opt,name=kind,proto3" json:"kind,omitempty"`
+	// Return only entries with seq > since_seq.
+	SinceSeq      int64 `protobuf:"varint,4,opt,name=since_seq,json=sinceSeq,proto3" json:"since_seq,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSwarmBoardRequest) Reset() {
+	*x = GetSwarmBoardRequest{}
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSwarmBoardRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSwarmBoardRequest) ProtoMessage() {}
+
+func (x *GetSwarmBoardRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSwarmBoardRequest.ProtoReflect.Descriptor instead.
+func (*GetSwarmBoardRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *GetSwarmBoardRequest) GetAtespace() string {
+	if x != nil {
+		return x.Atespace
+	}
+	return ""
+}
+
+func (x *GetSwarmBoardRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *GetSwarmBoardRequest) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *GetSwarmBoardRequest) GetSinceSeq() int64 {
+	if x != nil {
+		return x.SinceSeq
+	}
+	return 0
+}
+
+type GetSwarmBoardResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SwarmId       string                 `protobuf:"bytes,1,opt,name=swarm_id,json=swarmId,proto3" json:"swarm_id,omitempty"`
+	State         SwarmState             `protobuf:"varint,2,opt,name=state,proto3,enum=ax.v1alpha1.SwarmState" json:"state,omitempty"`
+	Entries       []*SwarmBoardEntry     `protobuf:"bytes,3,rep,name=entries,proto3" json:"entries,omitempty"`
+	Claims        []*SwarmBoardClaim     `protobuf:"bytes,4,rep,name=claims,proto3" json:"claims,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetSwarmBoardResponse) Reset() {
+	*x = GetSwarmBoardResponse{}
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetSwarmBoardResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetSwarmBoardResponse) ProtoMessage() {}
+
+func (x *GetSwarmBoardResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetSwarmBoardResponse.ProtoReflect.Descriptor instead.
+func (*GetSwarmBoardResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *GetSwarmBoardResponse) GetSwarmId() string {
+	if x != nil {
+		return x.SwarmId
+	}
+	return ""
+}
+
+func (x *GetSwarmBoardResponse) GetState() SwarmState {
+	if x != nil {
+		return x.State
+	}
+	return SwarmState_SWARM_STATE_UNSPECIFIED
+}
+
+func (x *GetSwarmBoardResponse) GetEntries() []*SwarmBoardEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *GetSwarmBoardResponse) GetClaims() []*SwarmBoardClaim {
+	if x != nil {
+		return x.Claims
+	}
+	return nil
+}
+
 var File_pkg_apis_v1alpha1_swarm_service_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
@@ -1405,7 +1715,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\xaf\f\n" +
+	"tokensUsed\"\x88\r\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1450,14 +1760,16 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x10model_integrator\x18% \x01(\tR\x0fmodelIntegrator\x12#\n" +
 	"\rmodel_auditor\x18& \x01(\tR\fmodelAuditor\x12%\n" +
 	"\x0ebuilder_models\x18' \x03(\tR\rbuilderModels\x12%\n" +
-	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgentsB\x13\n" +
+	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgents\x12;\n" +
+	"\x17straggler_grace_seconds\x18) \x01(\x05H\aR\x15stragglerGraceSeconds\x88\x01\x01B\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
 	"\f_max_retriesB\x15\n" +
 	"\x13_stop_on_first_passB\x0e\n" +
 	"\f_temperatureB\x12\n" +
-	"\x10_thinking_budget\"=\n" +
+	"\x10_thinking_budgetB\x1a\n" +
+	"\x18_straggler_grace_seconds\"=\n" +
 	"\x0fGetSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\"\x9a\x01\n" +
@@ -1497,7 +1809,34 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x18StreamSwarmEventsRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x1b\n" +
-	"\tsince_seq\x18\x03 \x01(\x03R\bsinceSeq*\xa9\x01\n" +
+	"\tsince_seq\x18\x03 \x01(\x03R\bsinceSeq\"\xaf\x02\n" +
+	"\x0fSwarmBoardEntry\x12\x10\n" +
+	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x12\n" +
+	"\x04from\x18\x03 \x01(\tR\x04from\x12\x0e\n" +
+	"\x02to\x18\x04 \x01(\tR\x02to\x12\x12\n" +
+	"\x04body\x18\x05 \x01(\tR\x04body\x12F\n" +
+	"\bmetadata\x18\x06 \x03(\v2*.ax.v1alpha1.SwarmBoardEntry.MetadataEntryR\bmetadata\x129\n" +
+	"\n" +
+	"created_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"z\n" +
+	"\x0fSwarmBoardClaim\x12\x16\n" +
+	"\x06worker\x18\x01 \x01(\tR\x06worker\x12\x14\n" +
+	"\x05paths\x18\x02 \x03(\tR\x05paths\x129\n" +
+	"\n" +
+	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\"s\n" +
+	"\x14GetSwarmBoardRequest\x12\x1a\n" +
+	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\x12\x12\n" +
+	"\x04kind\x18\x03 \x01(\tR\x04kind\x12\x1b\n" +
+	"\tsince_seq\x18\x04 \x01(\x03R\bsinceSeq\"\xcf\x01\n" +
+	"\x15GetSwarmBoardResponse\x12\x19\n" +
+	"\bswarm_id\x18\x01 \x01(\tR\aswarmId\x12-\n" +
+	"\x05state\x18\x02 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x126\n" +
+	"\aentries\x18\x03 \x03(\v2\x1c.ax.v1alpha1.SwarmBoardEntryR\aentries\x124\n" +
+	"\x06claims\x18\x04 \x03(\v2\x1c.ax.v1alpha1.SwarmBoardClaimR\x06claims*\xa9\x01\n" +
 	"\n" +
 	"SwarmState\x12\x1b\n" +
 	"\x17SWARM_STATE_UNSPECIFIED\x10\x00\x12\x17\n" +
@@ -1505,7 +1844,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x13SWARM_STATE_RUNNING\x10\x02\x12\x19\n" +
 	"\x15SWARM_STATE_SUCCEEDED\x10\x03\x12\x16\n" +
 	"\x12SWARM_STATE_FAILED\x10\x04\x12\x19\n" +
-	"\x15SWARM_STATE_CANCELLED\x10\x052\xcf\x03\n" +
+	"\x15SWARM_STATE_CANCELLED\x10\x052\xa7\x04\n" +
 	"\fSwarmService\x12B\n" +
 	"\vCreateSwarm\x12\x1f.ax.v1alpha1.CreateSwarmRequest\x1a\x12.ax.v1alpha1.Swarm\x12<\n" +
 	"\bGetSwarm\x12\x1c.ax.v1alpha1.GetSwarmRequest\x1a\x12.ax.v1alpha1.Swarm\x12M\n" +
@@ -1513,7 +1852,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"ListSwarms\x12\x1e.ax.v1alpha1.ListSwarmsRequest\x1a\x1f.ax.v1alpha1.ListSwarmsResponse\x12B\n" +
 	"\vCancelSwarm\x12\x1f.ax.v1alpha1.CancelSwarmRequest\x1a\x12.ax.v1alpha1.Swarm\x12S\n" +
 	"\fGetSwarmDiff\x12 .ax.v1alpha1.GetSwarmDiffRequest\x1a!.ax.v1alpha1.GetSwarmDiffResponse\x12U\n" +
-	"\x11StreamSwarmEvents\x12%.ax.v1alpha1.StreamSwarmEventsRequest\x1a\x17.ax.v1alpha1.SwarmEvent0\x01B(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\x11StreamSwarmEvents\x12%.ax.v1alpha1.StreamSwarmEventsRequest\x1a\x17.ax.v1alpha1.SwarmEvent0\x01\x12V\n" +
+	"\rGetSwarmBoard\x12!.ax.v1alpha1.GetSwarmBoardRequest\x1a\".ax.v1alpha1.GetSwarmBoardResponseB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_swarm_service_proto_rawDescOnce sync.Once
@@ -1528,7 +1868,7 @@ func file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_apis_v1alpha1_swarm_service_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_pkg_apis_v1alpha1_swarm_service_proto_goTypes = []any{
 	(SwarmState)(0),                  // 0: ax.v1alpha1.SwarmState
 	(*Swarm)(nil),                    // 1: ax.v1alpha1.Swarm
@@ -1541,38 +1881,51 @@ var file_pkg_apis_v1alpha1_swarm_service_proto_goTypes = []any{
 	(*GetSwarmDiffRequest)(nil),      // 8: ax.v1alpha1.GetSwarmDiffRequest
 	(*GetSwarmDiffResponse)(nil),     // 9: ax.v1alpha1.GetSwarmDiffResponse
 	(*StreamSwarmEventsRequest)(nil), // 10: ax.v1alpha1.StreamSwarmEventsRequest
-	(*timestamppb.Timestamp)(nil),    // 11: google.protobuf.Timestamp
-	(*File)(nil),                     // 12: ax.v1alpha1.File
+	(*SwarmBoardEntry)(nil),          // 11: ax.v1alpha1.SwarmBoardEntry
+	(*SwarmBoardClaim)(nil),          // 12: ax.v1alpha1.SwarmBoardClaim
+	(*GetSwarmBoardRequest)(nil),     // 13: ax.v1alpha1.GetSwarmBoardRequest
+	(*GetSwarmBoardResponse)(nil),    // 14: ax.v1alpha1.GetSwarmBoardResponse
+	nil,                              // 15: ax.v1alpha1.SwarmBoardEntry.MetadataEntry
+	(*timestamppb.Timestamp)(nil),    // 16: google.protobuf.Timestamp
+	(*File)(nil),                     // 17: ax.v1alpha1.File
 }
 var file_pkg_apis_v1alpha1_swarm_service_proto_depIdxs = []int32{
 	0,  // 0: ax.v1alpha1.Swarm.state:type_name -> ax.v1alpha1.SwarmState
-	11, // 1: ax.v1alpha1.Swarm.create_time:type_name -> google.protobuf.Timestamp
-	11, // 2: ax.v1alpha1.Swarm.start_time:type_name -> google.protobuf.Timestamp
-	11, // 3: ax.v1alpha1.Swarm.finish_time:type_name -> google.protobuf.Timestamp
-	11, // 4: ax.v1alpha1.Swarm.update_time:type_name -> google.protobuf.Timestamp
-	11, // 5: ax.v1alpha1.SwarmEvent.timestamp:type_name -> google.protobuf.Timestamp
+	16, // 1: ax.v1alpha1.Swarm.create_time:type_name -> google.protobuf.Timestamp
+	16, // 2: ax.v1alpha1.Swarm.start_time:type_name -> google.protobuf.Timestamp
+	16, // 3: ax.v1alpha1.Swarm.finish_time:type_name -> google.protobuf.Timestamp
+	16, // 4: ax.v1alpha1.Swarm.update_time:type_name -> google.protobuf.Timestamp
+	16, // 5: ax.v1alpha1.SwarmEvent.timestamp:type_name -> google.protobuf.Timestamp
 	0,  // 6: ax.v1alpha1.SwarmEvent.state:type_name -> ax.v1alpha1.SwarmState
-	12, // 7: ax.v1alpha1.CreateSwarmRequest.files:type_name -> ax.v1alpha1.File
+	17, // 7: ax.v1alpha1.CreateSwarmRequest.files:type_name -> ax.v1alpha1.File
 	0,  // 8: ax.v1alpha1.ListSwarmsRequest.state:type_name -> ax.v1alpha1.SwarmState
 	1,  // 9: ax.v1alpha1.ListSwarmsResponse.swarms:type_name -> ax.v1alpha1.Swarm
 	0,  // 10: ax.v1alpha1.GetSwarmDiffResponse.state:type_name -> ax.v1alpha1.SwarmState
-	3,  // 11: ax.v1alpha1.SwarmService.CreateSwarm:input_type -> ax.v1alpha1.CreateSwarmRequest
-	4,  // 12: ax.v1alpha1.SwarmService.GetSwarm:input_type -> ax.v1alpha1.GetSwarmRequest
-	5,  // 13: ax.v1alpha1.SwarmService.ListSwarms:input_type -> ax.v1alpha1.ListSwarmsRequest
-	7,  // 14: ax.v1alpha1.SwarmService.CancelSwarm:input_type -> ax.v1alpha1.CancelSwarmRequest
-	8,  // 15: ax.v1alpha1.SwarmService.GetSwarmDiff:input_type -> ax.v1alpha1.GetSwarmDiffRequest
-	10, // 16: ax.v1alpha1.SwarmService.StreamSwarmEvents:input_type -> ax.v1alpha1.StreamSwarmEventsRequest
-	1,  // 17: ax.v1alpha1.SwarmService.CreateSwarm:output_type -> ax.v1alpha1.Swarm
-	1,  // 18: ax.v1alpha1.SwarmService.GetSwarm:output_type -> ax.v1alpha1.Swarm
-	6,  // 19: ax.v1alpha1.SwarmService.ListSwarms:output_type -> ax.v1alpha1.ListSwarmsResponse
-	1,  // 20: ax.v1alpha1.SwarmService.CancelSwarm:output_type -> ax.v1alpha1.Swarm
-	9,  // 21: ax.v1alpha1.SwarmService.GetSwarmDiff:output_type -> ax.v1alpha1.GetSwarmDiffResponse
-	2,  // 22: ax.v1alpha1.SwarmService.StreamSwarmEvents:output_type -> ax.v1alpha1.SwarmEvent
-	17, // [17:23] is the sub-list for method output_type
-	11, // [11:17] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	15, // 11: ax.v1alpha1.SwarmBoardEntry.metadata:type_name -> ax.v1alpha1.SwarmBoardEntry.MetadataEntry
+	16, // 12: ax.v1alpha1.SwarmBoardEntry.created_at:type_name -> google.protobuf.Timestamp
+	16, // 13: ax.v1alpha1.SwarmBoardClaim.expires_at:type_name -> google.protobuf.Timestamp
+	0,  // 14: ax.v1alpha1.GetSwarmBoardResponse.state:type_name -> ax.v1alpha1.SwarmState
+	11, // 15: ax.v1alpha1.GetSwarmBoardResponse.entries:type_name -> ax.v1alpha1.SwarmBoardEntry
+	12, // 16: ax.v1alpha1.GetSwarmBoardResponse.claims:type_name -> ax.v1alpha1.SwarmBoardClaim
+	3,  // 17: ax.v1alpha1.SwarmService.CreateSwarm:input_type -> ax.v1alpha1.CreateSwarmRequest
+	4,  // 18: ax.v1alpha1.SwarmService.GetSwarm:input_type -> ax.v1alpha1.GetSwarmRequest
+	5,  // 19: ax.v1alpha1.SwarmService.ListSwarms:input_type -> ax.v1alpha1.ListSwarmsRequest
+	7,  // 20: ax.v1alpha1.SwarmService.CancelSwarm:input_type -> ax.v1alpha1.CancelSwarmRequest
+	8,  // 21: ax.v1alpha1.SwarmService.GetSwarmDiff:input_type -> ax.v1alpha1.GetSwarmDiffRequest
+	10, // 22: ax.v1alpha1.SwarmService.StreamSwarmEvents:input_type -> ax.v1alpha1.StreamSwarmEventsRequest
+	13, // 23: ax.v1alpha1.SwarmService.GetSwarmBoard:input_type -> ax.v1alpha1.GetSwarmBoardRequest
+	1,  // 24: ax.v1alpha1.SwarmService.CreateSwarm:output_type -> ax.v1alpha1.Swarm
+	1,  // 25: ax.v1alpha1.SwarmService.GetSwarm:output_type -> ax.v1alpha1.Swarm
+	6,  // 26: ax.v1alpha1.SwarmService.ListSwarms:output_type -> ax.v1alpha1.ListSwarmsResponse
+	1,  // 27: ax.v1alpha1.SwarmService.CancelSwarm:output_type -> ax.v1alpha1.Swarm
+	9,  // 28: ax.v1alpha1.SwarmService.GetSwarmDiff:output_type -> ax.v1alpha1.GetSwarmDiffResponse
+	2,  // 29: ax.v1alpha1.SwarmService.StreamSwarmEvents:output_type -> ax.v1alpha1.SwarmEvent
+	14, // 30: ax.v1alpha1.SwarmService.GetSwarmBoard:output_type -> ax.v1alpha1.GetSwarmBoardResponse
+	24, // [24:31] is the sub-list for method output_type
+	17, // [17:24] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_swarm_service_proto_init() }
@@ -1588,7 +1941,7 @@ func file_pkg_apis_v1alpha1_swarm_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc), len(file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -16,11 +16,13 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1098,4 +1100,388 @@ func TestVal(t *testing.T) {
 			}
 		}
 	})
+}
+
+func makeGitDiff(t *testing.T, origFiles, newFiles map[string]string) string {
+	t.Helper()
+	dir := initGoRepo(t, origFiles)
+	for rel, content := range newFiles {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "-C", dir, "add", "-A").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v (%s)", err, string(out))
+	}
+	diffOut, err := exec.Command("git", "-C", dir, "diff", "--cached", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("git diff: %v", err)
+	}
+	return string(diffOut)
+}
+
+func TestTournamentPartialDiffSalvage(t *testing.T) {
+	t.Run("compiling salvaged patch enters matrix and synth-r2 finishes it", func(t *testing.T) {
+		orig := map[string]string{
+			"go.mod": "module example.com/salvage\n\ngo 1.22\n",
+			"lib.go": "package salvage\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\n",
+		}
+		repo := initGoRepo(t, orig)
+		salvagedPatch := makeGitDiff(t, orig, map[string]string{
+			"lib.go": "package salvage\n\nfunc A() int { return 1 }\nfunc B() int { return 99 }\n",
+		})
+
+		var (
+			mu          sync.Mutex
+			synthPrompt string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1":
+				return WorkerResult{
+					Summary: "hit turn cap with partial impl",
+					Tokens:  200,
+					Partial: true,
+					Patch:   salvagedPatch,
+					Error:   "max turns reached (32)",
+				}, errors.New("worker b1 turn failed (salvaged=true): max turns reached (32)")
+			case "b2":
+				return WorkerResult{Tokens: 150, Error: "max turns reached (32)"}, errors.New("max turns reached (32)")
+			case "w-test":
+				src := `package salvage
+
+import "testing"
+
+func TestA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
+`
+				return WorkerResult{Summary: "tests", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "synth-r2":
+				mu.Lock()
+				synthPrompt = task.Prompt
+				mu.Unlock()
+				fixed := "package salvage\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\n"
+				return WorkerResult{Summary: "finished B", Tokens: 80}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"), []byte(fixed), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := false
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement A()=1 and B()=2.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "-race", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "synth-r2" || res.BestScore != 1.0 {
+			t.Fatalf("expected salvaged tournament to succeed via synth-r2, got %+v", res)
+		}
+		mu.Lock()
+		gotPrompt := synthPrompt
+		mu.Unlock()
+		if !strings.Contains(gotPrompt, "salvaged as a partial diff") {
+			t.Fatalf("expected synth-r2 prompt to note salvaged partial diff, got:\n%s", gotPrompt)
+		}
+	})
+
+	t.Run("non-compiling salvaged patch with minor compile error seeds synth-r2 instead of merged=0", func(t *testing.T) {
+		orig := map[string]string{
+			"go.mod": "module example.com/salvagecomp\n\ngo 1.22\n",
+			"lib.go": "package salvagecomp\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\n",
+		}
+		repo := initGoRepo(t, orig)
+		oneErrPatch := makeGitDiff(t, orig, map[string]string{
+			"lib.go": "package salvagecomp\n\nfunc A() int { return 1 }\nfunc B() int { return missingVar }\n",
+		})
+		twoErrPatch := makeGitDiff(t, orig, map[string]string{
+			"lib.go": "package salvagecomp\n\nfunc A() int { return badOne }\nfunc B() int { return badTwo }\n",
+		})
+
+		var (
+			mu          sync.Mutex
+			synthPrompt string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1":
+				return WorkerResult{
+					Summary: "95% done with 2 errs",
+					Tokens:  200,
+					Partial: true,
+					Patch:   twoErrPatch,
+				}, errors.New("max turns reached (32)")
+			case "b2":
+				return WorkerResult{
+					Summary: "95% done with 1 err",
+					Tokens:  200,
+					Partial: true,
+					Patch:   oneErrPatch,
+				}, errors.New("max turns reached (32)")
+			case "w-test":
+				src := `package salvagecomp
+
+import "testing"
+
+func TestAB(t *testing.T) {
+	if A() != 1 || B() != 2 {
+		t.Fatalf("got (%d,%d)", A(), B())
+	}
+}
+`
+				return WorkerResult{Summary: "tests", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "synth-r2":
+				mu.Lock()
+				synthPrompt = task.Prompt
+				mu.Unlock()
+				fixed := "package salvagecomp\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\n"
+				return WorkerResult{Summary: "fixed compile error", Tokens: 60}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"), []byte(fixed), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := false
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement A()=1 and B()=2.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "-race", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "synth-r2" || res.Merged < 2 {
+			t.Fatalf("expected synth-r2 to repair non-compiling salvaged patch, got %+v", res)
+		}
+		mu.Lock()
+		gotPrompt := synthPrompt
+		mu.Unlock()
+		if !strings.Contains(gotPrompt, "winner b2 (compiles=false") || !strings.Contains(gotPrompt, "undefined: missingVar") {
+			t.Fatalf("expected synth-r2 to pick closer salvaged candidate b2 with compile stderr, got:\n%s", gotPrompt)
+		}
+	})
+}
+
+func TestTournamentStragglerQuorumEarlyAdvance(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/quorum\n\ngo 1.22\n",
+		"lib.go": "package quorum\n\nfunc Val() int { return 0 }\n",
+	})
+
+	var (
+		phase1Start atomic.Int64
+		b3End       atomic.Int64
+		b3Cancelled atomic.Bool
+	)
+	backend := funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+		phase1Start.CompareAndSwap(0, time.Now().UnixNano())
+		switch task.WorkerID {
+		case "b1", "b2":
+			time.Sleep(50 * time.Millisecond)
+			src := "package quorum\n\nfunc Val() int { return 1 }\n"
+			return WorkerResult{Summary: task.WorkerID + " fast", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"), []byte(src), 0o644)
+		case "w-test":
+			time.Sleep(50 * time.Millisecond)
+			src := "package quorum\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"
+			return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+		case "b3":
+			select {
+			case <-ctx.Done():
+				b3Cancelled.Store(true)
+				b3End.Store(time.Now().UnixNano())
+				return WorkerResult{Tokens: 10}, ctx.Err()
+			case <-time.After(5 * time.Second):
+				b3End.Store(time.Now().UnixNano())
+				return WorkerResult{Summary: "too slow", Tokens: 10}, nil
+			}
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement Val()=1.",
+		Strategy:        StrategyTournament,
+		Workers:         3,
+		StragglerGrace:  150 * time.Millisecond,
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected tournament success, got %+v", res)
+	}
+	if !b3Cancelled.Load() {
+		t.Fatal("expected straggler b3 to be cancelled by quorum grace timer")
+	}
+	phase1Dur := time.Duration(b3End.Load() - phase1Start.Load())
+	if phase1Dur >= 500*time.Millisecond {
+		t.Fatalf("expected Phase 1 straggler cancellation in < 500ms, took %v", phase1Dur)
+	}
+	if res.CancelledSiblings != 1 {
+		t.Fatalf("CancelledSiblings = %d, want 1", res.CancelledSiblings)
+	}
+
+	t.Run("cancelled straggler returning salvaged partial diff enters matrix and can win", func(t *testing.T) {
+		orig := map[string]string{
+			"go.mod": "module example.com/quorumsalvage\n\ngo 1.22\n",
+			"lib.go": "package quorumsalvage\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\n",
+		}
+		repo2 := initGoRepo(t, orig)
+		b3SalvagedPatch := makeGitDiff(t, orig, map[string]string{
+			"lib.go": "package quorumsalvage\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\n",
+		})
+		b2Backend := funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1", "b2":
+				time.Sleep(40 * time.Millisecond)
+				src := "package quorumsalvage\n\nfunc A() int { return 1 }\nfunc B() int { return 0 }\n"
+				return WorkerResult{Summary: task.WorkerID, Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"), []byte(src), 0o644)
+			case "w-test":
+				time.Sleep(40 * time.Millisecond)
+				src := `package quorumsalvage
+
+import "testing"
+
+func TestA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
+`
+				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "b3":
+				select {
+				case <-ctx.Done():
+					return WorkerResult{
+						Summary: "b3 salvaged on cancel",
+						Tokens:  30,
+						Partial: true,
+						Patch:   b3SalvagedPatch,
+					}, ctx.Err()
+				case <-time.After(5 * time.Second):
+					return WorkerResult{}, nil
+				}
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+		withAudit2 := false
+		orch2, err := New(Config{
+			RepoDir:         repo2,
+			Prompt:          "Implement A()=1, B()=2.",
+			Strategy:        StrategyTournament,
+			Workers:         3,
+			StragglerGrace:  120 * time.Millisecond,
+			WithSpecAuditor: &withAudit2,
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         b2Backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2 := orch2.Run(context.Background())
+		if !res2.Success || res2.BestWorker != "b3" || res2.BestScore != 1.0 {
+			t.Fatalf("expected salvaged straggler b3 to win tournament, got %+v", res2)
+		}
+	})
+}
+
+func TestTournamentHomogeneous3BuilderThinkingMixAndMaxTurns(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/mix\n\ngo 1.22\n",
+		"lib.go": "package mix\n\nfunc Val() int { return 0 }\n",
+	})
+	var (
+		mu    sync.Mutex
+		tasks = make(map[string]WorkerTask)
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		tasks[task.WorkerID] = task
+		mu.Unlock()
+		switch task.WorkerID {
+		case "b1", "b2", "b3":
+			return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+				[]byte("package mix\n\nfunc Val() int { return 1 }\n"), 0o644)
+		case "w-test":
+			return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
+				[]byte("package mix\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:             repo,
+		Prompt:              "Implement Val()=1.",
+		Strategy:            StrategyTournament,
+		Workers:             3,
+		ModelCoordinator:    "gemini-3-flash-preview",
+		ModelWorker:         "gemini-3-flash-preview",
+		ThinkingLevel:       "MEDIUM",
+		ThinkingLevelWorker: "LOW",
+		WithSpecAuditor:     &withAudit,
+		VerifyCmd:           []string{"go", "test", "./..."},
+		Env:                 []string{"GOTOOLCHAIN=local"},
+		Backend:             backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	check := func(id, wantTL string, wantTemp float64, wantTurns int) {
+		t.Helper()
+		tk, ok := tasks[id]
+		if !ok {
+			t.Fatalf("worker %s was not invoked", id)
+		}
+		if tk.ThinkingLevel != wantTL {
+			t.Errorf("%s thinkingLevel = %q, want %q", id, tk.ThinkingLevel, wantTL)
+		}
+		if tk.Temperature == nil || *tk.Temperature != wantTemp {
+			t.Errorf("%s temp = %v, want %v", id, tk.Temperature, wantTemp)
+		}
+		if tk.MaxTurns != wantTurns {
+			t.Errorf("%s maxTurns = %d, want %d", id, tk.MaxTurns, wantTurns)
+		}
+	}
+	check("b1", "LOW", 0.0, DefaultTournamentBuilderMaxTurns)
+	check("b2", "LOW", 0.25, DefaultTournamentBuilderMaxTurns)
+	check("b3", "MEDIUM", 0.1, DefaultTournamentBuilderMaxTurns)
+
+	if tw, ok := tasks["w-test"]; !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultWorkerMaxTurns {
+		t.Fatalf("w-test expected (LOW, %d), got ok=%v (%q, %d)", DefaultWorkerMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
+	}
 }

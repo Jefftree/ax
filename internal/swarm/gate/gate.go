@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/fastagent"
 )
 
 // Mode controls how accepted patches are integrated.
@@ -223,6 +224,9 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 			rcancel()
 		}
 	}
+	if err != nil {
+		out = fastagent.DistillGoroutineDump(out)
+	}
 	res.Output = out
 	if score, ok := ParseScore(out); ok {
 		res.Score = score
@@ -389,7 +393,7 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 			}
 		}
 		if err != nil {
-			res.Output = out
+			res.Output = fastagent.DistillGoroutineDump(out)
 			res.Error = fmt.Sprintf("fast check failed: %v", err)
 			res.Duration = time.Since(start)
 			g.postRejection(ctx, sub, res)
@@ -414,6 +418,9 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 				verifyDur = time.Since(verifyStart)
 				rcancel()
 			}
+		}
+		if err != nil {
+			out = fastagent.DistillGoroutineDump(out)
 		}
 		res.Output = out
 		hasExplicitScore := false
