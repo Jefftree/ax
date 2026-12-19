@@ -16,11 +16,14 @@ syntax = "proto3";
 
 package ax.v1alpha1;
 
+import "api/ateapi/v1/ateapi.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "pkg/apis/v1alpha1/common.proto";
 import "pkg/apis/v1alpha1/gateway.proto";
+import "pkg/apis/v1alpha1/task.proto";
+import "pkg/apis/v1alpha1/workspace.proto";
 
 option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
 
@@ -74,6 +77,13 @@ service AgentService {
   // its pending permission requests, publishes SESSION_STATE_CLOSED and
   // removes the session.
   rpc DeleteSession(DeleteSessionRequest) returns (google.protobuf.Empty);
+
+  // Lists sessions in an atespace, optionally filtered by labels.
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+
+  // Forks an idle session by snapshotting and tagging its backing actor and
+  // creating a new child session initialized from that tag.
+  rpc ForkSession(ForkSessionRequest) returns (Session);
 }
 
 // Session is a conversation with the default agent.
@@ -94,6 +104,16 @@ message Session {
   google.protobuf.Timestamp update_time = 8;
   // Last event sequence in this service's stream, or zero before any events.
   int64 last_seq = 9;
+  // Arbitrary key-value labels attached to the session.
+  map<string, string> labels = 10;
+  // Optional parent session ID if this session was forked or spawned as a child.
+  string parent_session_id = 11;
+  // Optional hard token budget cap for this session (0 means unlimited).
+  int64 budget_tokens = 12;
+  // Cumulative tokens consumed by this session.
+  int64 used_tokens = 13;
+  // Number of inputs currently waiting in the session's inbound FIFO queue.
+  int32 queued_inputs = 14;
 }
 
 // SessionState is the state of a session.
@@ -270,6 +290,36 @@ message CreateSessionRequest {
   // Sandbox limits. Omitted dimensions default to 2 CPUs and 4 GiB.
   // +k8s:optional
   ResourcesSpec resources = 6;
+  // Optional Workspace to attach to the session's backing Task.
+  // +k8s:optional
+  WorkspaceRef workspace = 7;
+  // Optional Substrate snapshot tag used to initialize the session's actor.
+  // +k8s:optional
+  string source_tag = 8;
+  // Additional non-secret environment variables for the session's Task.
+  // +k8s:optional
+  repeated EnvVar env = 9;
+  // Optional command override for the session's Task.
+  // +k8s:optional
+  repeated string commands = 10;
+  // Arbitrary key-value labels attached to the session and its Task.
+  // +k8s:optional
+  map<string, string> labels = 11;
+  // Optional parent session ID for lineage tracking.
+  // +k8s:optional
+  string parent_session_id = 12;
+  // Optional per-session token budget cap (0 means unlimited).
+  // +k8s:optional
+  int64 budget_tokens = 13;
+  // Optional idle-suspend grace period in seconds. Unset uses the server
+  // default, 0 suspends immediately on idle, and negative values disable
+  // automatic idle suspension.
+  // +k8s:optional
+  optional int32 idle_suspend_seconds = 14;
+  // Optional preferred Substrate snapshot fidelity for the session's Task.
+  // +k8s:optional
+  // +k8s:opaqueType
+  substrate.ateapi.v1.SnapshotFidelity snapshot_fidelity = 15;
 }
 
 message SendEventsRequest {
@@ -281,8 +331,14 @@ message SendEventsRequest {
   // How the agent's requests to use a tool are answered while it processes
   // this input. Defaults to PERMISSION_MODE_ASK.
   PermissionMode permission_mode = 3;
+  // Optional client-supplied idempotency key for deduplicating repeated sends
+  // to the same session.
+  string idempotency_key = 4;
+  // Optional estimated token cost reserved against the configured budget
+  // before accepting the input.
+  int64 estimated_tokens = 5;
   // Event types start at 100.
-  reserved 4 to 99;
+  reserved 6 to 99;
   // Event to send to the session.
   oneof event {
     // The input. Its text is the prompt: not blank, at most 1 MiB, no NUL
@@ -346,4 +402,27 @@ message DeleteSessionRequest {
   string atespace = 1;
   // +k8s:required
   string session_id = 2;
+}
+
+message ListSessionsRequest {
+  // Atespace to list sessions from. Defaults to "default".
+  string atespace = 1;
+  // Optional equality-based label filter.
+  map<string, string> label_selector = 2;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+}
+
+message ForkSessionRequest {
+  // Atespace of the source session. Defaults to "default".
+  string atespace = 1;
+  // Session ID to fork from.
+  // +k8s:required
+  string source_session_id = 2;
+  // Optional UUID for the new child session. Empty generates one.
+  string session_id = 3;
+  // Optional labels for the forked child session.
+  map<string, string> labels = 4;
 }

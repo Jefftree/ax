@@ -196,8 +196,8 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 	// snapshot so setup runs directly at their target path.
 	wsPath := task.GetSpec().WorkspacePath()
 	usesDefaultWorkspacePath := wsPath == "" || wsPath == v1alpha1.DefaultWorkspacePath
-	var sourceTag string
-	if usesDefaultWorkspacePath && ws != nil && needsPrewarmSnapshot(ws.GetSpec()) && m.WorkspaceManager != nil && m.WorkspaceManager.PrewarmEnabled() {
+	sourceTag := task.GetSpec().GetSourceTag()
+	if sourceTag == "" && usesDefaultWorkspacePath && ws != nil && needsPrewarmSnapshot(ws.GetSpec()) && m.WorkspaceManager != nil && m.WorkspaceManager.PrewarmEnabled() {
 		var setupGW *v1alpha1.Gateway
 		if gwName := ws.GetSpec().GetSetup().GetGateway().GetName(); gwName != "" && m.GatewayStore != nil {
 			setupGW, _ = m.GatewayStore.GetGateway(ctx, atespace, gwName)

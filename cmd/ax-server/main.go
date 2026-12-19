@@ -66,18 +66,20 @@ func main() {
 	}
 
 	var (
-		listenAddr           string
-		metricsAddr          string
-		storeURL             string
-		substrateEndpoint    string
-		substrateAuthority   string
-		substrateTokenFile   string
-		substrateCAFile      string
-		substrateInsecureTLS bool
-		substratePlaintext   bool
-		routerURL            string
-		runnerVolumeImage    string
-		uniharnessImage      string
+		listenAddr            string
+		metricsAddr           string
+		storeURL              string
+		substrateEndpoint     string
+		substrateAuthority    string
+		substrateTokenFile    string
+		substrateCAFile       string
+		substrateInsecureTLS  bool
+		substratePlaintext    bool
+		routerURL             string
+		runnerVolumeImage     string
+		uniharnessImage       string
+		idleSuspendGrace      time.Duration
+		uniharnessAllowBypass bool
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -92,6 +94,8 @@ func main() {
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
+	flag.DurationVar(&idleSuspendGrace, "idle-suspend-grace", 60*time.Second, "Grace period before suspending an idle AgentService session task (0 = immediate, negative = disabled)")
+	flag.BoolVar(&uniharnessAllowBypass, "uniharness-allow-bypass", true, "Pass -allow-bypass when launching uniharness inside session tasks")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -193,10 +197,12 @@ func main() {
 		WorkspaceManager: workspaces,
 	})
 	agents := defaultagent.NewUniharnessServer(backend, srv, defaultagent.UniharnessOptions{
-		Locker:    backend,
-		Image:     uniharnessImage,
-		RouterURL: routerURL,
-		RouterTLS: controller.RouterTLSConfig(),
+		Locker:           backend,
+		Image:            uniharnessImage,
+		RouterURL:        routerURL,
+		RouterTLS:        controller.RouterTLSConfig(),
+		IdleSuspendGrace: idleSuspendGrace,
+		AllowBypass:      uniharnessAllowBypass,
 	})
 	defer agents.Close()
 	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), agents)

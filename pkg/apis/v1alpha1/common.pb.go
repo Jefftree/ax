@@ -21,6 +21,7 @@
 package v1alpha1
 
 import (
+	v1 "go.ate.dev/substrate/api/ateapi/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -355,9 +356,15 @@ type Profile struct {
 	// +k8s:optional
 	// +k8s:zeroOrOneOfMember
 	// +k8s:dependentForbidden(resources)
-	AteTemplate   *ObjectRef `protobuf:"bytes,3,opt,name=ate_template,json=ateTemplate,proto3" json:"ate_template,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	AteTemplate *ObjectRef `protobuf:"bytes,3,opt,name=ate_template,json=ateTemplate,proto3" json:"ate_template,omitempty"`
+	// Optional preferred Substrate snapshot fidelity for AX-managed templates.
+	// When unset, defaults to SNAPSHOT_FIDELITY_ROOTFS.
+	//
+	// +k8s:optional
+	// +k8s:opaqueType
+	SnapshotFidelity v1.SnapshotFidelity `protobuf:"varint,4,opt,name=snapshot_fidelity,json=snapshotFidelity,proto3,enum=substrate.ateapi.v1.SnapshotFidelity" json:"snapshot_fidelity,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Profile) Reset() {
@@ -409,6 +416,13 @@ func (x *Profile) GetAteTemplate() *ObjectRef {
 		return x.AteTemplate
 	}
 	return nil
+}
+
+func (x *Profile) GetSnapshotFidelity() v1.SnapshotFidelity {
+	if x != nil {
+		return x.SnapshotFidelity
+	}
+	return v1.SnapshotFidelity(0)
 }
 
 // ObjectRef names another resource, optionally in a different atespace.
@@ -477,7 +491,7 @@ var File_pkg_apis_v1alpha1_common_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_common_proto_rawDesc = "" +
 	"\n" +
-	"\x1epkg/apis/v1alpha1/common.proto\x12\vax.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x93\x03\n" +
+	"\x1epkg/apis/v1alpha1/common.proto\x12\vax.v1alpha1\x1a\x1aapi/ateapi/v1/ateapi.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x93\x03\n" +
 	"\n" +
 	"ObjectMeta\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
@@ -505,11 +519,12 @@ const file_pkg_apis_v1alpha1_common_proto_rawDesc = "" +
 	"\vupdate_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"updateTime\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12\x18\n" +
-	"\amessage\x18\x05 \x01(\tR\amessage\"\x94\x01\n" +
+	"\amessage\x18\x05 \x01(\tR\amessage\"\xe8\x01\n" +
 	"\aProfile\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x128\n" +
 	"\tresources\x18\x02 \x01(\v2\x1a.ax.v1alpha1.ResourcesSpecR\tresources\x129\n" +
-	"\fate_template\x18\x03 \x01(\v2\x16.ax.v1alpha1.ObjectRefR\vateTemplate\";\n" +
+	"\fate_template\x18\x03 \x01(\v2\x16.ax.v1alpha1.ObjectRefR\vateTemplate\x12R\n" +
+	"\x11snapshot_fidelity\x18\x04 \x01(\x0e2%.substrate.ateapi.v1.SnapshotFidelityR\x10snapshotFidelity\";\n" +
 	"\tObjectRef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\batespace\x18\x02 \x01(\tR\batespaceB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
@@ -536,6 +551,7 @@ var file_pkg_apis_v1alpha1_common_proto_goTypes = []any{
 	(*ObjectRef)(nil),             // 5: ax.v1alpha1.ObjectRef
 	nil,                           // 6: ax.v1alpha1.ObjectMeta.LabelsEntry
 	(*timestamppb.Timestamp)(nil), // 7: google.protobuf.Timestamp
+	(v1.SnapshotFidelity)(0),      // 8: substrate.ateapi.v1.SnapshotFidelity
 }
 var file_pkg_apis_v1alpha1_common_proto_depIdxs = []int32{
 	7, // 0: ax.v1alpha1.ObjectMeta.create_time:type_name -> google.protobuf.Timestamp
@@ -546,11 +562,12 @@ var file_pkg_apis_v1alpha1_common_proto_depIdxs = []int32{
 	7, // 5: ax.v1alpha1.Condition.update_time:type_name -> google.protobuf.Timestamp
 	1, // 6: ax.v1alpha1.Profile.resources:type_name -> ax.v1alpha1.ResourcesSpec
 	5, // 7: ax.v1alpha1.Profile.ate_template:type_name -> ax.v1alpha1.ObjectRef
-	8, // [8:8] is the sub-list for method output_type
-	8, // [8:8] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	8, // 8: ax.v1alpha1.Profile.snapshot_fidelity:type_name -> substrate.ateapi.v1.SnapshotFidelity
+	9, // [9:9] is the sub-list for method output_type
+	9, // [9:9] is the sub-list for method input_type
+	9, // [9:9] is the sub-list for extension type_name
+	9, // [9:9] is the sub-list for extension extendee
+	0, // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_common_proto_init() }

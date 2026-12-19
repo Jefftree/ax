@@ -83,6 +83,8 @@ type Store interface {
 	// GetSession returns the session's metadata, or ErrNotFound if it does not
 	// exist.
 	GetSession(ctx context.Context, atespace, id string) (*SessionRecord, error)
+	// ListSessions returns all sessions in atespace, ordered by id.
+	ListSessions(ctx context.Context, atespace string) ([]*SessionRecord, error)
 	// UpdateSession updates rec conditionally when the stored version still
 	// equals rec.Version, atomically appending events (numbered sequentially
 	// after the stored LastSeq) and replacing state when non-nil (leaving it

@@ -364,6 +364,264 @@ func Validate_CreateSessionRequest(
 		errs = append(errs, fn(fldPath.Child("resources"), obj.Resources, oldVal, oldObj != nil)...)
 	}
 
+	{ // field v1alpha1.CreateSessionRequest.Workspace
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *v1alpha1.WorkspaceRef,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if axDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_WorkspaceRef(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *v1alpha1.WorkspaceRef {
+				return oldObj.Workspace
+			})
+		errs = append(errs, fn(fldPath.Child("workspace"), obj.Workspace, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.SourceTag
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *string {
+				return &oldObj.SourceTag
+			})
+		errs = append(errs, fn(fldPath.Child("source_tag"), &obj.SourceTag, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.Env
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []*v1alpha1.EnvVar,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if axDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.PtrSliceNoNils[v1alpha1.EnvVar](ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) []*v1alpha1.EnvVar {
+				return oldObj.Env
+			})
+		errs = append(errs, fn(fldPath.Child("env"), obj.Env, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.Commands
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if axDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) []string {
+				return oldObj.Commands
+			})
+		errs = append(errs, fn(fldPath.Child("commands"), obj.Commands, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.Labels
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj map[string]string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if axDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalMap(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) map[string]string {
+				return oldObj.Labels
+			})
+		errs = append(errs, fn(fldPath.Child("labels"), obj.Labels, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.ParentSessionId
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *string {
+				return &oldObj.ParentSessionId
+			})
+		errs = append(errs, fn(fldPath.Child("parent_session_id"), &obj.ParentSessionId, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.BudgetTokens
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int64,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *int64 {
+				return &oldObj.BudgetTokens
+			})
+		errs = append(errs, fn(fldPath.Child("budget_tokens"), &obj.BudgetTokens, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.IdleSuspendSeconds
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int32,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *int32 {
+				return oldObj.IdleSuspendSeconds
+			})
+		errs = append(errs, fn(fldPath.Child("idle_suspend_seconds"), obj.IdleSuspendSeconds, oldVal, oldObj != nil)...)
+	}
+
+	{ // field v1alpha1.CreateSessionRequest.SnapshotFidelity
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *v1.SnapshotFidelity,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *v1.SnapshotFidelity {
+				return &oldObj.SnapshotFidelity
+			})
+		errs = append(errs, fn(fldPath.Child("snapshot_fidelity"), &obj.SnapshotFidelity, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 
@@ -535,6 +793,48 @@ func Validate_File(
 	}
 
 	// field v1alpha1.File.Content has no validation
+	return errs
+}
+
+// Validate_ForkSessionRequest validates an instance of ForkSessionRequest according
+// to declarative validation rules in the API schema.
+func Validate_ForkSessionRequest(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *v1alpha1.ForkSessionRequest) (errs field.ErrorList) {
+
+	// field v1alpha1.ForkSessionRequest.Atespace has no validation
+
+	{ // field v1alpha1.ForkSessionRequest.SourceSessionId
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.ForkSessionRequest) *string {
+				return &oldObj.SourceSessionId
+			})
+		errs = append(errs, fn(fldPath.Child("source_session_id"), &obj.SourceSessionId, oldVal, oldObj != nil)...)
+	}
+
+	// field v1alpha1.ForkSessionRequest.SessionId has no validation
+	// field v1alpha1.ForkSessionRequest.Labels has no validation
 	return errs
 }
 
@@ -1408,6 +1708,34 @@ func Validate_Profile(
 		errs = append(errs, fn(fldPath.Child("ate_template"), obj.AteTemplate, oldVal, oldObj != nil)...)
 	}
 
+	{ // field v1alpha1.Profile.SnapshotFidelity
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *v1.SnapshotFidelity,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.Profile) *v1.SnapshotFidelity {
+				return &oldObj.SnapshotFidelity
+			})
+		errs = append(errs, fn(fldPath.Child("snapshot_fidelity"), &obj.SnapshotFidelity, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 
@@ -1561,6 +1889,8 @@ func Validate_SendEventsRequest(
 	}
 
 	// field v1alpha1.SendEventsRequest.PermissionMode has no validation
+	// field v1alpha1.SendEventsRequest.IdempotencyKey has no validation
+	// field v1alpha1.SendEventsRequest.EstimatedTokens has no validation
 	// field v1alpha1.SendEventsRequest.Event has no validation
 	return errs
 }
@@ -1888,6 +2218,35 @@ func Validate_TaskSpec(
 	}
 
 	// field v1alpha1.TaskSpec.SessionId has no validation
+
+	{ // field v1alpha1.TaskSpec.SourceTag
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.TaskSpec) *string {
+				return &oldObj.SourceTag
+			})
+		errs = append(errs, fn(fldPath.Child("source_tag"), &obj.SourceTag, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 

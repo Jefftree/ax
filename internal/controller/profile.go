@@ -136,11 +136,15 @@ func ResolveProfileTemplate(atespace string, p *v1alpha1.Profile, runnerImage st
 		memoryBytes = parsed
 	}
 
+	fidelity := DefaultProfileSnapshotFidelity
+	if f := p.GetSnapshotFidelity(); f != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+		fidelity = f
+	}
 	resolved := profile{
 		image:            image,
 		cpuMillicores:    cpuMillicores,
 		memoryBytes:      memoryBytes,
-		snapshotFidelity: DefaultProfileSnapshotFidelity,
+		snapshotFidelity: fidelity,
 	}
 	name := resolved.templateName(runnerImage)
 

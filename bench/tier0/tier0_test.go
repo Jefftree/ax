@@ -72,7 +72,12 @@ func percentileMS(durs []time.Duration, p float64) float64 {
 }
 
 func newRunner(tb testing.TB) SwarmRunner {
-	return NewStockAXRunner(tb)
+	switch os.Getenv("RUNNER") {
+	case "ax-swarm-h1":
+		return NewAXSwarmH1Runner(tb)
+	default:
+		return NewStockAXRunner(tb)
+	}
 }
 
 func assertNoOrphans(t *testing.T, ctx context.Context, r SwarmRunner) {

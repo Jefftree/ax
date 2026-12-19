@@ -99,6 +99,12 @@ message TaskSpec {
   // Logical multi-turn session / conversation thread ID. Defaults to
   // metadata.uid on CreateTask if unset.
   string session_id = 9;
+
+  // Optional Substrate snapshot tag name used to seed the task's actor
+  // (for example when forking a session).
+  //
+  // +k8s:optional
+  string source_tag = 10;
 }
 
 message EnvVar {

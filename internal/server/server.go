@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -104,6 +105,21 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 // GRPCServer returns the underlying gRPC server instance.
 func (s *Server) GRPCServer() *grpc.Server {
 	return s.grpcServer
+}
+
+// SnapshotTask suspends the named task's actor synchronously until its durable
+// snapshot completes and tags that snapshot with tagName.
+func (s *Server) SnapshotTask(ctx context.Context, atespace, name, tagName string) error {
+	if atespace == "" {
+		atespace = v1alpha1.DefaultAtespace
+	}
+	if err := s.substrate.SuspendActorAndWaitForSnapshot(ctx, atespace, name); err != nil {
+		return fmt.Errorf("suspending actor %s/%s for snapshot: %w", atespace, name, err)
+	}
+	if _, err := s.substrate.CreateTag(ctx, atespace, tagName, name); err != nil {
+		return fmt.Errorf("creating snapshot tag %s/%s: %w", atespace, tagName, err)
+	}
+	return nil
 }
 
 // Handler returns the HTTP handler for the server, routing gRPC and HTTP health checks.
