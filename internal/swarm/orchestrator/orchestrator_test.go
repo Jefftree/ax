@@ -1815,7 +1815,7 @@ func TestCollabAdversarialSpecAuditor(t *testing.T) {
 		if ranAuditInteg {
 			t.Fatal("integrator-audit should not run when w-review returns PASS")
 		}
-		if rev.Role != "auditor" || !rev.AllowTextOnly || rev.MaxTurns != DefaultAuditorMaxTurns || rev.Model != "gemini-2.5-pro" || rev.ThinkingLevel != "MEDIUM" {
+		if rev.Role != "auditor" || !rev.AllowTextOnly || rev.MaxTurns != DefaultAuditorMaxTurns || rev.Model != "gemini-2.5-pro" || rev.ThinkingLevel != "LOW" {
 			t.Fatalf("unexpected w-review task config: %+v", rev)
 		}
 		if !strings.Contains(rev.Prompt, "return a + b") || !strings.Contains(rev.Prompt, "TestOps") {
@@ -2385,5 +2385,232 @@ func TestOrchestratorStripsAgentCreatedTestFilesInCollab(t *testing.T) {
 	}
 	if strings.Contains(string(diffOut), "broker_unit_test.go") {
 		t.Fatalf("broker_unit_test.go leaked into final git diff:\n%s", string(diffOut))
+	}
+}
+
+func TestOptimizationEquivOracleRejectsBrokenFastPatch(t *testing.T) {
+	// Starter repo: working reference implementation of SumByService where
+	// service == "" sums across all services, plus a minimal smoke test that
+	// only checks a non-empty service filter ("api") so a broken optimization
+	// passes the starter test but fails w-equiv's differential oracle.
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/equivopt\n\ngo 1.22\n",
+		"engine.go": `package equivopt
+
+type Row struct {
+	Service string
+	Bytes   int
+}
+
+func SumByService(rows []Row, service string) int {
+	total := 0
+	for _, r := range rows {
+		if service == "" || r.Service == service {
+			total += r.Bytes
+		}
+	}
+	return total
+}
+`,
+		"engine_test.go": `package equivopt
+
+import "testing"
+
+func TestSmoke(t *testing.T) {
+	rows := []Row{{Service: "api", Bytes: 10}, {Service: "db", Bytes: 25}}
+	if got := SumByService(rows, "api"); got != 10 {
+		t.Fatalf("got %d, want 10", got)
+	}
+}
+
+func BenchmarkSumByService(b *testing.B) {
+	rows := make([]Row, 256)
+	for i := range rows {
+		rows[i] = Row{Service: "api", Bytes: i}
+	}
+	for i := 0; i < b.N; i++ {
+		_ = SumByService(rows, "api")
+	}
+}
+`,
+	})
+	origSHAOut, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSHA := strings.TrimSpace(string(origSHAOut))
+
+	b := board.NewMemoryStore()
+	defer b.Close()
+
+	var (
+		mu        sync.Mutex
+		seenTasks = make(map[string]WorkerTask)
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		seenTasks[task.WorkerID] = task
+		mu.Unlock()
+		switch task.WorkerID {
+		case "w-equiv":
+			oracle := `package equivopt
+
+import "testing"
+
+func equivRefSum(rows []Row, service string) int {
+	total := 0
+	for _, r := range rows {
+		if service == "" || r.Service == service {
+			total += r.Bytes
+		}
+	}
+	return total
+}
+
+func TestEquivEmptyFilter(t *testing.T) {
+	rows := []Row{{Service: "api", Bytes: 10}, {Service: "db", Bytes: 25}}
+	if got, want := SumByService(rows, ""), equivRefSum(rows, ""); got != want {
+		t.Fatalf("SumByService(\"\") = %d, want %d", got, want)
+	}
+	if got, want := SumByService(nil, ""), 0; got != want {
+		t.Fatalf("SumByService(nil, \"\") = %d, want %d", got, want)
+	}
+}
+`
+			return WorkerResult{Summary: "wrote equivalence oracle", Tokens: 20},
+				os.WriteFile(filepath.Join(task.WorkDir, contractTestFilename), []byte(oracle), 0o644)
+		case "spec-1":
+			// Fast-but-wrong optimization: passes starter TestSmoke("api") and is
+			// O(1) for BenchmarkSumByService, but returns 0 for service == "".
+			brokenFast := `package equivopt
+
+type Row struct {
+	Service string
+	Bytes   int
+}
+
+func SumByService(rows []Row, service string) int {
+	if service == "" {
+		return 0 // BUG: breaks empty filter equivalence
+	}
+	total := 0
+	for i := range rows {
+		if rows[i].Service == service {
+			total += rows[i].Bytes
+		}
+	}
+	return total
+}
+`
+			return WorkerResult{Summary: "spec-1 fast but broken empty filter", Tokens: 25},
+				os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(brokenFast), 0o644)
+		case "spec-2":
+			// Correct optimization that preserves empty filter semantics.
+			goodOpt := `package equivopt
+
+type Row struct {
+	Service string
+	Bytes   int
+}
+
+func SumByService(rows []Row, service string) int {
+	total := 0
+	if service == "" {
+		for i := range rows {
+			total += rows[i].Bytes
+		}
+		return total
+	}
+	for i := range rows {
+		if rows[i].Service == service {
+			total += rows[i].Bytes
+		}
+	}
+	return total
+}
+`
+			return WorkerResult{Summary: "spec-2 correct optimization", Tokens: 25},
+				os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(goodOpt), 0o644)
+		case "spec-synth-r2":
+			// Also tries a broken shortcut (returns 0 on empty service); must be
+			// rejected by w-equiv so spec-2 remains the accepted winner.
+			brokenSynth := `package equivopt
+
+type Row struct {
+	Service string
+	Bytes   int
+}
+
+func SumByService(rows []Row, service string) int {
+	if service == "" {
+		return -1 // BUG: breaks equivalence
+	}
+	total := 0
+	for i := range rows {
+		if rows[i].Service == service {
+			total += rows[i].Bytes
+		}
+	}
+	return total
+}
+`
+			return WorkerResult{Summary: "synth-r2 broken empty filter", Tokens: 25},
+				os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(brokenSynth), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	orch, err := New(Config{
+		RepoDir:             repo,
+		Prompt:              "Optimize SumByService benchmark to < 35 ms without changing semantics (empty service matches all rows).",
+		Strategy:            StrategySpeculative,
+		Workers:             2,
+		Rounds:              2,
+		ThinkingLevel:       "MEDIUM",
+		ThinkingLevelWorker: "LOW",
+		VerifyCmd:           []string{"go", "test", "./..."},
+		Env:                 []string{"GOTOOLCHAIN=local"},
+		Board:               b,
+		Backend:             backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success via correct spec-2 candidate, got %+v", res)
+	}
+	if res.BestWorker != "spec-2" {
+		t.Fatalf("BestWorker = %q, want spec-2 (fast-but-wrong spec-1 and broken spec-synth-r2 must be rejected)", res.BestWorker)
+	}
+
+	mu.Lock()
+	weq, sawEquiv := seenTasks["w-equiv"]
+	synth, sawSynth := seenTasks["spec-synth-r2"]
+	mu.Unlock()
+	if !sawEquiv {
+		t.Fatal("expected w-equiv worker to run in parallel in Round 1")
+	}
+	if weq.ThinkingLevel != "LOW" || weq.MaxTurns != DefaultEquivOracleMaxTurns {
+		t.Fatalf("w-equiv config = (thinking=%q, maxTurns=%d), want (LOW, %d)", weq.ThinkingLevel, weq.MaxTurns, DefaultEquivOracleMaxTurns)
+	}
+	if !sawSynth || !strings.Contains(synth.Prompt, "TestEquivEmptyFilter") {
+		t.Fatalf("spec-synth-r2 should receive equivalence oracle details in prompt (saw=%v)", sawSynth)
+	}
+
+	// Verify final repo passes the empty-filter behavior and has zero trace of swarm_contract_test.go.
+	if _, err := os.Stat(filepath.Join(repo, contractTestFilename)); !os.IsNotExist(err) {
+		t.Fatalf("%s leaked into final repo", contractTestFilename)
+	}
+	diffOut, err := exec.Command("git", "-C", repo, "diff", origSHA, res.BaseSHA).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diffOut), contractTestFilename) {
+		t.Fatalf("%s leaked into final git diff:\n%s", contractTestFilename, string(diffOut))
+	}
+	if !strings.Contains(string(diffOut), "if service == \"\"") || strings.Contains(string(diffOut), "return -1") || strings.Contains(string(diffOut), "return 0 // BUG") {
+		t.Fatalf("unexpected final diff:\n%s", string(diffOut))
 	}
 }
