@@ -149,16 +149,22 @@ func TestClassifyRepoHardSinglePackageSystems(t *testing.T) {
 }
 
 func TestClassifyRepoMultiPackageDecoupledPipeline(t *testing.T) {
-	dir := writeClassifyRepo(t, map[string]string{
-		"go.mod": "module example.com/pipeline\n\ngo 1.22\n",
-		"pkg/contract/contract.go": `package contract
+	makeMultiPkgRepo := func(t *testing.T, padPerFile int) string {
+		t.Helper()
+		pad := ""
+		if padPerFile > 0 {
+			pad = "// " + strings.Repeat("x", padPerFile) + "\n"
+		}
+		return writeClassifyRepo(t, map[string]string{
+			"go.mod": "module example.com/pipeline\n\ngo 1.22\n",
+			"pkg/contract/contract.go": `package contract
 
 import (
 	"context"
 	"errors"
 )
 
-var ErrNotImplemented = errors.New("not implemented")
+` + pad + `var ErrNotImplemented = errors.New("not implemented")
 
 type Record struct {
 	ID string
@@ -168,48 +174,78 @@ type Processor interface {
 	Process(ctx context.Context, r Record) (Record, error)
 }
 `,
-		"pkg/ingest/ingest.go": `package ingest
+			"pkg/ingest/ingest.go": `package ingest
 
 import "example.com/pipeline/pkg/contract"
 
-type Source struct{}
+` + pad + `type Source struct{}
 
 func (s *Source) Next() (contract.Record, error) { return contract.Record{}, contract.ErrNotImplemented }
 `,
-		"pkg/transform/transform.go": `package transform
+			"pkg/transform/transform.go": `package transform
 
 import (
 	"context"
 	"example.com/pipeline/pkg/contract"
 )
 
-type Dedup struct{}
+` + pad + `type Dedup struct{}
 
 func (d *Dedup) Process(ctx context.Context, r contract.Record) (contract.Record, error) {
 	return contract.Record{}, contract.ErrNotImplemented
 }
 `,
-		"pkg/sink/sink.go": `package sink
+			"pkg/sink/sink.go": `package sink
 
 import "example.com/pipeline/pkg/contract"
 
-type BatchSink struct{}
+` + pad + `type BatchSink struct{}
 
 func (b *BatchSink) Write(recs []contract.Record) error { return contract.ErrNotImplemented }
 `,
-		"pkg/engine/engine.go": `package engine
+			"pkg/engine/engine.go": `package engine
 
 import "example.com/pipeline/pkg/contract"
 
-type Engine struct{}
+` + pad + `type Engine struct{}
 
 func (e *Engine) Run(p contract.Processor) error { return contract.ErrNotImplemented }
 `,
-	})
+		})
+	}
 
 	prompt := "Implement the 4 pipeline packages (ingest, transform, sink, engine) conforming to pkg/contract."
-	plan := ClassifyRepo(dir, prompt)
 
+	// 1. Compact ~12 KB 4-pkg repo stays on light-tournament (or single-fast with PreferFast)
+	// unless explicitly overridden, while still surfacing the full 5-node PackageGraph.
+	compactDir := makeMultiPkgRepo(t, 2200)
+	compactPlan := ClassifyRepo(compactDir, prompt)
+	if compactPlan.StarterBytes < 10000 || compactPlan.StarterBytes > minMultiPkgCollabBytes {
+		t.Fatalf("compact StarterBytes = %d, want (10000, %d]", compactPlan.StarterBytes, minMultiPkgCollabBytes)
+	}
+	if compactPlan.Strategy != StrategyTournament || compactPlan.Profile != ProfileLightTournament {
+		t.Fatalf("12KB 4-pkg default = %s/%s, want tournament/light-tournament", compactPlan.Strategy, compactPlan.Profile)
+	}
+	if compactPlan.DecoupledPackages != 4 || compactPlan.PackageCount != 5 || len(compactPlan.PackageGraph) != 5 {
+		t.Fatalf("12KB 4-pkg graph = (pkgs=%d decoupled=%d graph=%d), want (5, 4, 5)",
+			compactPlan.PackageCount, compactPlan.DecoupledPackages, len(compactPlan.PackageGraph))
+	}
+	compactFast := ClassifyRepoWithOptions(compactDir, prompt, ClassifyOptions{PreferFast: true})
+	if compactFast.Strategy != StrategySingle || compactFast.Profile != ProfileSingleFast {
+		t.Fatalf("12KB 4-pkg PreferFast = %s/%s, want single/single-fast", compactFast.Strategy, compactFast.Profile)
+	}
+	forceCollab := true
+	compactForced := ClassifyRepoWithOptions(compactDir, prompt, ClassifyOptions{MultiPkgCollab: &forceCollab})
+	if compactForced.Strategy != StrategyCollab || compactForced.Profile != ProfileMultiPkgCollab || compactForced.Workers != 4 {
+		t.Fatalf("12KB 4-pkg explicit MultiPkgCollab=true = %+v, want collab/multi-pkg-collab/4", compactForced)
+	}
+
+	// 2. Large ~25 KB (> 20 KB) 4-pkg repo triggers multi-pkg-collab automatically.
+	dir := makeMultiPkgRepo(t, 4800)
+	plan := ClassifyRepo(dir, prompt)
+	if plan.StarterBytes <= minMultiPkgCollabBytes {
+		t.Fatalf("25KB StarterBytes = %d, want > %d", plan.StarterBytes, minMultiPkgCollabBytes)
+	}
 	if plan.Strategy != StrategyCollab {
 		t.Fatalf("Strategy = %s, want collab", plan.Strategy)
 	}
@@ -254,7 +290,7 @@ func (e *Engine) Run(p contract.Processor) error { return contract.ErrNotImpleme
 		}
 	}
 
-	// Verify --multipkg-collab=false flips multi-pkg repo to full-tournament.
+	// Verify --multipkg-collab=false flips large multi-pkg repo to full-tournament.
 	disableCollab := false
 	tourneyPlan := ClassifyRepoWithOptions(dir, prompt, ClassifyOptions{MultiPkgCollab: &disableCollab})
 	if tourneyPlan.Strategy != StrategyTournament || tourneyPlan.Profile != ProfileFullTournament {
@@ -390,13 +426,14 @@ func TestClassifyRepoTier2Tasks(t *testing.T) {
 }
 
 func TestOrchestratorSmartModeMultiPkgCollabExecution(t *testing.T) {
+	pad := "// " + strings.Repeat("p", 5500) + "\n"
 	repo := initGoRepo(t, map[string]string{
 		"go.mod": "module example.com/multipkg\n\ngo 1.22\n",
 		"pkg/contract/contract.go": `package contract
 
 import "errors"
 
-var ErrNotImplemented = errors.New("not implemented")
+` + pad + `var ErrNotImplemented = errors.New("not implemented")
 
 type Item struct {
 	Value int
@@ -410,19 +447,19 @@ type Stage interface {
 
 import "example.com/multipkg/pkg/contract"
 
-func Apply(it contract.Item) (contract.Item, error) { return it, contract.ErrNotImplemented }
+` + pad + `func Apply(it contract.Item) (contract.Item, error) { return it, contract.ErrNotImplemented }
 `,
 		"pkg/beta/beta.go": `package beta
 
 import "example.com/multipkg/pkg/contract"
 
-func Apply(it contract.Item) (contract.Item, error) { return it, contract.ErrNotImplemented }
+` + pad + `func Apply(it contract.Item) (contract.Item, error) { return it, contract.ErrNotImplemented }
 `,
 		"pkg/gamma/gamma.go": `package gamma
 
 import "example.com/multipkg/pkg/contract"
 
-func Apply(it contract.Item) (contract.Item, error) { return it, contract.ErrNotImplemented }
+` + pad + `func Apply(it contract.Item) (contract.Item, error) { return it, contract.ErrNotImplemented }
 `,
 		"pkg/alpha/alpha_test.go": `package alpha
 

@@ -78,12 +78,14 @@ type ClientConfig struct {
 	RetryBaseDelay      time.Duration
 	RateLimitBaseDelay  time.Duration
 	HTTPClient          *http.Client
+	Log                 io.Writer
 }
 
 // Client is a lightweight Gemini REST API client for generateContent.
 type Client struct {
 	cfg               ClientConfig
 	httpClient        *http.Client
+	log               io.Writer
 	temp              float64
 	maxTimeoutRetries int
 }
@@ -150,9 +152,14 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if hc == nil {
 		hc = &http.Client{}
 	}
+	logW := cfg.Log
+	if logW == nil {
+		logW = os.Stderr
+	}
 	return &Client{
 		cfg:               cfg,
 		httpClient:        hc,
+		log:               logW,
 		temp:              temp,
 		maxTimeoutRetries: maxTimeoutRetries,
 	}, nil
@@ -287,10 +294,28 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		Temperature:     &temp,
 		MaxOutputTokens: c.cfg.MaxOutputTokens,
 	}
-	if lvl := strings.ToUpper(strings.TrimSpace(c.cfg.ThinkingLevel)); lvl != "" && (c.cfg.ForceThinkingLevel || supportsThinkingLevel(c.cfg.Model)) {
-		genCfg.ThinkingConfig = &ThinkingConfig{
-			ThinkingLevel:   lvl,
-			IncludeThoughts: !c.cfg.DisableStreaming && lvl != "MINIMAL",
+	if lvl := normalizeThinkingLevel(c.cfg.Model, c.cfg.ThinkingLevel); lvl != "" {
+		if c.cfg.ForceThinkingLevel || SupportsThinkingLevel(c.cfg.Model) {
+			genCfg.ThinkingConfig = &ThinkingConfig{
+				ThinkingLevel:   lvl,
+				IncludeThoughts: !c.cfg.DisableStreaming && lvl != "MINIMAL",
+			}
+		} else if c.cfg.ThinkingBudget != nil {
+			b := *c.cfg.ThinkingBudget
+			genCfg.ThinkingConfig = &ThinkingConfig{
+				ThinkingBudget:  &b,
+				IncludeThoughts: !c.cfg.DisableStreaming && b != 0,
+			}
+		} else if mapped, ok := thinkingLevelToBudget(lvl); ok {
+			b := mapped
+			genCfg.ThinkingConfig = &ThinkingConfig{
+				ThinkingBudget:  &b,
+				IncludeThoughts: !c.cfg.DisableStreaming && b != 0,
+			}
+		} else if !c.cfg.DisableStreaming {
+			genCfg.ThinkingConfig = &ThinkingConfig{
+				IncludeThoughts: true,
+			}
 		}
 	} else if c.cfg.ThinkingBudget != nil {
 		b := *c.cfg.ThinkingBudget
@@ -340,7 +365,10 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 			return resp, nil
 		}
 
-		var wait time.Duration
+		var (
+			wait    time.Duration
+			attempt int
+		)
 		switch cls {
 		case errFatal:
 			return nil, err
@@ -349,6 +377,7 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 				return nil, err
 			}
 			rateLimitRetries++
+			attempt = rateLimitRetries
 			wait = computeRetryWait(rateLimitDelay, retryAfter, maxRateLimitDelay)
 			rateLimitDelay = min(rateLimitDelay*2, maxRateLimitDelay)
 		case errTimeout:
@@ -356,6 +385,7 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 				return nil, err
 			}
 			timeoutRetries++
+			attempt = timeoutRetries
 			wait = computeRetryWait(transientDelay, retryAfter, maxRetryDelay)
 			transientDelay = min(transientDelay*2, maxRetryDelay)
 		case errTransient:
@@ -363,10 +393,15 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 				return nil, err
 			}
 			transientRetries++
+			attempt = transientRetries
 			wait = computeRetryWait(transientDelay, retryAfter, maxRetryDelay)
 			transientDelay = min(transientDelay*2, maxRetryDelay)
 		default:
 			return nil, err
+		}
+		if c.log != nil {
+			_, _ = fmt.Fprintf(c.log, "[fastagent] retry model=%s attempt=%d reason=%s wait=%s\n",
+				c.cfg.Model, attempt, retryReasonLabel(cls, err), wait.Round(time.Millisecond))
 		}
 		if err := sleepCtx(ctx, wait); err != nil {
 			return nil, err
@@ -740,10 +775,78 @@ func parseJSONResponse(body []byte, elapsed time.Duration) (*GenerateResponse, e
 	return &out, errFatal, nil
 }
 
-func supportsThinkingLevel(model string) bool {
+// SupportsThinkingLevel reports whether model accepts Gemini's thinkingLevel
+// field (Gemini 3, Gemini 4 such as gemini-4-carbon, and -latest aliases).
+func SupportsThinkingLevel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	m = strings.TrimPrefix(m, "models/")
-	return strings.HasPrefix(m, "gemini-3")
+	return strings.HasPrefix(m, "gemini-3") ||
+		strings.HasPrefix(m, "gemini-4") ||
+		m == "gemini-pro-latest" ||
+		m == "gemini-flash-latest"
+}
+
+func supportsMinimalThinkingLevel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "models/")
+	return strings.Contains(m, "flash")
+}
+
+func normalizeThinkingLevel(model, level string) string {
+	lvl := strings.ToUpper(strings.TrimSpace(level))
+	if lvl == "" {
+		return ""
+	}
+	if lvl == "MINIMAL" && SupportsThinkingLevel(model) && !supportsMinimalThinkingLevel(model) {
+		// Pro and Gemini 4 models reject thinkingLevel=MINIMAL with 400 INVALID_ARGUMENT.
+		return "LOW"
+	}
+	return lvl
+}
+
+func thinkingLevelToBudget(level string) (int, bool) {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "MINIMAL":
+		return 512, true
+	case "LOW":
+		return 2048, true
+	case "MEDIUM":
+		return 8192, true
+	case "HIGH":
+		return 16384, true
+	default:
+		return 0, false
+	}
+}
+
+func retryReasonLabel(cls errClass, err error) string {
+	if err != nil {
+		if errors.Is(err, errFirstByteTimeout) {
+			return "first_byte_timeout"
+		}
+		if errors.Is(err, errChunkIdleTimeout) {
+			return "chunk_idle_timeout"
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "request_timeout"
+		}
+		msg := err.Error()
+		for _, code := range []string{"429", "503", "500", "502", "504"} {
+			if strings.Contains(msg, "status "+code) || strings.Contains(msg, "error "+code) {
+				return "http_" + code
+			}
+		}
+	}
+	switch cls {
+	case errRateLimit:
+		return "rate_limit"
+	case errTimeout:
+		return "timeout"
+	case errTransient:
+		return "transient"
+	default:
+		return "error"
+	}
 }
 
 func classifyHTTPStatus(code int) errClass {

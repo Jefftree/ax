@@ -762,42 +762,78 @@ func TestSwarmCLIPlanZeroNetwork(t *testing.T) {
 		t.Fatalf("got %+v, want single/single-fast", fastPlan)
 	}
 
-	// 2. 4-package decoupled pipeline repo -> multi-pkg-collab (and full-tournament with --multipkg-collab=false).
-	multiDir := t.TempDir()
-	for rel, body := range map[string]string{
-		"go.mod": "module example.com/pipe\n\ngo 1.22\n",
-		"pkg/contract/contract.go": `package contract
+	// 2. 4-package decoupled pipeline repos:
+	//    - Compact ~12 KB stays on light-tournament while printing full Package Graph.
+	//    - Large ~25 KB (> 20 KB) auto-routes to multi-pkg-collab (and full-tournament with --multipkg-collab=false).
+	makeMultiDir := func(padBytes int) string {
+		dir := t.TempDir()
+		pad := "// " + strings.Repeat("p", padBytes) + "\n"
+		for rel, body := range map[string]string{
+			"go.mod": "module example.com/pipe\n\ngo 1.22\n",
+			"pkg/contract/contract.go": `package contract
 import "errors"
-var ErrNotImplemented = errors.New("not implemented")
+` + pad + `var ErrNotImplemented = errors.New("not implemented")
 type Record struct { ID string }
 type Stage interface { Process(Record) (Record, error) }
 `,
-		"pkg/ingest/ingest.go": `package ingest
+			"pkg/ingest/ingest.go": `package ingest
 import "example.com/pipe/pkg/contract"
-func Read() (contract.Record, error) { return contract.Record{}, contract.ErrNotImplemented }
+` + pad + `func Read() (contract.Record, error) { return contract.Record{}, contract.ErrNotImplemented }
 `,
-		"pkg/transform/transform.go": `package transform
+			"pkg/transform/transform.go": `package transform
 import "example.com/pipe/pkg/contract"
-func Transform(r contract.Record) (contract.Record, error) { return r, contract.ErrNotImplemented }
+` + pad + `func Transform(r contract.Record) (contract.Record, error) { return r, contract.ErrNotImplemented }
 `,
-		"pkg/sink/sink.go": `package sink
+			"pkg/sink/sink.go": `package sink
 import "example.com/pipe/pkg/contract"
-func Write(r contract.Record) error { return contract.ErrNotImplemented }
+` + pad + `func Write(r contract.Record) error { return contract.ErrNotImplemented }
 `,
-		"pkg/engine/engine.go": `package engine
+			"pkg/engine/engine.go": `package engine
 import "example.com/pipe/pkg/contract"
-func Run(s contract.Stage) error { return contract.ErrNotImplemented }
+` + pad + `func Run(s contract.Stage) error { return contract.ErrNotImplemented }
 `,
-	} {
-		p := filepath.Join(multiDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
+		} {
+			p := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		return dir
 	}
 
+	compactMultiDir := makeMultiDir(2200)
+	stdout.Reset()
+	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
+		"--dir", compactMultiDir,
+		"--prompt", "Implement the 4 pipeline packages.",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm plan compact multi-pkg: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Profile:          light-tournament") || !strings.Contains(stdout.String(), "Package Graph:") {
+		t.Fatalf("expected light-tournament + full Package Graph for 12KB 4-pkg repo, got:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
+		"--dir", compactMultiDir,
+		"--prompt", "Implement the 4 pipeline packages.",
+		"--multipkg-collab=true",
+		"--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm plan compact --multipkg-collab=true: %v", err)
+	}
+	var forcedMultiPlan orchestrator.RepoPlan
+	if err := json.Unmarshal(stdout.Bytes(), &forcedMultiPlan); err != nil {
+		t.Fatalf("unmarshal forcedMultiPlan JSON: %v", err)
+	}
+	if forcedMultiPlan.Strategy != orchestrator.StrategyCollab || forcedMultiPlan.Profile != orchestrator.ProfileMultiPkgCollab {
+		t.Fatalf("got %+v, want collab/multi-pkg-collab when explicitly overridden", forcedMultiPlan)
+	}
+
+	multiDir := makeMultiDir(4800)
 	stdout.Reset()
 	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
 		"--dir", multiDir,

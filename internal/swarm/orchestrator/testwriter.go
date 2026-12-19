@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/fastagent"
@@ -287,6 +288,7 @@ func buildDualTestWriterPrompt(
 		sb.WriteString("- Match the exact package name declared in the starter .go files in /workspace.\n")
 		sb.WriteString("- SYMBOL ISOLATION (CRITICAL): Prefix ALL helper functions, types, vars, and consts with `spec` (e.g., `specFakeClock`, `specNewCluster`, `specMustOpen`) and name every test `TestSpec_*` so you NEVER collide with symbols in swarm_contract_chaos_test.go or starter test files.\n")
 		sb.WriteString("- LENS FOCUS (Functional & Protocol Compliance): Read every bullet, exported function/method, error code, SQL clause (WHERE, JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET, aggregates, NULL semantics), protocol frame/state rule (e.g. WINDOW_UPDATE(0), stream state transitions, flow control, max frame size), and boundary value (0, empty string, nil/NULL, negative, max size, duplicate keys, invalid state transitions) in PROMPT.md, and write 1 clear, focused test per requirement.\n")
+		sb.WriteString("- Cover error-handling paths and invalid-input rejections for every protocol rule, boundary value, or query clause specified in PROMPT.md (e.g., max/zero sizes, invalid frame/state transitions, empty/grouped aggregations, exact spec error codes).\n")
 		sb.WriteString("- Keep every test deterministic and fast (<=5s per test) so the combined suite runs cleanly under `go test -race -v -timeout 45s ./...`.\n")
 	default:
 		sb.WriteString("You are the concurrency, lifecycle, durability & chaos adversarial test writer (w-test-chaos) running in parallel with implementation builders and a companion functional test writer (w-test-spec).\n")
@@ -306,6 +308,7 @@ func buildDualTestWriterPrompt(
 		sb.WriteString("  4. Shutdown and lifecycle ordering (concurrent Close(), double Close(), operations after Close(), mid-flight context cancellation).\n")
 		sb.WriteString("  5. Goroutine-leak checks (`runtime.NumGoroutine()` before/after close with a short settle window).\n")
 		sb.WriteString("  6. Scale and performance assertions from PROMPT.md (bounded so the full suite completes well within `go test -race -v -timeout 45s ./...`).\n")
+		sb.WriteString("- Include durability/reopen tests with large overwrite sets (when persistence is in scope) and partition/stale-leader demotion tests (when consensus/replication is in scope), alongside concurrent -race stress.\n")
 	}
 	if len(origTestFiles) > 0 {
 		existing := make([]string, 0, len(origTestFiles))
@@ -504,6 +507,12 @@ func (o *Orchestrator) runContractTestBarrier(
 		cleanedUp = true
 		for i := len(installedNames) - 1; i >= 0; i-- {
 			_, _ = g.RemoveBaseFile(context.WithoutCancel(ctx), installedNames[i], "swarm: remove temporary contract tests")
+		}
+		stripCtx, stripCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		stripped, stripErr := g.StripNewTestFiles(stripCtx)
+		stripCancel()
+		if stripErr == nil && len(stripped) > 0 {
+			postBoardFinding(context.WithoutCancel(ctx), b, "stripped newly-added test file(s): "+strings.Join(stripped, ", "))
 		}
 	}
 	defer cleanup()

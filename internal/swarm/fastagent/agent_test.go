@@ -1897,8 +1897,8 @@ func TestThinkingLevelGatedToGemini3(t *testing.T) {
 		return gotReq.GenerationConfig.ThinkingConfig
 	}
 
-	t.Run("gemini-3 models send thinkingLevel", func(t *testing.T) {
-		for _, m := range []string{"gemini-3-flash-preview", "gemini-3.8-flash", "models/gemini-3-pro"} {
+	t.Run("gemini-3, gemini-4, and -latest models send thinkingLevel", func(t *testing.T) {
+		for _, m := range []string{"gemini-3-flash-preview", "gemini-3.8-flash", "models/gemini-3-pro", "gemini-4-carbon", "gemini-4-neon", "gemini-pro-latest", "gemini-flash-latest"} {
 			tc := runCase(t, m, "medium", nil, false, false)
 			if tc == nil || tc.ThinkingLevel != "MEDIUM" || !tc.IncludeThoughts {
 				t.Fatalf("model %s: ThinkingConfig=%+v, want ThinkingLevel=MEDIUM IncludeThoughts=true", m, tc)
@@ -1906,36 +1906,97 @@ func TestThinkingLevelGatedToGemini3(t *testing.T) {
 		}
 	})
 
-	t.Run("non-gemini-3 models omit thinkingLevel and keep streaming includeThoughts", func(t *testing.T) {
-		for _, m := range []string{"gemini-4-neon", "gemini-4-carbon", "gemini-2.5-pro", "gemini-pro-latest"} {
-			tc := runCase(t, m, "MEDIUM", nil, false, false)
-			if tc == nil || tc.ThinkingLevel != "" || !tc.IncludeThoughts {
-				t.Fatalf("model %s: ThinkingConfig=%+v, want empty ThinkingLevel + IncludeThoughts=true", m, tc)
+	t.Run("pro and gemini-4 clamp MINIMAL thinkingLevel to LOW while flash keeps MINIMAL", func(t *testing.T) {
+		for _, m := range []string{"gemini-4-carbon", "gemini-pro-latest", "gemini-3.1-pro-preview"} {
+			tc := runCase(t, m, "MINIMAL", nil, false, false)
+			if tc == nil || tc.ThinkingLevel != "LOW" || !tc.IncludeThoughts {
+				t.Fatalf("model %s: ThinkingConfig=%+v, want clamped ThinkingLevel=LOW IncludeThoughts=true", m, tc)
+			}
+		}
+		flashTC := runCase(t, "gemini-3-flash-preview", "MINIMAL", nil, false, false)
+		if flashTC == nil || flashTC.ThinkingLevel != "MINIMAL" || flashTC.IncludeThoughts {
+			t.Fatalf("flash MINIMAL: ThinkingConfig=%+v, want ThinkingLevel=MINIMAL IncludeThoughts=false", flashTC)
+		}
+	})
+
+	t.Run("gemini-2.5 maps ThinkingLevel to ThinkingBudget when budget unset", func(t *testing.T) {
+		cases := map[string]int{
+			"MINIMAL": 512,
+			"LOW":     2048,
+			"MEDIUM":  8192,
+			"HIGH":    16384,
+		}
+		for lvl, wantBudget := range cases {
+			tc := runCase(t, "gemini-2.5-pro", lvl, nil, false, false)
+			if tc == nil || tc.ThinkingLevel != "" || tc.ThinkingBudget == nil || *tc.ThinkingBudget != wantBudget || !tc.IncludeThoughts {
+				t.Fatalf("gemini-2.5-pro %s: ThinkingConfig=%+v, want ThinkingBudget=%d IncludeThoughts=true", lvl, tc, wantBudget)
 			}
 		}
 	})
 
-	t.Run("non-gemini-3 falls back to ThinkingBudget when set", func(t *testing.T) {
+	t.Run("non-thinkingLevel model honors explicit ThinkingBudget", func(t *testing.T) {
 		b := 2048
-		tc := runCase(t, "gemini-4-neon", "MEDIUM", &b, false, false)
+		tc := runCase(t, "gemini-2.5-pro", "MEDIUM", &b, false, false)
 		if tc == nil || tc.ThinkingLevel != "" || tc.ThinkingBudget == nil || *tc.ThinkingBudget != 2048 {
 			t.Fatalf("ThinkingConfig=%+v, want ThinkingBudget=2048 and empty ThinkingLevel", tc)
 		}
 	})
 
-	t.Run("non-gemini-3 non-streaming omits ThinkingConfig completely", func(t *testing.T) {
-		tc := runCase(t, "gemini-4-carbon", "MEDIUM", nil, false, true)
+	t.Run("non-streaming without thinking config omits ThinkingConfig completely", func(t *testing.T) {
+		tc := runCase(t, "gemini-4-carbon", "", nil, false, true)
 		if tc != nil {
 			t.Fatalf("ThinkingConfig=%+v, want nil", tc)
 		}
 	})
 
 	t.Run("ForceThinkingLevel overrides model gating", func(t *testing.T) {
-		tc := runCase(t, "gemini-4-neon", "HIGH", nil, true, false)
+		tc := runCase(t, "gemini-2.5-pro", "HIGH", nil, true, false)
 		if tc == nil || tc.ThinkingLevel != "HIGH" {
 			t.Fatalf("ThinkingConfig=%+v, want forced ThinkingLevel=HIGH", tc)
 		}
 	})
+}
+
+func TestClientRetryLogsToStderrH26(t *testing.T) {
+	var attempts int
+	srv := newScriptedServer(t, func(attempt int, _ *http.Request, _ GenerateRequest) (int, any) {
+		attempts = attempt
+		switch attempt {
+		case 1:
+			return http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": 503, "message": "high demand"}}
+		case 2:
+			return http.StatusTooManyRequests, map[string]any{"error": map[string]any{"code": 429, "message": "rate limited"}}
+		default:
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: "ok"}}}}},
+			}
+		}
+	})
+	var logBuf bytes.Buffer
+	c, err := NewClient(ClientConfig{
+		BaseURL:            srv.URL,
+		Model:              "gemini-4-carbon",
+		ThinkingLevel:      "LOW",
+		RateLimitBaseDelay: 5 * time.Millisecond,
+		RetryBaseDelay:     5 * time.Millisecond,
+		Log:                &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil); err != nil {
+		t.Fatalf("Generate failed after retries: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "[fastagent] retry model=gemini-4-carbon attempt=1 reason=http_503 wait=") {
+		t.Fatalf("missing 503 retry log:\n%s", logs)
+	}
+	if !strings.Contains(logs, "[fastagent] retry model=gemini-4-carbon attempt=2 reason=http_429 wait=") {
+		t.Fatalf("missing 429 retry log:\n%s", logs)
+	}
 }
 
 func TestDefaultPromptAndContextDefaultsH16(t *testing.T) {

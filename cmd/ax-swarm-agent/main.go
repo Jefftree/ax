@@ -104,6 +104,7 @@ func main() {
 		Timeout:          *reqTimeout,
 		FirstByteTimeout: *firstByteTimeout,
 		ChunkTimeout:     *chunkTimeout,
+		Log:              os.Stderr,
 	})
 	if err != nil {
 		emitAndExit(fastagent.Result{Error: err.Error()}, 1)

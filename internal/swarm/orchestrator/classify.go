@@ -42,10 +42,11 @@ const (
 	// ProfileFullTournament runs a 3-worker 2-round tournament with dual oracle, live streaming, and spec auditor.
 	ProfileFullTournament = "full-tournament"
 
-	smallRepoMaxBytes = 6000
-	smallRepoMaxFiles = 5
-	minDecoupledPkgs  = 3
-	maxMultiPkgWorker = 4
+	smallRepoMaxBytes      = 6000
+	smallRepoMaxFiles      = 5
+	minDecoupledPkgs       = 3
+	minMultiPkgCollabBytes = 20000
+	maxMultiPkgWorker      = 4
 )
 
 var complexSystemsCueRe = regexp.MustCompile(
@@ -58,8 +59,11 @@ type ClassifyOptions struct {
 	// PreferFast routes small single-package tasks to StrategySingle instead of
 	// lightweight tournament.
 	PreferFast bool
-	// MultiPkgCollab routes repos with >=3 decoupled sibling Go packages to
-	// package-scoped collab (defaults to true when nil).
+	// MultiPkgCollab overrides automatic multi-package collab routing. When nil
+	// (default), multi-pkg-collab triggers automatically only when
+	// decoupledPackages >= 3 and starterBytes > 20000. Setting true forces
+	// multi-pkg-collab for any repo with >= 3 decoupled packages; setting false
+	// disables it.
 	MultiPkgCollab *bool
 	// Model optionally selects a pricing tier for EstimatedUSD (defaults to Gemini Flash).
 	Model string
@@ -127,10 +131,17 @@ func ClassifyRepo(repoDir, prompt string) RepoPlan {
 func ClassifyRepoWithOptions(repoDir, prompt string, opts ClassifyOptions) RepoPlan {
 	plan := analyzeRepoAST(repoDir, prompt)
 
+	multiPkgExplicit := opts.MultiPkgCollab != nil
 	multiPkgCollab := true
-	if opts.MultiPkgCollab != nil {
+	if multiPkgExplicit {
 		multiPkgCollab = *opts.MultiPkgCollab
 	}
+	allowMultiPkgCollab := multiPkgCollab && plan.DecoupledPackages >= minDecoupledPkgs &&
+		(plan.StarterBytes > minMultiPkgCollabBytes || (multiPkgExplicit && *opts.MultiPkgCollab))
+	compactMultiPkg := plan.DecoupledPackages >= minDecoupledPkgs &&
+		plan.StarterBytes <= minMultiPkgCollabBytes &&
+		!plan.HasComplexSystemsCue &&
+		!allowMultiPkgCollab
 
 	switch {
 	case plan.IsOptimization && plan.HasNonStub:
@@ -147,6 +158,56 @@ func ClassifyRepoWithOptions(repoDir, prompt string, opts ClassifyOptions) RepoP
 			"optimization prompt with non-stub baseline (%d files, %dB, %.0f%% stubs); routing to 3-worker 2-round speculative search with differential equivalence oracle",
 			plan.FileCount, plan.StarterBytes, plan.StubRatio*100,
 		)
+
+	case allowMultiPkgCollab:
+		plan.Strategy = StrategyCollab
+		plan.Profile = ProfileMultiPkgCollab
+		plan.Workers = min(plan.DecoupledPackages, maxMultiPkgWorker)
+		plan.Rounds = 1
+		plan.WithTestWriter = true
+		plan.DualOracle = false
+		plan.LiveOracleStream = false
+		plan.WithSpecAuditor = true
+		plan.PackageScoped = true
+		contractNote := "no shared contract pkg"
+		if len(plan.ContractPackageDirs) > 0 {
+			contractNote = "shared contract: " + strings.Join(plan.ContractPackageDirs, ", ")
+		}
+		plan.Reason = fmt.Sprintf(
+			"multi-package repo with %d decoupled sibling Go packages (%d total pkgs, %dB, %s); routing to package-scoped collab (%d workers)",
+			plan.DecoupledPackages, plan.PackageCount, plan.StarterBytes, contractNote, plan.Workers,
+		)
+
+	case compactMultiPkg:
+		if opts.PreferFast {
+			plan.Strategy = StrategySingle
+			plan.Profile = ProfileSingleFast
+			plan.Workers = 1
+			plan.Rounds = 1
+			plan.WithTestWriter = false
+			plan.DualOracle = false
+			plan.LiveOracleStream = false
+			plan.WithSpecAuditor = false
+			plan.ThinkingLevel = "LOW"
+			plan.Reason = fmt.Sprintf(
+				"compact multi-package repo (%d decoupled pkgs, %dB <= %dB) with --prefer-fast; routing to single worker (use --multipkg-collab=true to force package-scoped collab)",
+				plan.DecoupledPackages, plan.StarterBytes, minMultiPkgCollabBytes,
+			)
+		} else {
+			plan.Strategy = StrategyTournament
+			plan.Profile = ProfileLightTournament
+			plan.Workers = 2
+			plan.Rounds = 1
+			plan.WithTestWriter = true
+			plan.DualOracle = false
+			plan.LiveOracleStream = false
+			plan.WithSpecAuditor = false
+			plan.ThinkingLevel = "LOW"
+			plan.Reason = fmt.Sprintf(
+				"compact multi-package repo (%d decoupled pkgs, %dB <= %dB); routing to lightweight 2-worker 1-round tournament (use --multipkg-collab=true to force package-scoped collab)",
+				plan.DecoupledPackages, plan.StarterBytes, minMultiPkgCollabBytes,
+			)
+		}
 
 	case plan.StarterBytes <= smallRepoMaxBytes && plan.FileCount <= smallRepoMaxFiles && plan.PackageCount <= 1 && !plan.HasComplexSystemsCue:
 		if opts.PreferFast {
@@ -178,25 +239,6 @@ func ClassifyRepoWithOptions(repoDir, prompt string, opts ClassifyOptions) RepoP
 				plan.FileCount, plan.StarterBytes, smallRepoMaxBytes, plan.PackageCount,
 			)
 		}
-
-	case multiPkgCollab && plan.DecoupledPackages >= minDecoupledPkgs:
-		plan.Strategy = StrategyCollab
-		plan.Profile = ProfileMultiPkgCollab
-		plan.Workers = min(plan.DecoupledPackages, maxMultiPkgWorker)
-		plan.Rounds = 1
-		plan.WithTestWriter = true
-		plan.DualOracle = false
-		plan.LiveOracleStream = false
-		plan.WithSpecAuditor = true
-		plan.PackageScoped = true
-		contractNote := "no shared contract pkg"
-		if len(plan.ContractPackageDirs) > 0 {
-			contractNote = "shared contract: " + strings.Join(plan.ContractPackageDirs, ", ")
-		}
-		plan.Reason = fmt.Sprintf(
-			"multi-package repo with %d decoupled sibling Go packages (%d total pkgs, %s); routing to package-scoped collab (%d workers)",
-			plan.DecoupledPackages, plan.PackageCount, contractNote, plan.Workers,
-		)
 
 	default:
 		plan.Strategy = StrategyTournament

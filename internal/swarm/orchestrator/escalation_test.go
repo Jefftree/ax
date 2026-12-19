@@ -829,10 +829,11 @@ func TestSpecAuditIntegratorLowThinkingUnderTightBudget(t *testing.T) {
 		}
 	}
 
-	t.Run("switches to LOW when remaining wall budget < 120s", func(t *testing.T) {
+	t.Run("switches to LOW when remaining wall budget < 180s", func(t *testing.T) {
 		runCase(t, 90*time.Second, "LOW")
+		runCase(t, 150*time.Second, "LOW")
 	})
-	t.Run("keeps MEDIUM when remaining wall budget >= 120s", func(t *testing.T) {
+	t.Run("keeps MEDIUM when remaining wall budget >= 180s", func(t *testing.T) {
 		runCase(t, 240*time.Second, "MEDIUM")
 	})
 }

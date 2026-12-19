@@ -994,12 +994,18 @@ func (o *Orchestrator) runTournament(
 	var installedFiles []string
 	cleanedUp := false
 	cleanupContract := func() {
-		if len(installedFiles) == 0 || cleanedUp {
+		if cleanedUp {
 			return
 		}
 		cleanedUp = true
 		for i := len(installedFiles) - 1; i >= 0; i-- {
 			_, _ = g.RemoveBaseFile(context.WithoutCancel(ctx), installedFiles[i], "swarm: remove temporary contract tests")
+		}
+		stripCtx, stripCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		stripped, stripErr := g.StripNewTestFiles(stripCtx)
+		stripCancel()
+		if stripErr == nil && len(stripped) > 0 {
+			postBoardFinding(context.WithoutCancel(ctx), b, "stripped newly-added test file(s): "+strings.Join(stripped, ", "))
 		}
 	}
 	defer cleanupContract()

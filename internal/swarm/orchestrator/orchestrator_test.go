@@ -2829,8 +2829,8 @@ func (s *Store) Get() int {
 	mu.Lock()
 	gotPrompt := auditPrompt
 	mu.Unlock()
-	if !strings.Contains(gotPrompt, "go test -race -count=3 -timeout 45s ./...") || !strings.Contains(gotPrompt, "concurrent `-race` stress tests") {
-		t.Fatalf("expected integrator-audit prompt to require -race -count=3 and concurrent stress tests, got:\n%s", gotPrompt)
+	if !strings.Contains(gotPrompt, "go test -race -count=1 -timeout 45s ./...") || !strings.Contains(gotPrompt, "without creating extra test files") {
+		t.Fatalf("expected integrator-audit prompt to require -race -count=1 and no extra test files, got:\n%s", gotPrompt)
 	}
 	finalSrc, err := os.ReadFile(filepath.Join(repo, "store.go"))
 	if err != nil {

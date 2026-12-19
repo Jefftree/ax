@@ -201,10 +201,16 @@ func runSwarmPlan(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	mpCollab := *multiPkgCollab
+	var multiPkgCollabPtr *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "multipkg-collab" {
+			v := *multiPkgCollab
+			multiPkgCollabPtr = &v
+		}
+	})
 	plan := orchestrator.ClassifyRepoWithOptions(absDir, prompt, orchestrator.ClassifyOptions{
 		PreferFast:     *preferFast,
-		MultiPkgCollab: &mpCollab,
+		MultiPkgCollab: multiPkgCollabPtr,
 		Model:          strings.TrimSpace(*modelName),
 	})
 

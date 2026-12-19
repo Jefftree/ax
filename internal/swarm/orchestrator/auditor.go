@@ -35,11 +35,12 @@ import (
 
 const (
 	DefaultAuditorMaxTurns            = 4
+	DefaultAuditIntegratorMaxTurns    = 16
 	maxAuditDiffBytes                 = 40 * 1024
 	maxAuditTestBytes                 = 24 * 1024
 	maxAuditPerDualTestBytes          = 16 * 1024
 	maxAuditGaps                      = 5
-	auditLowThinkingRemainingCap      = 120 * time.Second
+	auditLowThinkingRemainingCap      = 180 * time.Second
 	minAuditDirectEscalationGaps      = 3
 	minAuditDirectEscalationRemaining = 90 * time.Second
 	minAuditRollbackEscalationRem     = 45 * time.Second
@@ -152,8 +153,10 @@ func (o *Orchestrator) runSpecAudit(
 	auditAgent := o.agentForRole("auditor")
 	auditModel := o.modelForAuditor()
 	auditThinkingLevel := o.workerThinkingLevel()
-	if strings.TrimSpace(o.cfg.ModelAuditor) != "" && !isGemini3Model(auditModel) {
-		auditThinkingLevel = ""
+	if strings.TrimSpace(o.cfg.ModelAuditor) != "" && auditThinkingLevel == "" {
+		if fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
+			auditThinkingLevel = "LOW"
+		}
 	}
 	wres, werr := o.cfg.Backend.RunWorker(auditCtx, WorkerTask{
 		WorkerID:       "w-review",
@@ -250,7 +253,7 @@ func (o *Orchestrator) runSpecAudit(
 		agent:          integAgent,
 		model:          integModel,
 		thinkingLevel:  auditThinkingLevel,
-		maxTurns:       o.maxTurnsForRole("integrator"),
+		maxTurns:       o.maxTurnsForAuditIntegrator(),
 		prompt:         repairPrompt,
 		repairTimeout:  auditTimeout,
 		preAuditSHA:    preAuditSHA,
@@ -427,9 +430,24 @@ func (o *Orchestrator) runSpecAuditRepairPass(
 		}
 	}
 
+	stripCtx, stripCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	stripped, stripErr := g.StripNewTestFilesKeeping(stripCtx, contractFilenames...)
+	stripCancel()
+	if stripErr == nil && len(stripped) > 0 {
+		postBoardFinding(context.WithoutCancel(ctx), b, "stripped extra audit test file(s): "+strings.Join(stripped, ", "))
+	}
+
 	merged.Add(1)
 	postBoardFinding(ctx, b, fmt.Sprintf("%s resolved %d spec audit gap(s) and passed under -race -count=%d", spec.workerID, gapCount, verifiedCount))
 	return auditRepairOutcome{adopted: true}
+}
+
+func (o *Orchestrator) maxTurnsForAuditIntegrator() int {
+	mt := o.maxTurnsForRole("integrator")
+	if mt <= 0 || mt > DefaultAuditIntegratorMaxTurns {
+		return DefaultAuditIntegratorMaxTurns
+	}
+	return mt
 }
 
 func remainingWallBudget(ctx context.Context, pb phaseBudget, now time.Time) (time.Duration, bool) {
@@ -447,12 +465,6 @@ func remainingWallBudget(ctx context.Context, pb phaseBudget, now time.Time) (ti
 		}
 	}
 	return rem, hasRem
-}
-
-func isGemini3Model(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	m = strings.TrimPrefix(m, "models/")
-	return strings.HasPrefix(m, "gemini-3")
 }
 
 // chooseAdaptiveAuditRaceCmd selects the post-audit -race stress command based
@@ -588,16 +600,12 @@ func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection str
 	sb.WriteString("\nInstructions:\n")
 	if len(contractFiles) > 0 {
 		filesLabel := strings.Join(contractFiles, ", ")
-		fmt.Fprintf(&sb, "- Add targeted, concurrent `-race` stress tests (spawning multiple goroutines exercising every newly-fixed gap, flush/compaction/background/lifecycle, and read/write path concurrently — not just single-threaded tests) to %s covering each gap above (keep `spec*` / `chaos*` helper prefixes distinct if both files exist so symbols never collide).\n", filesLabel)
+		fmt.Fprintf(&sb, "- Fix ONLY the listed gaps with minimal edits, add concise tests to the existing contract test file (%s) without creating extra test files (keep `spec*` / `chaos*` helper prefixes distinct if both files exist), run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n", filesLabel)
+		fmt.Fprintf(&sb, "- Do NOT create any new `*_test.go` files, do NOT delete %s or weaken existing passing tests, and preserve all starter exported signatures without introducing data races.\n", filesLabel)
 	} else {
-		sb.WriteString("- Add temporary concurrent `-race` stress tests (multiple goroutines exercising every newly-fixed gap and background/read/write path concurrently) to verify your changes before calling done.\n")
+		sb.WriteString("- Fix ONLY the listed gaps with minimal edits, add concise tests without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		sb.WriteString("- Preserve all starter exported signatures without introducing data races.\n")
 	}
-	sb.WriteString("- Fix any uncovered bugs or missing requirements in the implementation files without introducing data races (never mix atomic and non-atomic access on shared fields or read mutable shared state outside the protecting lock).\n")
-	sb.WriteString("- Do NOT change or remove any starter exported function, method, struct field, or interface signature.\n")
-	if len(contractFiles) > 0 {
-		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken existing passing tests.\n", strings.Join(contractFiles, ", "))
-	}
-	sb.WriteString("- Run `go test -race -count=3 -timeout 45s ./...` at the repo root until all tests pass with zero data races, then call done.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}
@@ -635,7 +643,7 @@ func buildAuditEscalationPrompt(
 	sb.WriteString("\nEscalation instructions:\n")
 	if len(contractFiles) > 0 {
 		filesLabel := strings.Join(contractFiles, ", ")
-		fmt.Fprintf(&sb, "- Add targeted concurrent `-race` stress tests covering each gap above to %s (keep `spec*` / `chaos*` helper prefixes distinct if both files exist so symbols never collide).\n", filesLabel)
+		fmt.Fprintf(&sb, "- Add targeted concurrent `-race` stress tests covering each gap above INSIDE the existing contract test file (%s) without creating any extra `*_test.go` files (keep `spec*` / `chaos*` helper prefixes distinct if both files exist so symbols never collide).\n", filesLabel)
 	} else {
 		sb.WriteString("- Add temporary concurrent `-race` stress tests exercising each newly-fixed gap concurrently before calling done.\n")
 	}
