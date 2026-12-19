@@ -535,7 +535,7 @@ func (o *Orchestrator) runTournament(
 	phase1Ctx := ctx
 	cancelPhase1 := func() {}
 	if pb.enabled {
-		phase1Ctx, cancelPhase1 = withPhaseTimeout(ctx, pb.tournamentPhase1Timeout(time.Now()))
+		phase1Ctx, cancelPhase1 = withPhaseTimeout(ctx, pb.tournamentPhase1Timeout(time.Now(), o.hasEscalation()))
 	}
 	defer cancelPhase1()
 
@@ -1039,12 +1039,19 @@ func (o *Orchestrator) runTournament(
 		}
 	} else {
 		// Case B: Run Round 2 Cross-Pollination Repair/Synthesis (synth-r2).
+		// When failure-aware escalation is configured, bound synth-r2 to
+		// min(55% of remaining wall budget, 130s) (min 60s) so it never
+		// consumes all of Phase 2 and starves synth-escalate.
 		r2Adopted := false
 		if ctx.Err() == nil {
 			if exceeded, reason := budget.Exceeded(); !exceeded {
+				var synthR2Timeout time.Duration
+				if o.hasEscalation() && pb.enabled {
+					synthR2Timeout = pb.tournamentSynthR2EscalationTimeout(time.Now())
+				}
 				best, r2Adopted = o.runTournamentSynthRound(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
-					2, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
+					2, synthR2Timeout, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
 				)
 			} else {
 				postBoardFinding(ctx, b, "tournament synth-r2 skipped: "+reason)
@@ -1052,20 +1059,20 @@ func (o *Orchestrator) runTournament(
 		}
 
 		// Optional Round 3 (synth-r3) when >= 90s remains and failures or API drift persist.
-		// When failure-aware escalation is configured and synth-r2 already rolled back
-		// without improving, skip redundant cheap synth-r3 and escalate directly.
+		// When failure-aware escalation is configured, skip redundant cheap synth-r3
+		// and proceed directly to synth-escalate.
 		resolvedTestFree := !contractInstalled &&
 			best.matrix.compiles &&
 			len(best.matrix.apiViolations) == 0 &&
 			best.matrix.totalCount == 0 &&
 			best.matrix.testCmdOK
-		skipR3ForEscalation := !r2Adopted && o.hasEscalation()
+		skipR3ForEscalation := o.hasEscalation()
 		if !isTournamentAllPass(best.matrix) && !resolvedTestFree && !skipR3ForEscalation && ctx.Err() == nil {
 			if exceeded, reason := budget.Exceeded(); !exceeded {
 				if !pb.enabled || pb.remaining(time.Now()) >= minTournamentSynthR3Remaining {
 					best, _ = o.runTournamentSynthRound(
 						ctx, b, g, budget, boardURL, liveBoardURL, token,
-						3, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
+						3, 0, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
 					)
 				}
 			} else {
@@ -1486,6 +1493,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 	budget *BudgetTracker,
 	boardURL, liveBoardURL, token string,
 	round int,
+	workerTimeout time.Duration,
 	origSHA string,
 	origTestFiles map[string]struct{},
 	origAPI gate.OrigAPISnapshot,
@@ -1506,6 +1514,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 			model:         synthModel,
 			thinkingLevel: o.thinkingLevelForRole("integrator"),
 			maxTurns:      o.maxTurnsForRole("integrator"),
+			workerTimeout: workerTimeout,
 			round:         round,
 			escalate:      false,
 		},
@@ -1552,6 +1561,7 @@ type tournamentRepairSpec struct {
 	model         string
 	thinkingLevel string
 	maxTurns      int
+	workerTimeout time.Duration
 	round         int
 	escalate      bool
 }
@@ -1597,7 +1607,12 @@ func (o *Orchestrator) runTournamentRepairPass(
 		prompt = buildTournamentSynthPrompt(o.cfg.Prompt, spec.round, best, hints, culpritFiles, starterSection, installedFiles)
 	}
 
-	wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+	workerCtx := ctx
+	cancelWorker := func() {}
+	if spec.workerTimeout > 0 {
+		workerCtx, cancelWorker = withPhaseTimeout(ctx, spec.workerTimeout)
+	}
+	wres, werr := o.cfg.Backend.RunWorker(workerCtx, WorkerTask{
 		WorkerID:       workerID,
 		Role:           "integrator",
 		Agent:          spec.agent,
@@ -1614,6 +1629,7 @@ func (o *Orchestrator) runTournamentRepairPass(
 		ThinkingLevel:  spec.thinkingLevel,
 		MaxTurns:       spec.maxTurns,
 	})
+	cancelWorker()
 	budget.AddWorkerResult(workerID, CostModelHint(spec.model, spec.agent), wres)
 
 	var patch string

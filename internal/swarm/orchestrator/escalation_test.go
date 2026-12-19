@@ -16,6 +16,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/ax/internal/swarm/gate"
 )
 
 func TestParseEscalationTarget(t *testing.T) {
@@ -480,4 +483,356 @@ func TestCollabEscalationAfterIntegratorR2(t *testing.T) {
 	if !strings.Contains(escTask.Prompt, "TestB") {
 		t.Fatalf("collab synth-escalate prompt missing failing test TestB:\n%s", escTask.Prompt)
 	}
+}
+
+func TestTournamentPhase1TimeoutEscalationCap(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	pb := newPhaseBudget(context.Background(), 440*time.Second, now)
+
+	gotNoEsc := pb.tournamentPhase1Timeout(now, false)
+	wantNoEsc := 242 * time.Second
+	if gotNoEsc != wantNoEsc {
+		t.Fatalf("tournamentPhase1Timeout(false) = %v, want %v", gotNoEsc, wantNoEsc)
+	}
+
+	gotEsc := pb.tournamentPhase1Timeout(now, true)
+	wantEsc := 440 * time.Second * 48 / 100
+	if gotEsc != wantEsc {
+		t.Fatalf("tournamentPhase1Timeout(true) = %v, want %v", gotEsc, wantEsc)
+	}
+}
+
+func TestDefaultEquivOracleMaxTurns(t *testing.T) {
+	if DefaultEquivOracleMaxTurns != 14 {
+		t.Fatalf("DefaultEquivOracleMaxTurns = %d, want 14", DefaultEquivOracleMaxTurns)
+	}
+}
+
+func TestSpecAuditSalvagedIntegratorRaceGate(t *testing.T) {
+	makeRepo := func(t *testing.T) string {
+		t.Helper()
+		return initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/auditsalvage\n\ngo 1.22\n",
+			"store.go": `package auditsalvage
+
+type Store struct{}
+
+func (s *Store) Inc() {}
+func (s *Store) Get() int { return 0 }
+`,
+		})
+	}
+	cleanStore := `package auditsalvage
+
+import "sync"
+
+type Store struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (s *Store) Inc() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.n++
+}
+
+func (s *Store) Get() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n
+}
+`
+	chaosTest := `package auditsalvage
+
+import (
+	"sync"
+	"testing"
+)
+
+func TestChaosConcurrentStore(t *testing.T) {
+	var s Store
+	start := make(chan struct{})
+	var ready, wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		ready.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			for j := 0; j < 200; j++ {
+				s.Inc()
+				_ = s.Get()
+			}
+		}()
+	}
+	ready.Wait()
+	close(start)
+	wg.Wait()
+}
+`
+	specTest := `package auditsalvage
+
+import "testing"
+
+func TestSpecBasicStore(t *testing.T) {
+	var s Store
+	s.Inc()
+	if s.Get() != 1 {
+		t.Fatalf("got %d, want 1", s.Get())
+	}
+}
+`
+
+	t.Run("salvaged racy patch rolls back to preAuditSHA", func(t *testing.T) {
+		repo := makeRepo(t)
+		withAudit := true
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement concurrent Store.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WallBudget:      180 * time.Second,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "-race", "-count=1", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend: funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+				switch task.WorkerID {
+				case "b1", "b2":
+					return WorkerResult{Summary: "clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(cleanStore), 0o644)
+				case "w-test-spec":
+					return WorkerResult{Summary: "spec", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(specTest), 0o644)
+				case "w-test-chaos":
+					return WorkerResult{Summary: "chaos", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(chaosTest), 0o644)
+				case "w-review":
+					return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Optimize Get lock contention"]}`, Tokens: 10}, nil
+				case "integrator-audit":
+					racy := strings.Replace(cleanStore, "s.mu.Lock()\n\tdefer s.mu.Unlock()\n\treturn s.n", "return s.n", 1)
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(racy), 0o644); err != nil {
+						return WorkerResult{}, err
+					}
+					patch, err := gate.CaptureDiff(ctx, task.WorkDir)
+					if err != nil {
+						return WorkerResult{}, err
+					}
+					return WorkerResult{Summary: "salvaged racy", Partial: true, Patch: patch, Tokens: 25}, errors.New("max turns reached (30)")
+				default:
+					return WorkerResult{}, nil
+				}
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected clean rollback on salvaged racy audit, got %+v", res)
+		}
+		finalSrc, err := os.ReadFile(filepath.Join(repo, "store.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(finalSrc), "defer s.mu.Unlock()\n\treturn s.n") {
+			t.Fatalf("expected racy salvaged audit rolled back, got:\n%s", string(finalSrc))
+		}
+	})
+
+	t.Run("salvaged race-free patch passes -race gate and is adopted", func(t *testing.T) {
+		repo := makeRepo(t)
+		withAudit := true
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement concurrent Store.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WallBudget:      180 * time.Second,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "-race", "-count=1", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend: funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+				switch task.WorkerID {
+				case "b1", "b2":
+					return WorkerResult{Summary: "clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(cleanStore), 0o644)
+				case "w-test-spec":
+					return WorkerResult{Summary: "spec", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(specTest), 0o644)
+				case "w-test-chaos":
+					return WorkerResult{Summary: "chaos", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(chaosTest), 0o644)
+				case "w-review":
+					return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Add doc comment to Store"]}`, Tokens: 10}, nil
+				case "integrator-audit":
+					improved := "// Store is concurrency-safe.\n" + cleanStore
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(improved), 0o644); err != nil {
+						return WorkerResult{}, err
+					}
+					patch, err := gate.CaptureDiff(ctx, task.WorkDir)
+					if err != nil {
+						return WorkerResult{}, err
+					}
+					return WorkerResult{Summary: "salvaged clean", Partial: true, Patch: patch, Tokens: 25}, context.DeadlineExceeded
+				default:
+					return WorkerResult{}, nil
+				}
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected salvaged race-free audit to succeed, got %+v", res)
+		}
+		finalSrc, err := os.ReadFile(filepath.Join(repo, "store.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(finalSrc), "// Store is concurrency-safe.") {
+			t.Fatalf("expected salvaged race-free audit to be adopted, got:\n%s", string(finalSrc))
+		}
+	})
+}
+
+func TestTournamentSynthR2EscalationTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 30, 0, 0, time.UTC)
+
+	// 440s total, 300s remaining -> 55% = 165s, capped at 130s.
+	pb := phaseBudget{enabled: true, total: 440 * time.Second, deadline: now.Add(300 * time.Second)}
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 130*time.Second {
+		t.Fatalf("rem=300s: got %v, want 130s", got)
+	}
+
+	// 440s total, 200s remaining -> 55% = 110s.
+	pb.deadline = now.Add(200 * time.Second)
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 110*time.Second {
+		t.Fatalf("rem=200s: got %v, want 110s", got)
+	}
+
+	// 440s total, 100s remaining -> 55% = 55s, floored to 60s.
+	pb.deadline = now.Add(100 * time.Second)
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 60*time.Second {
+		t.Fatalf("rem=100s: got %v, want 60s", got)
+	}
+
+	// 440s total, 45s remaining -> clamped to 45s.
+	pb.deadline = now.Add(45 * time.Second)
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 45*time.Second {
+		t.Fatalf("rem=45s: got %v, want 45s", got)
+	}
+
+	// End-to-end check: when EscalationModel is set, synth-r2 receives a bounded
+	// context deadline <= 130s (well below the 440s outer budget).
+	repo := initTournamentGoRepo(t)
+	var r2Rem time.Duration
+	var r2HasDeadline bool
+	withTW := true
+	dual := false
+	withSA := false
+	orch, err := New(Config{
+		RepoDir:            repo,
+		Prompt:             "Implement A, B, C.",
+		Strategy:           StrategyTournament,
+		Workers:            2,
+		ModelWorker:        "gemini-3-flash-preview",
+		EscalationModel:    "gemini-4-carbon",
+		WallBudget:         440 * time.Second,
+		WithTestWriter:     &withTW,
+		WithDualTestOracle: &dual,
+		WithSpecAuditor:    &withSA,
+		Backend: funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "w-test":
+				src := "package calc\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal(\"A\") } }\nfunc TestB(t *testing.T) { if B() != 2 { t.Fatal(\"B\") } }\n"
+				return WorkerResult{Summary: "tests", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "b1", "b2":
+				src := "package calc\nfunc A() int { return 1 }\nfunc B() int { return 0 }\nfunc C() int { return 0 }\n"
+				return WorkerResult{Summary: "1/2", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+			case "synth-r2":
+				if dl, ok := ctx.Deadline(); ok {
+					r2HasDeadline = true
+					r2Rem = time.Until(dl)
+				}
+				src := "package calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+				return WorkerResult{Summary: "fixed", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if !r2HasDeadline || r2Rem > 131*time.Second || r2Rem < 55*time.Second {
+		t.Fatalf("expected synth-r2 bounded to [60s, 130s] under escalation, got hasDeadline=%v rem=%v", r2HasDeadline, r2Rem)
+	}
+}
+
+func TestEquivOraclePromptNilEmptySliceTolerance(t *testing.T) {
+	prompt := buildEquivOraclePrompt("Optimize Engine", "")
+	want := "When comparing slice results in differential equivalence tests, treat nil and empty slice (len == 0) as equal — do NOT fail reflect.DeepEqual on nil vs []T{}. Also test n=0 / empty input to catch divide-by-zero."
+	if !strings.Contains(prompt, want) {
+		t.Fatalf("w-equiv prompt missing nil/empty slice guidance %q:\n%s", want, prompt)
+	}
+}
+
+func TestSpecAuditIntegratorLowThinkingUnderTightBudget(t *testing.T) {
+	runCase := func(t *testing.T, wallBudget time.Duration, wantTL string) {
+		t.Helper()
+		repo := initTournamentGoRepo(t)
+		var gotTL string
+		withTW := true
+		dual := false
+		withSA := true
+		orch, err := New(Config{
+			RepoDir:             repo,
+			Prompt:              "Implement A, B, C.",
+			Strategy:            StrategyTournament,
+			Workers:             2,
+			ModelWorker:         "gemini-3-flash-preview",
+			ThinkingLevel:       "MEDIUM",
+			ThinkingLevelWorker: "LOW",
+			WallBudget:          wallBudget,
+			WithTestWriter:      &withTW,
+			WithDualTestOracle:  &dual,
+			WithSpecAuditor:     &withSA,
+			Backend: funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+				switch task.WorkerID {
+				case "w-test":
+					src := "package calc\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal(\"A\") } }\n"
+					return WorkerResult{Summary: "tests", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+				case "b1", "b2":
+					src := "package calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+					return WorkerResult{Summary: "ok", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+				case "w-review":
+					return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Add doc comment"]}`, Tokens: 10}, nil
+				case "integrator-audit":
+					gotTL = task.ThinkingLevel
+					src := "// calc implements A, B, C.\npackage calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+					return WorkerResult{Summary: "audited", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+				default:
+					return WorkerResult{}, nil
+				}
+			}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected success, got %+v", res)
+		}
+		if gotTL != wantTL {
+			t.Fatalf("integrator-audit ThinkingLevel = %q, want %q (wallBudget=%v)", gotTL, wantTL, wallBudget)
+		}
+	}
+
+	t.Run("switches to LOW when remaining wall budget < 120s", func(t *testing.T) {
+		runCase(t, 90*time.Second, "LOW")
+	})
+	t.Run("keeps MEDIUM when remaining wall budget >= 120s", func(t *testing.T) {
+		runCase(t, 240*time.Second, "MEDIUM")
+	})
 }

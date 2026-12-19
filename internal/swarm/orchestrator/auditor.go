@@ -18,6 +18,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -29,11 +33,12 @@ import (
 )
 
 const (
-	DefaultAuditorMaxTurns   = 4
-	maxAuditDiffBytes        = 40 * 1024
-	maxAuditTestBytes        = 24 * 1024
-	maxAuditPerDualTestBytes = 16 * 1024
-	maxAuditGaps             = 5
+	DefaultAuditorMaxTurns       = 4
+	maxAuditDiffBytes            = 40 * 1024
+	maxAuditTestBytes            = 24 * 1024
+	maxAuditPerDualTestBytes     = 16 * 1024
+	maxAuditGaps                 = 5
+	auditLowThinkingRemainingCap = 120 * time.Second
 )
 
 var auditRaceVerifyCmd = []string{"go", "test", "-race", "-count=1", "-timeout", "45s", "./..."}
@@ -151,6 +156,10 @@ func (o *Orchestrator) runSpecAudit(
 	}
 
 	preAuditSHA := g.BaseSHA()
+	preAuditTestCounts := make(map[string]int, len(contractTests))
+	for _, cf := range contractTests {
+		preAuditTestCounts[cf.Filename] = countGoTestFuncs(cf.Filename, cf.Content)
+	}
 	iwt, err := createWorktree(ctx, o.cfg.RepoDir, preAuditSHA)
 	if err != nil {
 		return
@@ -158,7 +167,32 @@ func (o *Orchestrator) runSpecAudit(
 	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatStarterFiles(iwt), contractFilenames)
 	integAgent := o.agentForRole("integrator")
 	integModel := o.modelForIntegrator(o.cfg.ModelWorker)
-	ires, ierr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+	repairCtx := ctx
+	cancelRepair := func() {}
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 30*time.Second {
+			repairCtx, cancelRepair = context.WithTimeout(ctx, rem-15*time.Second)
+		}
+	}
+	auditThinkingLevel := o.thinkingLevelForRole("integrator")
+	if workerTL := o.workerThinkingLevel(); workerTL != "" {
+		var rem time.Duration
+		hasRem := false
+		if pb.enabled {
+			rem = pb.remaining(time.Now())
+			hasRem = true
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			if d := time.Until(dl); !hasRem || d < rem {
+				rem = d
+				hasRem = true
+			}
+		}
+		if hasRem && rem < auditLowThinkingRemainingCap {
+			auditThinkingLevel = workerTL
+		}
+	}
+	ires, ierr := o.cfg.Backend.RunWorker(repairCtx, WorkerTask{
 		WorkerID:       "integrator-audit",
 		Role:           "integrator",
 		Agent:          integAgent,
@@ -172,9 +206,10 @@ func (o *Orchestrator) runSpecAudit(
 		Model:          integModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
+		ThinkingLevel:  auditThinkingLevel,
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
+	cancelRepair()
 	budget.AddWorkerResult("integrator-audit", CostModelHint(integModel, integAgent), ires)
 
 	patch := ires.Patch
@@ -211,24 +246,73 @@ func (o *Orchestrator) runSpecAudit(
 	if hasContractTest {
 		if badFile, ok := invalidContractTestFile(o.cfg.RepoDir, contractFilenames); ok {
 			_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-			postBoardFinding(ctx, b, "integrator-audit rolled back: removed all tests from "+badFile)
+			postBoardFinding(context.WithoutCancel(ctx), b, "integrator-audit rolled back: removed all tests from "+badFile)
 			return
+		}
+		for _, cf := range contractTests {
+			wantCount := preAuditTestCounts[cf.Filename]
+			if wantCount <= 0 {
+				continue
+			}
+			postData, rerr := os.ReadFile(filepath.Join(o.cfg.RepoDir, cf.Filename))
+			if rerr != nil || countGoTestFuncs(cf.Filename, string(postData)) < wantCount {
+				_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
+				postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("integrator-audit rolled back: reduced test coverage in %s", cf.Filename))
+				return
+			}
 		}
 	}
 	if builds, _ := g.CheckGoBuild(ctx); !builds {
 		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-		postBoardFinding(ctx, b, "integrator-audit failed go build ./...; rolled back to pre-audit passing commit")
+		postBoardFinding(context.WithoutCancel(ctx), b, "integrator-audit failed go build ./...; rolled back to pre-audit passing commit")
 		return
 	}
 
 	vres := g.VerifyWith(ctx, auditRaceVerifyCmd, "GOTOOLCHAIN=local")
-	if !vres.Accepted || strings.Contains(vres.Output, "WARNING: DATA RACE") {
+	if !vres.Accepted || hasRaceOutput(vres.Output) || (salvaged && strings.Contains(vres.Output, "[no test files]")) {
 		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-		postBoardFinding(ctx, b, "integrator-audit failed `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
+		postBoardFinding(context.WithoutCancel(ctx), b, "integrator-audit failed `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
 		return
+	}
+	if salvaged && vres.Duration < 10*time.Second && ctx.Err() == nil {
+		runSecond := true
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 2*vres.Duration+5*time.Second {
+			runSecond = false
+		}
+		if runSecond {
+			vres2 := g.VerifyWith(ctx, auditRaceVerifyCmd, "GOTOOLCHAIN=local")
+			if !vres2.Accepted || hasRaceOutput(vres2.Output) {
+				_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
+				postBoardFinding(context.WithoutCancel(ctx), b, "salvaged integrator-audit failed repeat `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
+				return
+			}
+		}
 	}
 	merged.Add(1)
 	postBoardFinding(ctx, b, fmt.Sprintf("integrator-audit resolved %d spec audit gap(s) and passed under -race -count=1", len(audit.Gaps)))
+}
+
+func hasRaceOutput(out string) bool {
+	return strings.Contains(out, "WARNING: DATA RACE") || strings.Contains(out, "DATA RACE")
+}
+
+func countGoTestFuncs(filename, src string) int {
+	if strings.TrimSpace(src) == "" {
+		return 0
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") && fn.Body != nil && len(fn.Body.List) > 0 {
+			count++
+		}
+	}
+	return count
 }
 
 func buildSpecAuditPrompt(rootPrompt, diff string, contractTests []contractTestFile) string {
