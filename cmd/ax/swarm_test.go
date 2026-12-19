@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/mcp"
 	"github.com/google/ax/internal/swarm/orchestrator"
 	swarmservice "github.com/google/ax/internal/swarm/service"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -711,5 +713,278 @@ func TestSwarmCLILiveOracleStreamFlag(t *testing.T) {
 	}
 	if gotReq == nil || gotReq.WithLiveOracleStream == nil || gotReq.GetWithLiveOracleStream() {
 		t.Fatalf("expected WithLiveOracleStream=false in CreateSwarmRequest, got %+v", gotReq)
+	}
+}
+
+func TestSwarmCLIPlanZeroNetwork(t *testing.T) {
+	// 1. Small 4-file repo -> light-tournament (and single with --prefer-fast).
+	smallDir := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":     "module example.com/small\n\ngo 1.22\n",
+		"storage.go": "package small\n\nimport \"errors\"\n\nvar ErrNotImplemented = errors.New(\"not implemented\")\n\nfunc Set() error { return ErrNotImplemented }\n",
+		"wal.go":     "package small\n\nfunc Append() error { return ErrNotImplemented }\n",
+		"ttl.go":     "package small\n\nfunc Expire() error { return ErrNotImplemented }\n",
+		"api.go":     "package small\n\nfunc Serve() error { return ErrNotImplemented }\n",
+		"PROMPT.md":  "Implement a concurrent KV store with WAL and TTL.",
+	} {
+		if err := os.WriteFile(filepath.Join(smallDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	// Pass nil SwarmServiceClient to guarantee zero network/RPC calls.
+	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
+		"--dir", smallDir,
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm plan small: %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{"Strategy:", "tournament", "light-tournament", "Workers:", "2 (rounds=1)", "Estimated USD:", "Reason:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in ax swarm plan output:\n%s", want, out)
+		}
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
+		"--dir", smallDir,
+		"--prefer-fast",
+		"--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm plan --prefer-fast --json: %v", err)
+	}
+	var fastPlan orchestrator.RepoPlan
+	if err := json.Unmarshal(stdout.Bytes(), &fastPlan); err != nil {
+		t.Fatalf("unmarshal plan JSON: %v\n%s", err, stdout.String())
+	}
+	if fastPlan.Strategy != orchestrator.StrategySingle || fastPlan.Profile != orchestrator.ProfileSingleFast {
+		t.Fatalf("got %+v, want single/single-fast", fastPlan)
+	}
+
+	// 2. 4-package decoupled pipeline repo -> multi-pkg-collab (and full-tournament with --multipkg-collab=false).
+	multiDir := t.TempDir()
+	for rel, body := range map[string]string{
+		"go.mod": "module example.com/pipe\n\ngo 1.22\n",
+		"pkg/contract/contract.go": `package contract
+import "errors"
+var ErrNotImplemented = errors.New("not implemented")
+type Record struct { ID string }
+type Stage interface { Process(Record) (Record, error) }
+`,
+		"pkg/ingest/ingest.go": `package ingest
+import "example.com/pipe/pkg/contract"
+func Read() (contract.Record, error) { return contract.Record{}, contract.ErrNotImplemented }
+`,
+		"pkg/transform/transform.go": `package transform
+import "example.com/pipe/pkg/contract"
+func Transform(r contract.Record) (contract.Record, error) { return r, contract.ErrNotImplemented }
+`,
+		"pkg/sink/sink.go": `package sink
+import "example.com/pipe/pkg/contract"
+func Write(r contract.Record) error { return contract.ErrNotImplemented }
+`,
+		"pkg/engine/engine.go": `package engine
+import "example.com/pipe/pkg/contract"
+func Run(s contract.Stage) error { return contract.ErrNotImplemented }
+`,
+	} {
+		p := filepath.Join(multiDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
+		"--dir", multiDir,
+		"--prompt", "Implement the 4 pipeline packages.",
+		"--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm plan multi-pkg: %v", err)
+	}
+	var multiPlan orchestrator.RepoPlan
+	if err := json.Unmarshal(stdout.Bytes(), &multiPlan); err != nil {
+		t.Fatalf("unmarshal multiPlan JSON: %v", err)
+	}
+	if multiPlan.Strategy != orchestrator.StrategyCollab || multiPlan.Profile != orchestrator.ProfileMultiPkgCollab || multiPlan.Workers != 4 {
+		t.Fatalf("got %+v, want collab/multi-pkg-collab/4", multiPlan)
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(context.Background(), nil, v1alpha1.DefaultAtespace, "plan", []string{
+		"--dir", multiDir,
+		"--prompt", "Implement the 4 pipeline packages.",
+		"--multipkg-collab=false",
+		"--json",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm plan --multipkg-collab=false: %v", err)
+	}
+	var tourneyPlan orchestrator.RepoPlan
+	if err := json.Unmarshal(stdout.Bytes(), &tourneyPlan); err != nil {
+		t.Fatalf("unmarshal tourneyPlan JSON: %v", err)
+	}
+	if tourneyPlan.Strategy != orchestrator.StrategyTournament || tourneyPlan.Profile != orchestrator.ProfileFullTournament {
+		t.Fatalf("got %+v, want tournament/full-tournament", tourneyPlan)
+	}
+}
+
+func TestSwarmCLIContinueEndToEnd(t *testing.T) {
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	t.Cleanup(func() { _ = router.Close() })
+
+	var (
+		mu             sync.Mutex
+		sawChildPrompt string
+	)
+	svc := swarmservice.New(swarmservice.Options{
+		Store:       swarmservice.NewMemorySwarmStore(),
+		BoardRouter: router,
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, swarmID string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return cliMockBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				if swarmID == "cli-parent-1" {
+					switch task.WorkerID {
+					case "coordinator":
+						return orchestrator.WorkerResult{
+							Summary: `{"tasks":[{"id":"w1","files":["part1.go"],"contract":"fix Part1"},{"id":"w2","files":["part2.go"],"contract":"fix Part2"}]}`,
+							Tokens:  40,
+						}, nil
+					case "w1":
+						if err := os.WriteFile(filepath.Join(task.WorkDir, "part1.go"), []byte("package two\n\nfunc Part1() int { return 10 }\n"), 0o644); err != nil {
+							return orchestrator.WorkerResult{}, err
+						}
+						if task.BoardURL != "" {
+							_, _ = mcp.NewClient(task.BoardURL, task.Token, task.WorkerID).Post(ctx, board.KindFinding, "@all", "Part1 done; Part2 still returns 0")
+						}
+						return orchestrator.WorkerResult{Summary: "fixed Part1", Tokens: 120}, nil
+					default:
+						return orchestrator.WorkerResult{Error: "w2 failed"}, os.ErrPermission
+					}
+				}
+				mu.Lock()
+				sawChildPrompt = task.Prompt
+				mu.Unlock()
+				// Verify Part1 fix from parent is already applied.
+				p1, err := os.ReadFile(filepath.Join(task.WorkDir, "part1.go"))
+				if err != nil || !strings.Contains(string(p1), "return 10") {
+					return orchestrator.WorkerResult{}, os.ErrNotExist
+				}
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "part2.go"), []byte("package two\n\nfunc Part2() int { return 20 }\n"), 0o644); err != nil {
+					return orchestrator.WorkerResult{}, err
+				}
+				return orchestrator.WorkerResult{Summary: "fixed Part2", Tokens: 150}, nil
+			}}, nil, nil
+		},
+	})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	gsrv := grpc.NewServer()
+	v1alpha1.RegisterSwarmServiceServer(gsrv, svc)
+	go func() { _ = gsrv.Serve(lis) }()
+	t.Cleanup(func() {
+		svc.Close()
+		gsrv.Stop()
+		_ = lis.Close()
+	})
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	sc := v1alpha1.NewSwarmServiceClient(conn)
+
+	taskDir := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":      "module example.com/two\n\ngo 1.22\n",
+		"part1.go":    "package two\n\nfunc Part1() int { return 0 }\n",
+		"part2.go":    "package two\n\nfunc Part2() int { return 0 }\n",
+		"two_test.go": "package two\n\nimport \"testing\"\n\nfunc TestTwo(t *testing.T) {\n\tif Part1()+Part2() != 30 {\n\t\tt.Fatalf(\"got %d\", Part1()+Part2())\n\t}\n}\n",
+		"PROMPT.md":   "Make Part1 return 10 and Part2 return 20.",
+	} {
+		if err := os.WriteFile(filepath.Join(taskDir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Run parent with --apply=false so taskDir stays at the original starter baseline.
+	var stdout, stderr bytes.Buffer
+	err = executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-parent-1",
+		"--dir", taskDir,
+		"--mode", "collab",
+		"--workers", "2",
+		"--max-retries", "0",
+		"--with-test-writer=false",
+		"--with-spec-auditor=false",
+		"--apply=false",
+	}, &stdout, &stderr)
+	if err == nil {
+		t.Fatalf("expected parent run to fail with partial progress; stdout=%s", stdout.String())
+	}
+
+	// Continue parent via CLI with overrides, --out-diff, and --dir apply.
+	stdout.Reset()
+	stderr.Reset()
+	diffPath := filepath.Join(t.TempDir(), "cumulative.patch")
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "continue", []string{
+		"cli-parent-1",
+		"--id", "cli-child-1",
+		"--mode", "single",
+		"--prompt", "Fix Part2 to return 20.",
+		"--escalation-model", "agy/gemini-3.1-pro-low",
+		"--budget-usd", "2.00",
+		"--wall-budget", "120s",
+		"--dir", taskDir,
+		"--out-diff", diffPath,
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm continue failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	var runSummary swarmRunJSON
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &runSummary); err != nil {
+		t.Fatalf("unmarshal continue JSON: %v\nstdout=%s", err, stdout.String())
+	}
+	if runSummary.SwarmID != "cli-child-1" || runSummary.ParentSwarmID != "cli-parent-1" || runSummary.State != "Succeeded" {
+		t.Fatalf("unexpected continue summary: %+v", runSummary)
+	}
+
+	mu.Lock()
+	gotPrompt := sawChildPrompt
+	mu.Unlock()
+	if !strings.Contains(gotPrompt, "Part1 done; Part2 still returns 0") || !strings.Contains(gotPrompt, "Fix Part2 to return 20.") {
+		t.Fatalf("child prompt missing board finding or follow-up:\n%s", gotPrompt)
+	}
+
+	diffBytes, err := os.ReadFile(diffPath)
+	if err != nil {
+		t.Fatalf("read --out-diff: %v", err)
+	}
+	if !strings.Contains(string(diffBytes), "return 10") || !strings.Contains(string(diffBytes), "return 20") {
+		t.Fatalf("expected cumulative diff in --out-diff, got:\n%s", string(diffBytes))
+	}
+
+	// Verify cumulative diff applied cleanly to taskDir and `go test ./...` passes!
+	cmd := exec.CommandContext(ctx, "go", "test", "./...")
+	cmd.Dir = taskDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test in continued dir failed: %v\n%s", err, string(out))
+	}
+
+	// Verify `ax swarm get cli-child-1` displays Parent Swarm.
+	stdout.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "get", []string{"cli-child-1"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm get cli-child-1: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Parent Swarm:     cli-parent-1") {
+		t.Fatalf("expected Parent Swarm line in ax swarm get output:\n%s", stdout.String())
 	}
 }

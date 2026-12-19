@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/google/ax/client"
+	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"go.yaml.in/yaml/v4"
 	"google.golang.org/grpc"
@@ -48,7 +49,9 @@ const swarmUsage = `Usage:
 Manage and run server-side multi-agent swarms on ax-server.
 
 Subcommands:
+  plan [flags]            Preview AST-aware strategy routing, worker count, and cost estimate (zero network calls)
   run [flags]             Submit a swarm from a directory or --repo, stream events, apply/output diff, and emit JSON summary
+  continue <id> [flags]   Continue a completed, failed, or cancelled swarm from its diff and board findings
   get <id>                Show detailed status and metrics for a swarm
   list [--state <state>]  List swarms in the active atespace
   watch <id>              Stream real-time events for a swarm until completion
@@ -66,7 +69,7 @@ func isSwarmHelpOrEmpty(args []string) (help bool, err error) {
 	switch args[0] {
 	case "-h", "--help", "help":
 		return true, nil
-	case "run", "get", "list", "watch", "diff", "board", "metrics", "cancel":
+	case "plan", "run", "continue", "get", "list", "watch", "diff", "board", "metrics", "cancel":
 		return false, nil
 	default:
 		return true, fmt.Errorf("unknown swarm subcommand %q", args[0])
@@ -92,6 +95,10 @@ func runSwarmCmd(serverURL, atespace string, args []string) error {
 		fmt.Println(swarmUsage)
 		return err
 	}
+	// `ax swarm plan` is strictly local static AST inspection with zero network calls.
+	if args[0] == "plan" {
+		return runSwarmPlan(args[1:], os.Stdout, os.Stderr)
+	}
 
 	sc, conn, err := getSwarmClient(serverURL)
 	if err != nil {
@@ -107,8 +114,12 @@ func runSwarmCmd(serverURL, atespace string, args []string) error {
 
 func executeSwarmSubcommand(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace, sub string, args []string, stdout, stderr io.Writer) error {
 	switch sub {
+	case "plan":
+		return runSwarmPlan(args, stdout, stderr)
 	case "run":
 		return runSwarmRun(ctx, sc, atespace, args, stdout, stderr)
+	case "continue":
+		return runSwarmContinue(ctx, sc, atespace, args, stdout, stderr)
 	case "get":
 		return runSwarmGet(ctx, sc, atespace, args, stdout)
 	case "list":
@@ -130,6 +141,7 @@ func executeSwarmSubcommand(ctx context.Context, sc v1alpha1.SwarmServiceClient,
 
 type swarmRunJSON struct {
 	SwarmID            string  `json:"swarm_id,omitempty"`
+	ParentSwarmID      string  `json:"parent_swarm_id,omitempty"`
 	Tokens             int64   `json:"tokens"`
 	PromptTokens       int64   `json:"prompt_tokens,omitempty"`
 	OutputTokens       int64   `json:"output_tokens,omitempty"`
@@ -147,6 +159,300 @@ type swarmRunJSON struct {
 	State              string  `json:"state,omitempty"`
 }
 
+func runSwarmPlan(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("ax swarm plan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		dir            = fs.String("dir", ".", "target repository or task directory to analyze locally")
+		promptText     = fs.String("prompt", "", "task prompt text (if empty, reads --prompt-file or <dir>/PROMPT.md when present)")
+		promptFile     = fs.String("prompt-file", "", "optional path to prompt file")
+		preferFast     = fs.Bool("prefer-fast", false, "route small single-package repos to single mode instead of lightweight tournament")
+		multiPkgCollab = fs.Bool("multipkg-collab", true, "route repos with 3+ decoupled sibling Go packages to package-scoped collab")
+		modelName      = fs.String("model", "", "optional model hint for USD cost estimation (defaults to Gemini Flash)")
+		asJSON         = fs.Bool("json", false, "emit structured JSON output")
+	)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	absDir, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", absDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", absDir)
+	}
+
+	prompt := strings.TrimSpace(*promptText)
+	if prompt == "" {
+		if pp := strings.TrimSpace(*promptFile); pp != "" {
+			data, rerr := os.ReadFile(pp)
+			if rerr != nil {
+				return fmt.Errorf("read prompt file %s: %w", pp, rerr)
+			}
+			prompt = string(data)
+		} else if data, rerr := os.ReadFile(filepath.Join(absDir, "PROMPT.md")); rerr == nil {
+			prompt = string(data)
+		}
+	}
+
+	mpCollab := *multiPkgCollab
+	plan := orchestrator.ClassifyRepoWithOptions(absDir, prompt, orchestrator.ClassifyOptions{
+		PreferFast:     *preferFast,
+		MultiPkgCollab: &mpCollab,
+		Model:          strings.TrimSpace(*modelName),
+	})
+
+	if *asJSON {
+		raw, err := json.MarshalIndent(plan, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(stdout, string(raw))
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintf(tw, "Directory:\t%s\n", absDir)
+	_, _ = fmt.Fprintf(tw, "Strategy:\t%s\n", plan.Strategy)
+	_, _ = fmt.Fprintf(tw, "Profile:\t%s\n", plan.Profile)
+	_, _ = fmt.Fprintf(tw, "Workers:\t%d (rounds=%d", plan.Workers, plan.Rounds)
+	if plan.PackageScoped {
+		_, _ = fmt.Fprint(tw, ", package-scoped")
+	}
+	_, _ = fmt.Fprintln(tw, ")")
+	if plan.ThinkingLevel != "" {
+		_, _ = fmt.Fprintf(tw, "Thinking Level:\t%s\n", plan.ThinkingLevel)
+	}
+	_, _ = fmt.Fprintf(tw, "Oracles / Audit:\ttest-writer=%v dual-oracle=%v live-stream=%v auditor=%v equiv-oracle=%v\n",
+		plan.WithTestWriter, plan.DualOracle, plan.LiveOracleStream, plan.WithSpecAuditor, plan.WithEquivOracle)
+	if plan.StragglerGraceSec > 0 {
+		_, _ = fmt.Fprintf(tw, "Straggler Grace:\t%ds\n", plan.StragglerGraceSec)
+	}
+	_, _ = fmt.Fprintf(tw, "Packages:\t%d (decoupled=%d", plan.PackageCount, plan.DecoupledPackages)
+	if len(plan.ContractPackageDirs) > 0 {
+		_, _ = fmt.Fprintf(tw, ", contract=%s", strings.Join(plan.ContractPackageDirs, ","))
+	}
+	_, _ = fmt.Fprintln(tw, ")")
+	_, _ = fmt.Fprintf(tw, "Starter Bytes:\t%d (%d files, stubs=%d / %.0f%%)\n",
+		plan.StarterBytes, plan.FileCount, plan.StubFiles, plan.StubRatio*100)
+	_, _ = fmt.Fprintf(tw, "Estimated USD:\t$%.2f (recommended --budget-usd=%.2f)\n",
+		plan.EstimatedUSD, plan.BudgetSuggestUSD)
+	_, _ = fmt.Fprintf(tw, "Reason:\t%s\n", plan.Reason)
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+
+	if len(plan.PackageGraph) > 1 {
+		decoupledSet := make(map[string]bool, len(plan.DecoupledPackageDirs))
+		for _, d := range plan.DecoupledPackageDirs {
+			decoupledSet[d] = true
+		}
+		_, _ = fmt.Fprintln(stdout, "\nPackage Graph:")
+		ptw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(ptw, "  DIR\tPACKAGE\tFILES\tBYTES\tROLE\tINTERNAL_DEPS")
+		for _, node := range plan.PackageGraph {
+			role := "dependent"
+			switch {
+			case node.IsContract:
+				role = "contract"
+			case decoupledSet[node.Dir]:
+				role = "decoupled"
+			}
+			deps := "-"
+			if len(node.InternalDeps) > 0 {
+				deps = strings.Join(node.InternalDeps, ", ")
+			}
+			_, _ = fmt.Fprintf(ptw, "  %s\t%s\t%d\t%d\t%s\t%s\n",
+				node.Dir, node.Name, len(node.Files), node.Bytes, role, deps)
+		}
+		return ptw.Flush()
+	}
+	return nil
+}
+
+func runSwarmContinue(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("ax swarm continue", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		swarmID         = fs.String("id", "", "optional client-chosen ID for the new child swarm")
+		promptText      = fs.String("prompt", "", "optional follow-up guidance appended to parent context")
+		promptFile      = fs.String("prompt-file", "", "optional file containing follow-up guidance")
+		mode            = fs.String("mode", "", "optional execution mode override (auto, smart, collab, tournament, speculative, or single)")
+		workers         = fs.Int("workers", 0, "optional parallel worker count override (0 inherits parent/mode default)")
+		rounds          = fs.Int("rounds", 0, "optional multi-round synthesis count override")
+		modelName       = fs.String("model", "", "optional default model override")
+		modelAuditor    = fs.String("model-auditor", "", "optional model override for adversarial spec auditor (w-review)")
+		escalationModel = fs.String("escalation-model", "", "optional heavyweight model override for failure-aware synth-escalate pass")
+		escalationAgent = fs.String("escalation-agent", "", "optional agent harness override for synth-escalate (fast, agy, claude, codex)")
+		budgetTokens    = fs.Int64("budget-tokens", 0, "optional hard cumulative token budget override")
+		budgetUSD       = fs.Float64("budget-usd", 0, "optional hard cumulative USD cost cap override")
+		wallBudget      = fs.Duration("wall-budget", 0, "optional wall-clock budget override (e.g. 460s)")
+		timeout         = fs.Duration("timeout", 0, "optional hard wall-clock timeout override (e.g. 15m)")
+		verifyCmd       = fs.String("verify", "", "optional verification shell command override")
+		watch           = fs.Bool("watch", true, "stream events live until completion and fetch/apply cumulative diff")
+		applyDir        = fs.String("dir", "", "optional directory to apply the cumulative verified diff to when --watch is true")
+		outDiff         = fs.String("out-diff", "", "optional file path to write the cumulative verified unified diff")
+	)
+
+	parentID, err := parseOnePositional(fs, args, "parent swarm id")
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) || *budgetUSD < 0 {
+		return errors.New("--budget-usd must be a finite non-negative number")
+	}
+
+	followUp := strings.TrimSpace(*promptText)
+	if followUp == "" && strings.TrimSpace(*promptFile) != "" {
+		data, rerr := os.ReadFile(strings.TrimSpace(*promptFile))
+		if rerr != nil {
+			return fmt.Errorf("read --prompt-file %s: %w", *promptFile, rerr)
+		}
+		followUp = string(data)
+	}
+
+	var absApplyDir string
+	if strings.TrimSpace(*applyDir) != "" {
+		absApplyDir, err = filepath.Abs(strings.TrimSpace(*applyDir))
+		if err != nil {
+			return err
+		}
+	}
+
+	req := &v1alpha1.ContinueSwarmRequest{
+		Atespace:          atespace,
+		ParentSwarmId:     strings.TrimSpace(parentID),
+		Id:                strings.TrimSpace(*swarmID),
+		Prompt:            followUp,
+		Mode:              strings.TrimSpace(*mode),
+		Workers:           int32(*workers),
+		Rounds:            int32(*rounds),
+		Model:             strings.TrimSpace(*modelName),
+		ModelAuditor:      strings.TrimSpace(*modelAuditor),
+		EscalationModel:   strings.TrimSpace(*escalationModel),
+		EscalationAgent:   strings.TrimSpace(*escalationAgent),
+		BudgetTokens:      *budgetTokens,
+		BudgetUsd:         *budgetUSD,
+		WallBudgetSeconds: int32(wallBudget.Seconds()),
+		TimeoutSeconds:    int32(timeout.Seconds()),
+		VerifyCmd:         strings.TrimSpace(*verifyCmd),
+	}
+
+	runStart := time.Now()
+	created, err := sc.ContinueSwarm(ctx, req)
+	if err != nil {
+		return fmt.Errorf("continue swarm %s: %w", parentID, err)
+	}
+	if !*watch {
+		_, _ = fmt.Fprintf(stdout, "swarm.ax.io/%s created (parent=%s)\n", created.GetId(), created.GetParentSwarmId())
+		return nil
+	}
+
+	streamElapsed, err := streamEventsToWriter(ctx, sc, atespace, created.GetId(), 0, stderr)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			_, _ = fmt.Fprintf(stderr, "detached from swarm %s (still running on server; run 'ax swarm cancel %s' to stop)\n", created.GetId(), created.GetId())
+		}
+		return err
+	}
+
+	diffResp, err := sc.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{
+		Atespace: atespace,
+		Id:       created.GetId(),
+	})
+	if err != nil {
+		return fmt.Errorf("get swarm diff: %w", err)
+	}
+
+	var applyErr error
+	if outPath := strings.TrimSpace(*outDiff); outPath != "" {
+		if err := os.WriteFile(outPath, []byte(diffResp.GetDiff()), 0o644); err != nil {
+			applyErr = fmt.Errorf("write --out-diff %s: %w", outPath, err)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "wrote cumulative diff (%d bytes) to %s\n", len(diffResp.GetDiff()), outPath)
+		}
+	}
+	if applyErr == nil && absApplyDir != "" && strings.TrimSpace(diffResp.GetDiff()) != "" {
+		if err := applyPatchToDir(ctx, absApplyDir, diffResp.GetDiff()); err != nil {
+			applyErr = fmt.Errorf("%w (note: continue emits a cumulative diff from the original starter baseline)", err)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "applied cumulative swarm %s diff to %s\n", created.GetId(), absApplyDir)
+		}
+	} else if applyErr == nil && absApplyDir == "" && strings.TrimSpace(*outDiff) == "" && strings.TrimSpace(diffResp.GetDiff()) != "" {
+		_, _ = fmt.Fprintf(stderr, "\n--- Verified Diff ---\n%s", diffResp.GetDiff())
+		if !strings.HasSuffix(diffResp.GetDiff(), "\n") {
+			_, _ = fmt.Fprintln(stderr)
+		}
+	}
+
+	errMsg := diffResp.GetError()
+	if applyErr != nil {
+		if errMsg != "" {
+			errMsg += "; "
+		}
+		errMsg += applyErr.Error()
+	}
+
+	wall := time.Since(runStart)
+	if streamElapsed > wall {
+		wall = streamElapsed
+	}
+	writeSwarmSummaryTable(stderr, swarmSummaryInfo{
+		SwarmID:            created.GetId(),
+		ParentSwarmID:      created.GetParentSwarmId(),
+		State:              formatSwarmState(diffResp.GetState()),
+		Strategy:           diffResp.GetStrategy(),
+		Merged:             diffResp.GetMerged(),
+		TotalTokens:        diffResp.GetTotalTokens(),
+		NonCachedTokens:    diffResp.GetNonCachedTokens(),
+		EstimatedCostUSD:   diffResp.GetEstimatedCostUsd(),
+		Escalated:          diffResp.GetEscalated(),
+		EscalationImproved: diffResp.GetEscalationImproved(),
+		Wall:               wall,
+		DiffBytes:          len(diffResp.GetDiff()),
+		BestWorker:         diffResp.GetBestWorker(),
+		BestScore:          diffResp.GetBestScore(),
+		Error:              errMsg,
+	})
+
+	summary := swarmRunJSON{
+		SwarmID:            created.GetId(),
+		ParentSwarmID:      created.GetParentSwarmId(),
+		Tokens:             diffResp.GetTotalTokens(),
+		PromptTokens:       diffResp.GetPromptTokens(),
+		OutputTokens:       diffResp.GetOutputTokens(),
+		CachedTokens:       diffResp.GetCachedTokens(),
+		ThoughtTokens:      diffResp.GetThoughtTokens(),
+		NonCachedTokens:    diffResp.GetNonCachedTokens(),
+		EstimatedCostUSD:   diffResp.GetEstimatedCostUsd(),
+		Escalated:          diffResp.GetEscalated(),
+		EscalationImproved: diffResp.GetEscalationImproved(),
+		Error:              errMsg,
+		Strategy:           diffResp.GetStrategy(),
+		Merged:             int(diffResp.GetMerged()),
+		CancelledSiblings:  int(diffResp.GetCancelledSiblings()),
+		BestScore:          diffResp.GetBestScore(),
+		State:              formatSwarmState(diffResp.GetState()),
+	}
+	raw, _ := json.Marshal(summary)
+	_, _ = fmt.Fprintln(stdout, string(raw))
+
+	if applyErr != nil {
+		return applyErr
+	}
+	if diffResp.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		return fmt.Errorf("swarm %s finished with state %s: %s", created.GetId(), formatSwarmState(diffResp.GetState()), errMsg)
+	}
+	return nil
+}
+
 func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ax swarm run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -160,7 +466,7 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		promptText           = fs.String("prompt", "", "task prompt text (if empty, reads --prompt-file or <dir>/PROMPT.md)")
 		promptFile           = fs.String("prompt-file", "", "path to prompt file (defaults to <dir>/PROMPT.md when --prompt is empty)")
 		swarmID              = fs.String("id", "", "optional client-chosen swarm ID")
-		mode                 = fs.String("mode", "auto", "execution mode: auto, collab, tournament, speculative, or single")
+		mode                 = fs.String("mode", "auto", "execution mode: auto, smart, collab, tournament, speculative, or single")
 		workers              = fs.Int("workers", 0, "number of parallel workers (0 uses mode default)")
 		rounds               = fs.Int("rounds", 0, "multi-round synthesis rounds")
 		gateway              = fs.String("gateway", "", "AX egress gateway name")
@@ -192,6 +498,8 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		useFork              = fs.Bool("fork", true, "spawn workers via ForkSession from a warm base session")
 		stopOnFirstPass      = fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers on first passing SCORE >= 1.0")
 		preferTournament     = fs.Bool("prefer-tournament", false, "when --mode=auto, route non-single tasks to tournament")
+		preferFast           = fs.Bool("prefer-fast", false, "when --mode=smart, route small single-package tasks to single instead of lightweight tournament")
+		multiPkgCollab       = fs.Bool("multipkg-collab", true, "when --mode=smart, route repos with 3+ decoupled sibling Go packages to package-scoped collab")
 		autoSingleThreshold  = fs.Int("auto-single-threshold", 0, "auto-single byte threshold for small Go repos")
 		maxRetries           = fs.Int("max-retries", -1, "max retries per worker on gate rejection (<0 uses server default)")
 		maxTurns             = fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 32 tournament builders, 25 workers, 30 integrator/single)")
@@ -294,6 +602,7 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		FastCheck:           strings.TrimSpace(*fastCheck),
 		LiveBoardUrl:        strings.TrimSpace(*liveBoardURL),
 		PreferTournament:    *preferTournament,
+		PreferFast:          *preferFast,
 		AutoSingleThreshold: int32(*autoSingleThreshold),
 		MaxTurns:            int32(*maxTurns),
 		Fidelity:            strings.TrimSpace(*fidelity),
@@ -321,6 +630,10 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 	if visited["stop-on-first-pass"] {
 		v := *stopOnFirstPass
 		req.StopOnFirstPass = &v
+	}
+	if visited["multipkg-collab"] {
+		v := *multiPkgCollab
+		req.MultipkgCollab = &v
 	}
 	if visited["straggler-grace"] {
 		if *stragglerGrace < 0 {
@@ -482,6 +795,9 @@ func runSwarmGet(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 			strategy = sw.GetMode()
 		}
 		_, _ = fmt.Fprintf(stdout, "ID:               %s\n", sw.GetId())
+		if sw.GetParentSwarmId() != "" {
+			_, _ = fmt.Fprintf(stdout, "Parent Swarm:     %s\n", sw.GetParentSwarmId())
+		}
 		_, _ = fmt.Fprintf(stdout, "Atespace:         %s\n", sw.GetAtespace())
 		_, _ = fmt.Fprintf(stdout, "State:            %s\n", formatSwarmState(sw.GetState()))
 		_, _ = fmt.Fprintf(stdout, "Mode / Strategy:  %s / %s\n", sw.GetMode(), strategy)
@@ -1090,6 +1406,7 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 
 type swarmSummaryInfo struct {
 	SwarmID            string
+	ParentSwarmID      string
 	State              string
 	Strategy           string
 	Merged             int32
@@ -1109,6 +1426,9 @@ func writeSwarmSummaryTable(w io.Writer, info swarmSummaryInfo) {
 	_, _ = fmt.Fprintln(w, "\n--- Swarm Summary ---")
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintf(tw, "Swarm ID:\t%s\n", info.SwarmID)
+	if info.ParentSwarmID != "" {
+		_, _ = fmt.Fprintf(tw, "Parent Swarm:\t%s\n", info.ParentSwarmID)
+	}
 	_, _ = fmt.Fprintf(tw, "State:\t%s\n", info.State)
 	_, _ = fmt.Fprintf(tw, "Strategy:\t%s\n", info.Strategy)
 	_, _ = fmt.Fprintf(tw, "Merged:\t%d\n", info.Merged)

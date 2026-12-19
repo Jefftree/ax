@@ -1458,3 +1458,415 @@ func TestSwarmServiceLiveOracleCompactEventAndToggle(t *testing.T) {
 		}
 	}
 }
+
+func TestContinueSwarmEndToEndGRPC(t *testing.T) {
+	tempBase := t.TempDir()
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	t.Cleanup(func() { _ = router.Close() })
+
+	starterFiles := []*v1alpha1.File{
+		{Path: "go.mod", Content: "module example.com/twocalc\n\ngo 1.22\n"},
+		{Path: "add.go", Content: "package twocalc\n\nfunc Add(a, b int) int { return a - b }\n"},
+		{Path: "mul.go", Content: "package twocalc\n\nfunc Mul(a, b int) int { return a + b }\n"},
+		{Path: "calc_test.go", Content: "package twocalc\n\nimport \"testing\"\n\nfunc TestCalc(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"Add(2,3)=%d want 5\", got)\n\t}\n\tif got := Mul(3, 4); got != 12 {\n\t\tt.Fatalf(\"Mul(3,4)=%d want 12\", got)\n\t}\n}\n"},
+	}
+
+	var (
+		mu           sync.Mutex
+		capturedReqs = make(map[string]*v1alpha1.CreateSwarmRequest)
+		childSawAdd  string
+		childPrompt  string
+		grandSawMul  string
+	)
+
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		BoardRouter: router,
+		TempBaseDir: tempBase,
+		BackendFactory: func(_ context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			mu.Lock()
+			capturedReqs[swarmID] = req
+			mu.Unlock()
+			return funcWorkerBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				switch swarmID {
+				case "swarm-parent-1":
+					switch task.WorkerID {
+					case "coordinator":
+						plan := `{"tasks":[{"id":"w1","files":["add.go"],"contract":"fix Add"},{"id":"w2","files":["mul.go"],"contract":"fix Mul"}]}`
+						return orchestrator.WorkerResult{Summary: plan, Tokens: 40}, nil
+					case "w1":
+						fixedAdd := "package twocalc\n\nfunc Add(a, b int) int { return a + b }\n"
+						if err := os.WriteFile(filepath.Join(task.WorkDir, "add.go"), []byte(fixedAdd), 0o644); err != nil {
+							return orchestrator.WorkerResult{}, err
+						}
+						if task.BoardURL != "" {
+							bc := mcp.NewClient(task.BoardURL, task.Token, task.WorkerID)
+							_, _ = bc.Post(ctx, board.KindFinding, "@all", "add.go fixed; mul.go still uses + instead of *")
+						}
+						return orchestrator.WorkerResult{Summary: "fixed add.go", Tokens: 200}, nil
+					default:
+						return orchestrator.WorkerResult{Error: "simulated w2 failure", Tokens: 100}, errors.New("simulated w2 failure")
+					}
+				case "swarm-child-1":
+					addBytes, err := os.ReadFile(filepath.Join(task.WorkDir, "add.go"))
+					if err != nil {
+						return orchestrator.WorkerResult{}, err
+					}
+					mu.Lock()
+					childSawAdd = string(addBytes)
+					childPrompt = task.Prompt
+					mu.Unlock()
+					fixedMul := "package twocalc\n\nfunc Mul(a, b int) int { return a * b }\n"
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "mul.go"), []byte(fixedMul), 0o644); err != nil {
+						return orchestrator.WorkerResult{}, err
+					}
+					return orchestrator.WorkerResult{Summary: "fixed mul.go", Tokens: 300}, nil
+				case "swarm-grandchild-1":
+					mulBytes, err := os.ReadFile(filepath.Join(task.WorkDir, "mul.go"))
+					if err != nil {
+						return orchestrator.WorkerResult{}, err
+					}
+					mu.Lock()
+					grandSawMul = string(mulBytes)
+					mu.Unlock()
+					updatedMul := "package twocalc\n\n// Mul multiplies two integers.\nfunc Mul(a, b int) int { return a * b }\n"
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "mul.go"), []byte(updatedMul), 0o644); err != nil {
+						return orchestrator.WorkerResult{}, err
+					}
+					return orchestrator.WorkerResult{Summary: "documented Mul", Tokens: 150}, nil
+				default:
+					return orchestrator.WorkerResult{Summary: "noop", Tokens: 10}, nil
+				}
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	drainStream := func(id string) {
+		t.Helper()
+		st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: id})
+		if err != nil {
+			t.Fatalf("StreamSwarmEvents(%s): %v", id, err)
+		}
+		for {
+			_, err := st.Recv()
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("Recv(%s): %v", id, err)
+			}
+		}
+	}
+
+	noTW := false
+	noSA := false
+	zeroRetries := int32(0)
+	parent, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-parent-1",
+		Prompt:          "Fix Add in add.go and Mul in mul.go.",
+		Mode:            "collab",
+		Workers:         2,
+		MaxRetries:      &zeroRetries,
+		WithTestWriter:  &noTW,
+		WithSpecAuditor: &noSA,
+		Files:           starterFiles,
+		VerifyCmd:       "go test ./...",
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm parent: %v", err)
+	}
+	drainStream(parent.GetId())
+
+	parentFinal, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: parent.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm parent: %v", err)
+	}
+	if parentFinal.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+		t.Fatalf("expected parent FAILED with partial progress, got %v", parentFinal.GetState())
+	}
+	parentDiffResp, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: parent.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff parent: %v", err)
+	}
+	if !strings.Contains(parentDiffResp.GetDiff(), "a + b") || strings.Contains(parentDiffResp.GetDiff(), "a * b") {
+		t.Fatalf("expected parent diff to contain only add.go fix, got:\n%s", parentDiffResp.GetDiff())
+	}
+
+	// Continue from the failed parent with follow-up prompt and overrides.
+	child, err := cl.ContinueSwarm(ctx, &v1alpha1.ContinueSwarmRequest{
+		ParentSwarmId:     parent.GetId(),
+		Id:                "swarm-child-1",
+		Prompt:            "Fix Mul in mul.go so all tests pass.",
+		Mode:              "single",
+		ModelAuditor:      "gemini-4-neon",
+		EscalationModel:   "agy/gemini-3.1-pro-low",
+		EscalationAgent:   "agy",
+		BudgetUsd:         1.50,
+		WallBudgetSeconds: 180,
+	})
+	if err != nil {
+		t.Fatalf("ContinueSwarm child: %v", err)
+	}
+	if child.GetParentSwarmId() != parent.GetId() {
+		t.Fatalf("child ParentSwarmId = %q, want %q", child.GetParentSwarmId(), parent.GetId())
+	}
+	drainStream(child.GetId())
+
+	childFinal, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: child.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm child: %v", err)
+	}
+	if childFinal.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("child state = %v (err=%q), want SUCCEEDED", childFinal.GetState(), childFinal.GetError())
+	}
+	if childFinal.GetParentSwarmId() != parent.GetId() {
+		t.Fatalf("persisted child ParentSwarmId = %q, want %q", childFinal.GetParentSwarmId(), parent.GetId())
+	}
+	if childFinal.GetBudgetUsd() != 1.50 || childFinal.GetWallBudgetSeconds() != 180 {
+		t.Fatalf("expected child budget overrides (1.50 / 180s), got %.2f / %ds", childFinal.GetBudgetUsd(), childFinal.GetWallBudgetSeconds())
+	}
+
+	mu.Lock()
+	gotChildAdd := childSawAdd
+	gotChildPrompt := childPrompt
+	gotChildReq := capturedReqs["swarm-child-1"]
+	mu.Unlock()
+
+	if !strings.Contains(gotChildAdd, "return a + b") {
+		t.Fatalf("child worktree did not start with parent's applied add.go diff; got:\n%s", gotChildAdd)
+	}
+	for _, wantSub := range []string{
+		"swarm-parent-1",
+		"add.go fixed; mul.go still uses + instead of *",
+		"Fix Mul in mul.go so all tests pass.",
+	} {
+		if !strings.Contains(gotChildPrompt, wantSub) {
+			t.Fatalf("child prompt missing %q:\n%s", wantSub, gotChildPrompt)
+		}
+	}
+	if gotChildReq.GetModelAuditor() != "gemini-4-neon" || gotChildReq.GetEscalationModel() != "agy/gemini-3.1-pro-low" || gotChildReq.GetEscalationAgent() != "agy" {
+		t.Fatalf("child overrides not propagated: %+v", gotChildReq)
+	}
+
+	// Verify child diff is cumulative (orig -> child) covering BOTH add.go and mul.go.
+	childDiffResp, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: child.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff child: %v", err)
+	}
+	if !strings.Contains(childDiffResp.GetDiff(), "return a + b") || !strings.Contains(childDiffResp.GetDiff(), "return a * b") {
+		t.Fatalf("expected cumulative diff (orig -> child) touching both add.go and mul.go, got:\n%s", childDiffResp.GetDiff())
+	}
+
+	// Apply cumulative diff to a clean copy of the ORIGINAL starter files and verify `go test ./...`.
+	verifyDir := t.TempDir()
+	if err := materializeFiles(verifyDir, starterFiles); err != nil {
+		t.Fatalf("materialize verifyDir: %v", err)
+	}
+	applyCmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
+	applyCmd.Dir = verifyDir
+	applyCmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+filepath.Dir(verifyDir))
+	applyCmd.Stdin = strings.NewReader(childDiffResp.GetDiff())
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("apply cumulative diff onto orig failed: %v\n%s", err, string(out))
+	}
+	testCmd := exec.CommandContext(ctx, "go", "test", "./...")
+	testCmd.Dir = verifyDir
+	if out, err := testCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test after applying cumulative diff failed: %v\n%s", err, string(out))
+	}
+
+	// Verify parent audit trail remained completely untouched.
+	parentCheck, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: parent.GetId()})
+	if err != nil || parentCheck.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+		t.Fatalf("parent state mutated: %v %v", parentCheck, err)
+	}
+	parentDiffAfter, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: parent.GetId()})
+	if err != nil || parentDiffAfter.GetDiff() != parentDiffResp.GetDiff() {
+		t.Fatalf("parent diff mutated after continuation")
+	}
+
+	// Verify multi-hop continuation (parent -> child -> grandchild) remains cumulative from orig.
+	grand, err := cl.ContinueSwarm(ctx, &v1alpha1.ContinueSwarmRequest{
+		ParentSwarmId: child.GetId(),
+		Id:            "swarm-grandchild-1",
+		Prompt:        "Add doc comment on Mul.",
+		Mode:          "single",
+	})
+	if err != nil {
+		t.Fatalf("ContinueSwarm grandchild: %v", err)
+	}
+	drainStream(grand.GetId())
+
+	mu.Lock()
+	gotGrandMul := grandSawMul
+	mu.Unlock()
+	if !strings.Contains(gotGrandMul, "return a * b") {
+		t.Fatalf("grandchild worktree missing child's mul.go fix: %s", gotGrandMul)
+	}
+	grandDiff, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: grand.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff grandchild: %v", err)
+	}
+	if !strings.Contains(grandDiff.GetDiff(), "return a + b") || !strings.Contains(grandDiff.GetDiff(), "Mul multiplies two integers") {
+		t.Fatalf("expected grandchild cumulative diff (orig -> grandchild), got:\n%s", grandDiff.GetDiff())
+	}
+}
+
+func TestContinueSwarmRejectsRunningAndMissingParent(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	t.Cleanup(func() { closeOnce.Do(func() { close(release) }) })
+
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, swarmID string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				if swarmID == "swarm-running-parent" {
+					select {
+					case <-started:
+					default:
+						close(started)
+					}
+					select {
+					case <-ctx.Done():
+						return orchestrator.WorkerResult{Error: ctx.Err().Error()}, ctx.Err()
+					case <-release:
+					}
+				}
+				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+				_ = os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644)
+				return orchestrator.WorkerResult{Summary: "fixed", Tokens: 100}, nil
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Missing parent returns NotFound.
+	_, err := cl.ContinueSwarm(ctx, &v1alpha1.ContinueSwarmRequest{
+		ParentSwarmId: "does-not-exist",
+	})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("missing parent code = %v (%v), want NotFound", status.Code(err), err)
+	}
+
+	noTW := false
+	noSA := false
+	_, err = cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-running-parent",
+		Prompt:          "Fix Add",
+		Mode:            "single",
+		WithTestWriter:  &noTW,
+		WithSpecAuditor: &noSA,
+		Files:           sampleGoFiles(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for running parent worker")
+	}
+
+	// Actively running parent must be rejected with FailedPrecondition.
+	_, err = cl.ContinueSwarm(ctx, &v1alpha1.ContinueSwarmRequest{
+		ParentSwarmId: "swarm-running-parent",
+		Prompt:        "try too early",
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("running parent code = %v (%v), want FailedPrecondition", status.Code(err), err)
+	}
+
+	// Cancel parent -> now continuation MUST be accepted and succeed.
+	cancelled, err := cl.CancelSwarm(ctx, &v1alpha1.CancelSwarmRequest{Id: "swarm-running-parent"})
+	if err != nil {
+		t.Fatalf("CancelSwarm: %v", err)
+	}
+	if cancelled.GetState() != v1alpha1.SwarmState_SWARM_STATE_CANCELLED {
+		t.Fatalf("expected CANCELLED parent, got %v", cancelled.GetState())
+	}
+
+	cont, err := cl.ContinueSwarm(ctx, &v1alpha1.ContinueSwarmRequest{
+		ParentSwarmId: "swarm-running-parent",
+		Id:            "swarm-from-cancelled",
+		Prompt:        "Resume after cancel and finish Add.",
+	})
+	if err != nil {
+		t.Fatalf("ContinueSwarm after cancel: %v", err)
+	}
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: cont.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	for {
+		if _, err := st.Recv(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+	}
+	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: cont.GetId()})
+	if err != nil || got.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("expected SUCCEEDED continuation from cancelled parent, got %+v err=%v", got, err)
+	}
+}
+
+func TestSwarmServiceSmartMode(t *testing.T) {
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
+					return orchestrator.WorkerResult{}, err
+				}
+				return orchestrator.WorkerResult{Summary: "fixed Add", Tokens: 120}, nil
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:         "swarm-smart-fast",
+		Prompt:     "Fix Add in calc.go.",
+		Mode:       "smart",
+		PreferFast: true,
+		Files:      sampleGoFiles(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm smart: %v", err)
+	}
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	for {
+		if _, err := st.Recv(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+	}
+	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm: %v", err)
+	}
+	if got.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("smart swarm failed: %+v", got)
+	}
+	if got.GetResolvedStrategy() != "single" {
+		t.Fatalf("ResolvedStrategy = %q, want single", got.GetResolvedStrategy())
+	}
+}

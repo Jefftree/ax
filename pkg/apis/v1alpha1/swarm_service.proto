@@ -48,6 +48,11 @@ service SwarmService {
   // Returns a swarm's coordination board entries and active file-scope claims,
   // including post-mortem board history after completion.
   rpc GetSwarmBoard(GetSwarmBoardRequest) returns (GetSwarmBoardResponse);
+
+  // Continues a completed, failed, or cancelled swarm by launching a child
+  // swarm seeded from the parent's starter files, persisted diff, and board
+  // findings.
+  rpc ContinueSwarm(ContinueSwarmRequest) returns (Swarm);
 }
 
 // SwarmState is the lifecycle state of a server-managed swarm.
@@ -68,7 +73,7 @@ message Swarm {
   string atespace = 2;
   // Current lifecycle state.
   SwarmState state = 3;
-  // Requested execution mode (auto, collab, speculative, tournament, single).
+  // Requested execution mode (auto, smart, collab, speculative, tournament, single).
   string mode = 4;
   // Concrete strategy chosen by the orchestrator.
   string resolved_strategy = 5;
@@ -119,6 +124,8 @@ message Swarm {
   string git_ref = 34;
   // Optional repository subdirectory targeted inside git_repo.
   string git_subdir = 35;
+  // Optional ID of the parent swarm this swarm was continued from.
+  string parent_swarm_id = 36;
 }
 
 // SwarmEvent is a single ordered progress or lifecycle event for a swarm.
@@ -147,7 +154,7 @@ message CreateSwarmRequest {
   string id = 2;
   // Task prompt for the swarm. Required.
   string prompt = 3;
-  // Execution mode: auto, collab, speculative, tournament, or single.
+  // Execution mode: auto, smart, collab, speculative, tournament, or single.
   // Defaults to "auto".
   string mode = 4;
   // Parallel worker count. 0 uses mode defaults (2 for tournament, 3 otherwise).
@@ -246,6 +253,50 @@ message CreateSwarmRequest {
   // Phase 1 on the first clean 100%-passing builder (>= 6 oracle tests,
   // 0 API drift, 0 data races). Defaults to true in tournament mode when unset.
   optional bool with_live_oracle_stream = 49;
+  // When mode is "smart", route small single-package tasks to single mode
+  // instead of lightweight tournament.
+  bool prefer_fast = 50;
+  // When mode is "smart", route repos with 3+ decoupled sibling Go packages
+  // sharing an interface contract to package-scoped collab mode (defaults to
+  // true when unset).
+  optional bool multipkg_collab = 51;
+}
+
+message ContinueSwarmRequest {
+  // Atespace of the parent and child swarms. Defaults to "default".
+  string atespace = 1;
+  // ID of the terminal parent swarm to continue from. Required.
+  string parent_swarm_id = 2;
+  // Optional client-chosen ID for the new child swarm. Empty generates a UUID.
+  string id = 3;
+  // Optional follow-up guidance appended to the parent task context
+  // (e.g. "Fix remaining failing tests...").
+  string prompt = 4;
+  // Optional execution mode override (auto, smart, collab, speculative, tournament, single).
+  // Empty inherits the parent's mode.
+  string mode = 5;
+  // Optional parallel worker count override (0 inherits parent or mode default).
+  int32 workers = 6;
+  // Optional default model override.
+  string model = 7;
+  // Optional adversarial spec auditor model override.
+  string model_auditor = 8;
+  // Optional heavyweight escalation model override (also accepts "<agent>/<model>").
+  string escalation_model = 9;
+  // Optional escalation agent harness override (fast, agy, claude, codex).
+  string escalation_agent = 10;
+  // Optional hard cumulative token budget override (0 inherits parent).
+  int64 budget_tokens = 11;
+  // Optional hard cumulative USD cost cap override (0 inherits parent).
+  double budget_usd = 12;
+  // Optional wall-clock budget override in seconds (0 inherits parent).
+  int32 wall_budget_seconds = 13;
+  // Optional hard wall-clock timeout override in seconds (0 uses wall_budget_seconds or parent).
+  int32 timeout_seconds = 14;
+  // Optional multi-round synthesis count override (0 inherits parent).
+  int32 rounds = 15;
+  // Optional verification command override (empty inherits parent).
+  string verify_cmd = 16;
 }
 
 message GetSwarmRequest {

@@ -59,6 +59,8 @@ type SwarmStore interface {
 	UpdateSwarm(ctx context.Context, swarm *v1alpha1.Swarm, diff *string) error
 	GetSwarm(ctx context.Context, atespace, id string) (*SwarmRecord, error)
 	ListSwarms(ctx context.Context, atespace string, state v1alpha1.SwarmState, limit, offset int) ([]*v1alpha1.Swarm, error)
+	SaveSwarmRequest(ctx context.Context, atespace, id string, req *v1alpha1.CreateSwarmRequest) error
+	GetSwarmRequest(ctx context.Context, atespace, id string) (*v1alpha1.CreateSwarmRequest, error)
 	AppendEvent(ctx context.Context, atespace, swarmID string, ev *v1alpha1.SwarmEvent) (*v1alpha1.SwarmEvent, error)
 	ListEvents(ctx context.Context, atespace, swarmID string, sinceSeq int64) ([]*v1alpha1.SwarmEvent, error)
 	SaveBoard(ctx context.Context, atespace, swarmID string, entries []board.Entry, claims []board.Claim) error
@@ -80,6 +82,7 @@ func defaultAtespace(atespace string) string {
 type memSwarmEntry struct {
 	swarm        *v1alpha1.Swarm
 	diff         string
+	req          *v1alpha1.CreateSwarmRequest
 	createdAt    time.Time
 	events       []*v1alpha1.SwarmEvent
 	boardEntries []board.Entry
@@ -209,6 +212,38 @@ func (s *MemorySwarmStore) ListSwarms(_ context.Context, atespace string, state 
 	}
 	s.mu.RUnlock()
 	return out, nil
+}
+
+func (s *MemorySwarmStore) SaveSwarmRequest(_ context.Context, atespace, id string, req *v1alpha1.CreateSwarmRequest) error {
+	key := swarmKey{atespace: defaultAtespace(atespace), id: id}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return fmt.Errorf("%w: %s/%s", ErrNotFound, key.atespace, key.id)
+	}
+	if req == nil {
+		entry.req = nil
+		return nil
+	}
+	entry.req = proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
+	return nil
+}
+
+func (s *MemorySwarmStore) GetSwarmRequest(_ context.Context, atespace, id string) (*v1alpha1.CreateSwarmRequest, error) {
+	key := swarmKey{atespace: defaultAtespace(atespace), id: id}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s/%s", ErrNotFound, key.atespace, key.id)
+	}
+	if entry.req == nil {
+		return nil, nil
+	}
+	return proto.Clone(entry.req).(*v1alpha1.CreateSwarmRequest), nil
 }
 
 func (s *MemorySwarmStore) AppendEvent(_ context.Context, atespace, swarmID string, ev *v1alpha1.SwarmEvent) (*v1alpha1.SwarmEvent, error) {
@@ -495,6 +530,54 @@ func (s *PostgresSwarmStore) ListSwarms(ctx context.Context, atespace string, st
 		return nil, fmt.Errorf("iterating swarm rows: %w", err)
 	}
 	return out, nil
+}
+
+func (s *PostgresSwarmStore) SaveSwarmRequest(ctx context.Context, atespace, id string, req *v1alpha1.CreateSwarmRequest) error {
+	space := defaultAtespace(atespace)
+	var data []byte
+	if req != nil {
+		var err error
+		data, err = swarmMarshalOpts.Marshal(req)
+		if err != nil {
+			return fmt.Errorf("marshaling swarm request: %w", err)
+		}
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE swarms
+		SET request_data = $3
+		WHERE atespace = $1 AND id = $2
+	`, space, id, data)
+	if err != nil {
+		return fmt.Errorf("saving swarm request %s/%s: %w", space, id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: %s/%s", ErrNotFound, space, id)
+	}
+	return nil
+}
+
+func (s *PostgresSwarmStore) GetSwarmRequest(ctx context.Context, atespace, id string) (*v1alpha1.CreateSwarmRequest, error) {
+	space := defaultAtespace(atespace)
+	var data []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT request_data
+		FROM swarms
+		WHERE atespace = $1 AND id = $2
+	`, space, id).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %s/%s", ErrNotFound, space, id)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("getting swarm request %s/%s: %w", space, id, err)
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	req := &v1alpha1.CreateSwarmRequest{}
+	if err := swarmUnmarshalOpts.Unmarshal(data, req); err != nil {
+		return nil, fmt.Errorf("unmarshaling swarm request %s/%s: %w", space, id, err)
+	}
+	return req, nil
 }
 
 func (s *PostgresSwarmStore) AppendEvent(ctx context.Context, atespace, swarmID string, ev *v1alpha1.SwarmEvent) (*v1alpha1.SwarmEvent, error) {
