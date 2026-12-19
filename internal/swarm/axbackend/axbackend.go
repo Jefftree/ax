@@ -47,6 +47,8 @@ const (
 	defaultReconnectBaseDelay = 200 * time.Millisecond
 	maxReconnectDelay         = 5 * time.Second
 	defaultSessionTTLSeconds  = 600
+	maxWorkerStderrBytes      = 16 * 1024
+	coordinatorFastMaxTurns   = 3
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
@@ -71,8 +73,11 @@ type Config struct {
 	ModelWorker        string
 	Temperature        *float64
 	ThinkingBudget     *int
+	ThinkingLevel      string
+	RequestTimeout     time.Duration
 	FastAgentBin       string
 	FastPreflight      string
+	Log                io.Writer
 	Image              string
 	WorkspaceName      string
 	UseFork            bool
@@ -99,6 +104,8 @@ type AXBackend struct {
 	wsCache      map[string]string         // content hash -> workspace name
 	baseSessions map[string]string         // workspace name -> warm base session ID
 	sessions     map[string]*workerSession // workerID -> active session state
+
+	logMu sync.Mutex
 }
 
 // New constructs an AXBackend with defaults applied.
@@ -480,12 +487,26 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	if temp != nil {
 		args = append(args, "--temp", strconv.FormatFloat(*temp, 'f', -1, 64))
 	}
-	tb := task.ThinkingBudget
-	if tb == nil {
-		tb = b.cfg.ThinkingBudget
+	tl := strings.TrimSpace(task.ThinkingLevel)
+	if tl == "" {
+		tl = strings.TrimSpace(b.cfg.ThinkingLevel)
 	}
-	if tb != nil {
-		args = append(args, "--thinking-budget", strconv.Itoa(*tb))
+	if tl != "" {
+		args = append(args, "--thinking-level", tl)
+	} else {
+		tb := task.ThinkingBudget
+		if tb == nil {
+			tb = b.cfg.ThinkingBudget
+		}
+		if tb != nil {
+			args = append(args, "--thinking-budget", strconv.Itoa(*tb))
+		}
+	}
+	if b.cfg.RequestTimeout > 0 {
+		args = append(args, "--req-timeout", b.cfg.RequestTimeout.String())
+	}
+	if task.Role == "coordinator" {
+		args = append(args, "--max-turns", strconv.Itoa(coordinatorFastMaxTurns))
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		rem := time.Until(deadline) - 15*time.Second
@@ -518,6 +539,7 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	if err != nil {
 		return "", tokenUsage{}, err
 	}
+	b.forwardWorkerStderr(task.WorkerID, resp.GetStderr())
 
 	var parsed struct {
 		Summary       string `json:"summary"`
@@ -552,6 +574,38 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		return parsed.Summary, usage, errors.New(parsed.Error)
 	}
 	return parsed.Summary, usage, nil
+}
+
+func (b *AXBackend) forwardWorkerStderr(workerID string, stderr []byte) {
+	if len(stderr) == 0 {
+		return
+	}
+	w := b.cfg.Log
+	if w == nil {
+		w = os.Stderr
+	}
+	truncated := 0
+	data := stderr
+	if len(data) > maxWorkerStderrBytes {
+		truncated = len(data) - maxWorkerStderrBytes
+		data = data[truncated:]
+	}
+	text := strings.TrimRight(string(data), "\r\n")
+	if text == "" {
+		return
+	}
+	b.logMu.Lock()
+	defer b.logMu.Unlock()
+	if truncated > 0 {
+		_, _ = fmt.Fprintf(w, "[%s] ... (%d stderr bytes truncated)\n", workerID, truncated)
+	}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "[%s] %s\n", workerID, line)
+	}
 }
 
 func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]string) *v1alpha1.CreateSessionRequest {

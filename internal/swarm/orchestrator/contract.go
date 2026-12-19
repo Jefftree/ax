@@ -86,6 +86,7 @@ func (o *Orchestrator) planContractFirst(
 		Model:          o.cfg.ModelCoordinator,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
+		ThinkingLevel:  o.cfg.ThinkingLevel,
 	})
 	budget.AddResult(wres)
 	if err != nil {
@@ -138,7 +139,7 @@ func buildCoordinatorPrompt(rootPrompt string, files []string, starterSection st
 	sb.WriteString(`{"shared_types": "<go code or '// path.go' followed by go code>", "tasks": [{"id": "w1", "files": ["wal.go"], "contract": "exact exported signatures and behavior", "depends_on": []}]}`)
 	sb.WriteString("\n\nRules:\n")
 	fmt.Fprintf(&sb, "- Produce at most %d tasks with disjoint file ownership.\n", maxWorkers)
-	sb.WriteString("- Put shared structs, interfaces, sentinel errors, and constants in \"shared_types\" as valid Go (with a package declaration) so all workers compile against identical types.\n")
+	sb.WriteString("- Put NEW shared structs, interfaces, sentinel errors, and constants in \"shared_types\" as valid Go (with a package declaration) ONLY when needed beyond the starter files; otherwise leave \"shared_types\" empty (\"\").\n")
 	sb.WriteString("- Do NOT redeclare types or functions that already exist in starter files.\n")
 	sb.WriteString("- Use \"depends_on\" only when a task genuinely depends on an earlier task (no cycles).\n")
 	sb.WriteString("- Keep every contract concise and exact (exported signatures and invariants).\n")

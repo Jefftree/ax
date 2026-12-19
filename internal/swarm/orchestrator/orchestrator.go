@@ -53,11 +53,14 @@ const (
 	StrategyAuto        Strategy = "auto"
 	StrategyCollab      Strategy = "collab"
 	StrategySpeculative Strategy = "speculative"
+	StrategySingle      Strategy = "single"
 )
 
 // InPlaceEditRule instructs workers to modify existing root files rather than
 // creating nested Go modules or duplicate packages.
 const InPlaceEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing."
+
+const parallelWaveEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Sibling files are being implemented in parallel; do NOT edit files outside your assigned scope or run full-repo tests before the wave merges."
 
 var (
 	goTestRaceFlagRe = regexp.MustCompile("(?i)`?go\\s+test[^`\\n]*-race[^`\\n]*`?")
@@ -83,8 +86,22 @@ func SelectStrategy(prompt string, requested Strategy) Strategy {
 // when the prompt explicitly asks to fix existing bugs/races/deadlocks/leaks or
 // optimize existing code, and (for Go repos) non-stub starter .go files exist.
 func SelectStrategyForRepo(prompt, repoDir string, requested Strategy) Strategy {
-	if requested == StrategyCollab || requested == StrategySpeculative {
+	return SelectStrategyWithThreshold(prompt, repoDir, requested, 0)
+}
+
+// SelectStrategyWithThreshold extends SelectStrategyForRepo with an optional
+// complexity gate: when requested is StrategyAuto, autoSingleThreshold > 0, and
+// repoDir has 1..6 non-test starter .go files totaling at most
+// autoSingleThreshold bytes, it routes directly to StrategySingle.
+func SelectStrategyWithThreshold(prompt, repoDir string, requested Strategy, autoSingleThreshold int) Strategy {
+	if requested == StrategySingle || requested == StrategyCollab || requested == StrategySpeculative {
 		return requested
+	}
+	if autoSingleThreshold > 0 && repoDir != "" {
+		goFiles, totalBytes := StarterCodeStats(repoDir)
+		if goFiles > 0 && goFiles <= 6 && totalBytes <= autoSingleThreshold {
+			return StrategySingle
+		}
 	}
 	if !promptWantsSpeculative(prompt) {
 		return StrategyCollab
@@ -93,6 +110,38 @@ func SelectStrategyForRepo(prompt, repoDir string, requested Strategy) Strategy 
 		return StrategyCollab
 	}
 	return StrategySpeculative
+}
+
+// StarterCodeStats returns the count and combined byte size of non-hidden,
+// non-test starter .go files under repoDir (excluding verify/ and vendor/).
+func StarterCodeStats(repoDir string) (goFiles, totalBytes int) {
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", ".ax", ".uniharness", "verify", "vendor":
+				return filepath.SkipDir
+			}
+			if p != repoDir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		goFiles++
+		totalBytes += int(info.Size())
+		return nil
+	})
+	return goFiles, totalBytes
 }
 
 func promptWantsSpeculative(prompt string) bool {
@@ -181,6 +230,7 @@ type WorkerTask struct {
 	Model          string
 	Temperature    *float64
 	ThinkingBudget *int
+	ThinkingLevel  string
 }
 
 // WorkerResult summarizes the outcome of a single RunWorker invocation.
@@ -253,6 +303,9 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	if task.ThinkingBudget != nil {
 		cmd.Env = append(cmd.Env, "AX_SWARM_THINKING_BUDGET="+strconv.Itoa(*task.ThinkingBudget))
 	}
+	if strings.TrimSpace(task.ThinkingLevel) != "" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_THINKING_LEVEL="+strings.TrimSpace(task.ThinkingLevel))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -281,28 +334,32 @@ type SubtaskSpec struct {
 
 // Config configures an Orchestrator run.
 type Config struct {
-	RepoDir          string
-	Prompt           string
-	Strategy         Strategy
-	Workers          int
-	MaxRetries       int
-	FastCheck        []string
-	VerifyCmd        []string
-	VerifyTimeout    time.Duration
-	MaxTokens        int64
-	MaxWallClock     time.Duration
-	StallTimeout     time.Duration
-	StallMaxRepeats  int
-	ClaimTTL         time.Duration
-	ContractFirst    *bool
-	ModelCoordinator string
-	ModelWorker      string
-	Temperature      *float64
-	ThinkingBudget   *int
-	Board            board.Store
-	Backend          WorkerBackend
-	Subtasks         []SubtaskSpec
-	Env              []string
+	RepoDir             string
+	Prompt              string
+	Strategy            Strategy
+	Workers             int
+	MaxRetries          int
+	FastCheck           []string
+	VerifyCmd           []string
+	VerifyTimeout       time.Duration
+	MaxTokens           int64
+	MaxWallClock        time.Duration
+	StallTimeout        time.Duration
+	StallMaxRepeats     int
+	ClaimTTL            time.Duration
+	ContractFirst       *bool
+	StopOnFirstPass     *bool
+	Rounds              int
+	AutoSingleThreshold int
+	ModelCoordinator    string
+	ModelWorker         string
+	Temperature         *float64
+	ThinkingBudget      *int
+	ThinkingLevel       string
+	Board               board.Store
+	Backend             WorkerBackend
+	Subtasks            []SubtaskSpec
+	Env                 []string
 }
 
 // RunResult summarizes a completed swarm run.
@@ -355,7 +412,7 @@ func New(cfg Config) (*Orchestrator, error) {
 // Run executes the configured swarm strategy and returns the final RunResult.
 func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	start := time.Now()
-	strat := SelectStrategyForRepo(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy)
+	strat := SelectStrategyWithThreshold(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy, o.cfg.AutoSingleThreshold)
 	res := RunResult{Strategy: strat}
 
 	if o.cfg.MaxWallClock > 0 {
@@ -418,10 +475,13 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	}()
 	boardURL := "http://" + ln.Addr().String()
 
-	if strat == StrategySpeculative {
+	switch strat {
+	case StrategySpeculative:
 		o.runSpeculative(ctx, b, g, budget, stall, boardURL, token, &res)
-	} else {
-		o.runCollab(ctx, b, g, budget, stall, boardURL, token, &res)
+	case StrategySingle:
+		o.runCollab(ctx, b, g, budget, stall, boardURL, token, &res, true)
+	default:
+		o.runCollab(ctx, b, g, budget, stall, boardURL, token, &res, false)
 	}
 
 	res.BaseSHA = g.BaseSHA()
@@ -440,9 +500,12 @@ func (o *Orchestrator) runCollab(
 	stall *StallDetector,
 	boardURL, token string,
 	res *RunResult,
+	singleOnly bool,
 ) {
 	subtasks := o.cfg.Subtasks
-	if len(subtasks) == 0 && o.useContractFirst() {
+	if singleOnly {
+		subtasks = []SubtaskSpec{{WorkerID: "single-1", Prompt: o.cfg.Prompt}}
+	} else if len(subtasks) == 0 && o.useContractFirst() {
 		subtasks = o.planContractFirst(ctx, b, g, budget, boardURL, token)
 	}
 	if len(subtasks) == 0 {
@@ -535,7 +598,7 @@ func (o *Orchestrator) runCollab(
 					task := WorkerTask{
 						WorkerID:       spec.WorkerID,
 						Role:           "worker",
-						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback),
+						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback, deferVerify),
 						WorkDir:        wt,
 						BaseSHA:        baseSHA,
 						BasePatch:      basePatch,
@@ -547,6 +610,7 @@ func (o *Orchestrator) runCollab(
 						Model:          o.cfg.ModelWorker,
 						Temperature:    o.cfg.Temperature,
 						ThinkingBudget: o.cfg.ThinkingBudget,
+						ThinkingLevel:  o.cfg.ThinkingLevel,
 					}
 					wres, err := o.cfg.Backend.RunWorker(ctx, task)
 					budget.AddResult(wres)
@@ -636,6 +700,15 @@ func (o *Orchestrator) runCollab(
 	res.Error = summarizeWorkerErrors(ctx, budget, workerErr)
 }
 
+type specAttempt struct {
+	worker string
+	patch  string
+	score  float64
+	passed bool
+	output string
+	errMsg string
+}
+
 func (o *Orchestrator) runSpeculative(
 	ctx context.Context,
 	b board.Store,
@@ -646,10 +719,21 @@ func (o *Orchestrator) runSpeculative(
 	res *RunResult,
 ) {
 	var (
-		wg       sync.WaitGroup
-		accepted atomic.Int64
-		rejected atomic.Int64
+		wg         sync.WaitGroup
+		accepted   atomic.Int64
+		rejected   atomic.Int64
+		attemptsMu sync.Mutex
+		attempts   []specAttempt
 	)
+	recordAttempt := func(a specAttempt) {
+		attemptsMu.Lock()
+		attempts = append(attempts, a)
+		attemptsMu.Unlock()
+	}
+
+	stopOnFirst := o.cfg.StopOnFirstPass == nil || *o.cfg.StopOnFirstPass
+	roundCtx, cancelRound := context.WithCancel(ctx)
+	defer cancelRound()
 
 	origSHA := g.OrigBaseSHA()
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
@@ -659,18 +743,20 @@ func (o *Orchestrator) runSpeculative(
 		wg.Add(1)
 		go func(id, hint string) {
 			defer wg.Done()
-			if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
+			if exceeded, _ := budget.Exceeded(); exceeded || roundCtx.Err() != nil {
 				return
 			}
-			wt, err := createWorktree(ctx, o.cfg.RepoDir, origSHA)
+			wt, err := createWorktree(roundCtx, o.cfg.RepoDir, origSHA)
 			if err != nil {
-				stall.RecordError(id, err.Error())
+				if roundCtx.Err() == nil {
+					stall.RecordError(id, err.Error())
+				}
 				return
 			}
 			defer removeWorktree(o.cfg.RepoDir, wt)
 
 			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, hint)
-			wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
 				Prompt:         prompt,
@@ -681,12 +767,17 @@ func (o *Orchestrator) runSpeculative(
 				Model:          o.cfg.ModelWorker,
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
+				ThinkingLevel:  o.cfg.ThinkingLevel,
 			})
 			budget.AddResult(wres)
 			if err != nil {
+				if roundCtx.Err() != nil && ctx.Err() == nil {
+					// Cancelled early because a sibling already passed with Score >= 1.0.
+					return
+				}
 				rejected.Add(1)
 				stall.RecordError(id, err.Error())
-				_, _ = b.Post(ctx, board.Entry{
+				_, _ = b.Post(roundCtx, board.Entry{
 					Kind: board.KindFinding,
 					From: id,
 					To:   "@all",
@@ -697,35 +788,136 @@ func (o *Orchestrator) runSpeculative(
 			if wres.Submitted {
 				accepted.Add(1)
 				stall.RecordProgress(id)
+				if stopOnFirst {
+					if best := g.Best(); best != nil && best.Score >= 1.0 {
+						cancelRound()
+					}
+				}
+				return
+			}
+			if roundCtx.Err() != nil {
 				return
 			}
 			patch := wres.Patch
 			if patch == "" {
 				var perr error
-				patch, perr = gate.CaptureDiff(ctx, wt)
+				patch, perr = gate.CaptureDiff(roundCtx, wt)
 				if perr != nil {
 					return
 				}
 			}
-			if strings.TrimSpace(patch) == "" {
+			if strings.TrimSpace(patch) == "" || roundCtx.Err() != nil {
 				return
 			}
-			gres := g.Submit(ctx, gate.Submission{
+			gres := g.Submit(roundCtx, gate.Submission{
 				Worker:  id,
 				BaseSHA: origSHA,
 				Patch:   patch,
 				Summary: wres.Summary,
 			})
+			recordAttempt(specAttempt{
+				worker: id,
+				patch:  patch,
+				score:  gres.Score,
+				passed: gres.Accepted,
+				output: gres.Output,
+				errMsg: gres.Error,
+			})
 			if gres.Accepted {
 				accepted.Add(1)
 				stall.RecordProgress(id)
+				if stopOnFirst && gres.Score >= 1.0 {
+					cancelRound()
+				}
 			} else {
-				rejected.Add(1)
-				stall.RecordError(id, gres.Error)
+				if roundCtx.Err() == nil {
+					rejected.Add(1)
+					stall.RecordError(id, gres.Error)
+				}
 			}
 		}(workerID, angle)
 	}
 	wg.Wait()
+	cancelRound()
+
+	rounds := max(1, o.cfg.Rounds)
+	for round := 2; round <= rounds; round++ {
+		if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
+			break
+		}
+		if best := g.Best(); best != nil && best.Score >= 1.0 {
+			break
+		}
+		top := topSpecAttempts(attempts, 2)
+		if len(top) == 0 {
+			break
+		}
+		synthID := fmt.Sprintf("spec-synth-r%d", round)
+		wt, err := createWorktree(ctx, o.cfg.RepoDir, origSHA)
+		if err != nil {
+			break
+		}
+		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top)
+		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+			WorkerID:       synthID,
+			Role:           "speculative",
+			Prompt:         synthPrompt,
+			WorkDir:        wt,
+			BaseSHA:        origSHA,
+			BoardURL:       boardURL,
+			Token:          token,
+			Model:          o.cfg.ModelWorker,
+			Temperature:    o.cfg.Temperature,
+			ThinkingBudget: o.cfg.ThinkingBudget,
+			ThinkingLevel:  o.cfg.ThinkingLevel,
+		})
+		budget.AddResult(wres)
+		var patch string
+		if err == nil && !wres.Submitted {
+			patch = wres.Patch
+			if patch == "" {
+				patch, _ = gate.CaptureDiff(ctx, wt)
+			}
+		}
+		removeWorktree(o.cfg.RepoDir, wt)
+		if err != nil {
+			rejected.Add(1)
+			stall.RecordError(synthID, err.Error())
+			continue
+		}
+		if wres.Submitted {
+			accepted.Add(1)
+			stall.RecordProgress(synthID)
+			continue
+		}
+		if strings.TrimSpace(patch) == "" {
+			continue
+		}
+		gres := g.Submit(ctx, gate.Submission{
+			Worker:  synthID,
+			BaseSHA: origSHA,
+			Patch:   patch,
+			Summary: wres.Summary,
+		})
+		recordAttempt(specAttempt{
+			worker: synthID,
+			patch:  patch,
+			score:  gres.Score,
+			passed: gres.Accepted,
+			output: gres.Output,
+			errMsg: gres.Error,
+		})
+		if gres.Accepted {
+			accepted.Add(1)
+			stall.RecordProgress(synthID)
+			if gres.Score >= 1.0 {
+				break
+			}
+		} else {
+			rejected.Add(1)
+			stall.RecordError(synthID, gres.Error)
+		}
+	}
 
 	res.Rejected = int(rejected.Load())
 	if best, err := g.ApplyBest(ctx); err == nil {
@@ -738,19 +930,73 @@ func (o *Orchestrator) runSpeculative(
 	}
 }
 
-func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback string) string {
+func topSpecAttempts(attempts []specAttempt, k int) []specAttempt {
+	var valid []specAttempt
+	for _, a := range attempts {
+		if strings.TrimSpace(a.patch) != "" {
+			valid = append(valid, a)
+		}
+	}
+	sort.SliceStable(valid, func(i, j int) bool {
+		if valid[i].passed != valid[j].passed {
+			return valid[i].passed
+		}
+		if valid[i].score != valid[j].score {
+			return valid[i].score > valid[j].score
+		}
+		return len(valid[i].output)+len(valid[i].errMsg) < len(valid[j].output)+len(valid[j].errMsg)
+	})
+	if len(valid) > k {
+		valid = valid[:k]
+	}
+	return valid
+}
+
+func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt) string {
+	var sb strings.Builder
+	sb.WriteString(rootPrompt)
+	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", starterSection)
+	}
+	fmt.Fprintf(&sb, "\nRound %d synthesis: previous attempts did not reach SCORE >= 1.0. ", round)
+	sb.WriteString("Combine the best parts of the top attempts below and fix all remaining verifier errors.\n")
+	for i, a := range top {
+		status := "FAIL"
+		if a.passed {
+			status = "PASS"
+		}
+		fmt.Fprintf(&sb, "\n### Attempt %d (%s, %s, score=%.4f)\n", i+1, a.worker, status, a.score)
+		sb.WriteString("Diff:\n```diff\n")
+		sb.WriteString(truncateError(a.patch, 12*1024))
+		sb.WriteString("\n```\n")
+		feedback := strings.TrimSpace(a.errMsg + "\n" + a.output)
+		if feedback != "" {
+			sb.WriteString("Verifier output:\n```\n")
+			sb.WriteString(truncateError(feedback, 4*1024))
+			sb.WriteString("\n```\n")
+		}
+	}
+	return sb.String()
+}
+
+func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback string, deferVerify bool) string {
 	var sb strings.Builder
 	if spec.Prompt != "" {
 		sb.WriteString(spec.Prompt)
 	} else {
 		sb.WriteString(rootPrompt)
 	}
-	fmt.Fprintf(&sb, "\n\n%s", InPlaceEditRule)
+	if deferVerify {
+		fmt.Fprintf(&sb, "\n\n%s", parallelWaveEditRule)
+	} else {
+		fmt.Fprintf(&sb, "\n\n%s", InPlaceEditRule)
+	}
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n\n%s", starterSection)
 	}
 	if len(spec.OwnedPaths) > 0 {
-		fmt.Fprintf(&sb, "\n\nAssigned file scope: %s", strings.Join(spec.OwnedPaths, ", "))
+		fmt.Fprintf(&sb, "\n\nAssigned file scope: %s. Edit ONLY these assigned files (do NOT modify files owned by other workers).", strings.Join(spec.OwnedPaths, ", "))
 	}
 	if feedback != "" {
 		fmt.Fprintf(&sb, "\n\nPrevious submission was rejected with:\n%s\nPlease rebase mentally on the latest tree and fix.", feedback)
@@ -969,6 +1215,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		Model:          o.cfg.ModelWorker,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
+		ThinkingLevel:  o.cfg.ThinkingLevel,
 	})
 	budget.AddResult(wres)
 	if err != nil {
