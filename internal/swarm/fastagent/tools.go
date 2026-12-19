@@ -198,6 +198,7 @@ type toolbox struct {
 
 	seenMu          sync.Mutex
 	seenFiles       map[string]seenFileEntry
+	readOnlyFiles   map[string]struct{}
 	currentTurn     int
 	currentModelIdx int
 	currentRespIdx  int
@@ -218,19 +219,101 @@ func newToolbox(workDir string, cmdTimeout time.Duration) (*toolbox, error) {
 		cmdTimeout = defaultCmdTime
 	}
 	return &toolbox{
-		root:       abs,
-		cmdTimeout: cmdTimeout,
-		seenFiles:  make(map[string]seenFileEntry),
+		root:          abs,
+		cmdTimeout:    cmdTimeout,
+		seenFiles:     make(map[string]seenFileEntry),
+		readOnlyFiles: make(map[string]struct{}),
 	}, nil
 }
 
 func (t *toolbox) resetFileCache() {
 	t.seenMu.Lock()
 	t.seenFiles = make(map[string]seenFileEntry)
+	t.readOnlyFiles = make(map[string]struct{})
 	t.currentTurn = 0
 	t.currentModelIdx = 0
 	t.currentRespIdx = 0
 	t.seenMu.Unlock()
+}
+
+func (t *toolbox) markReadOnlyFile(canonRel string) {
+	t.seenMu.Lock()
+	if t.readOnlyFiles == nil {
+		t.readOnlyFiles = make(map[string]struct{})
+	}
+	t.readOnlyFiles[canonRel] = struct{}{}
+	t.seenMu.Unlock()
+}
+
+func (t *toolbox) isReadOnlyFile(canonRel string) bool {
+	t.seenMu.Lock()
+	_, ok := t.readOnlyFiles[canonRel]
+	t.seenMu.Unlock()
+	return ok
+}
+
+func (t *toolbox) isReadOnlyTarget(full string) (string, bool) {
+	canonRel := t.canonicalRel(full)
+	if t.isReadOnlyFile(canonRel) {
+		return canonRel, true
+	}
+	if resolved, err := resolveExistingAncestor(full); err == nil {
+		resRel := t.canonicalRel(resolved)
+		if t.isReadOnlyFile(resRel) {
+			return resRel, true
+		}
+	}
+	return canonRel, false
+}
+
+func (t *toolbox) installReadOnlyOracle(filename, content string) (bool, error) {
+	if !isSafeOracleFilename(filename) {
+		return false, fmt.Errorf("invalid live oracle filename %q", filename)
+	}
+	full, err := t.resolvePath(filename)
+	if err != nil {
+		return false, err
+	}
+	canonRel := t.canonicalRel(full)
+	data := []byte(content)
+	newHash := sha256Hex(data)
+
+	// Idempotent: if already installed with identical bytes and protected, skip rewrite and banner.
+	if existing, rerr := os.ReadFile(full); rerr == nil && sha256Hex(existing) == newHash && t.isReadOnlyFile(canonRel) {
+		return false, nil
+	}
+
+	// Atomically write to a temp sibling, chmod 0444, and rename into place so
+	// even replacing an existing 0444 file succeeds cleanly without EACCES.
+	tmp, err := os.CreateTemp(filepath.Dir(full), ".ax-oracle-*.tmp")
+	if err != nil {
+		return false, fmt.Errorf("create temp oracle file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return false, fmt.Errorf("write temp oracle file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return false, fmt.Errorf("close temp oracle file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o444); err != nil {
+		return false, fmt.Errorf("chmod temp oracle file: %w", err)
+	}
+	if err := os.Rename(tmpPath, full); err != nil {
+		return false, fmt.Errorf("install oracle file %s: %w", canonRel, err)
+	}
+	cleanupTmp = false
+
+	t.markReadOnlyFile(canonRel)
+	t.forgetFileSeen(canonRel)
+	return true, nil
 }
 
 func (t *toolbox) setTurnContext(turn, modelIdx, respIdx int) {
@@ -516,6 +599,10 @@ func (t *toolbox) writeFiles(raw json.RawMessage) toolOutcome {
 			results[f.Path] = map[string]any{"error": err.Error()}
 			continue
 		}
+		if roPath, isRO := t.isReadOnlyTarget(full); isRO {
+			results[f.Path] = map[string]any{"error": fmt.Sprintf("cannot modify read-only live oracle file %q: fix your implementation instead", roPath)}
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			results[f.Path] = map[string]any{"error": err.Error()}
 			continue
@@ -552,6 +639,9 @@ func (t *toolbox) patchFile(raw json.RawMessage) toolOutcome {
 	full, err := t.resolvePath(args.Path)
 	if err != nil {
 		return toolOutcome{name: "patch_file", response: map[string]any{"error": err.Error()}}
+	}
+	if roPath, isRO := t.isReadOnlyTarget(full); isRO {
+		return toolOutcome{name: "patch_file", response: map[string]any{"error": fmt.Sprintf("cannot modify read-only live oracle file %q: fix your implementation instead", roPath)}}
 	}
 	data, err := os.ReadFile(full)
 	if err != nil {

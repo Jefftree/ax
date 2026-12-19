@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1203,6 +1204,110 @@ func TestAXBackendPartialDiffSalvageAndBuilderMaxTurns(t *testing.T) {
 			t.Fatalf("expected zero ExecSession calls on failed auditor, got +%d", len(mock.execCalls)-beforeCalls)
 		}
 	})
+}
+
+func TestAXBackendBuilderExcludesLiveOraclesAndIntegratorDisablesOracle(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	dir := makeStarterDir(t)
+
+	b, err := New(Config{
+		AXClient:    axClient,
+		AgentClient: agentClient,
+		Agent:       "fast",
+		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	liveURL := "http://ax-swarm-board.ax-system.svc.cluster.local:8090/swarms/s-h21"
+
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID:     "b1",
+		Role:         "builder",
+		Prompt:       "build",
+		WorkDir:      dir,
+		LiveBoardURL: liveURL,
+		Token:        "tok",
+	}); err != nil {
+		t.Fatalf("builder RunWorker: %v", err)
+	}
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "w-test-spec",
+		Role:     "test-writer",
+		Prompt:   "write tests",
+		WorkDir:  dir,
+	}); err != nil {
+		t.Fatalf("test-writer RunWorker: %v", err)
+	}
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID:     "synth-r2",
+		Role:         "integrator",
+		Prompt:       "synthesize",
+		WorkDir:      dir,
+		LiveBoardURL: liveURL,
+		Token:        "tok",
+	}); err != nil {
+		t.Fatalf("integrator RunWorker: %v", err)
+	}
+
+	// Exec calls come in pairs: (fast-agent, git-diff) per worker.
+	if len(mock.execCalls) != 6 {
+		t.Fatalf("expected 6 ExecSession calls, got %d", len(mock.execCalls))
+	}
+	builderAgentEnv := mock.execCalls[0].env
+	if builderAgentEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] != "" {
+		t.Fatalf("builder must not disable live oracle, got env=%v", builderAgentEnv)
+	}
+	builderDiffCmd := strings.Join(mock.execCalls[1].command, " ")
+	if !strings.Contains(builderDiffCmd, "':!swarm_contract_*_test.go'") || !strings.Contains(builderDiffCmd, "':!swarm_contract_test.go'") {
+		t.Fatalf("builder diff script must exclude injected oracle files, got: %s", builderDiffCmd)
+	}
+	twDiffCmd := strings.Join(mock.execCalls[3].command, " ")
+	if strings.Contains(twDiffCmd, "swarm_contract_") {
+		t.Fatalf("test-writer diff script must NOT exclude swarm_contract_*_test.go, got: %s", twDiffCmd)
+	}
+	integAgentEnv := mock.execCalls[4].env
+	if integAgentEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] != "1" {
+		t.Fatalf("integrator must set AX_SWARM_DISABLE_LIVE_ORACLE=1, got env=%v", integAgentEnv)
+	}
+
+	// Execute real gitBuilderDiffScript against a temp git repo containing a 0444
+	// injected oracle file and verify it excludes oracle files while keeping impl edits.
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "impl.go"), []byte("package demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initCmd := exec.Command("sh", "-c", gitInitScript)
+	initCmd.Dir = repoDir
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("gitInitScript: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "impl.go"), []byte("package demo\nfunc OK() bool { return true }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, oracleFile := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go", "swarm_contract_test.go"} {
+		p := filepath.Join(repoDir, oracleFile)
+		if err := os.WriteFile(p, []byte("package demo\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	diffCmd := exec.Command("sh", "-c", gitBuilderDiffScript)
+	diffCmd.Dir = repoDir
+	diffOut, err := diffCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("gitBuilderDiffScript: %v (%s)", err, string(diffOut))
+	}
+	diffStr := string(diffOut)
+	if !strings.Contains(diffStr, "func OK() bool { return true }") {
+		t.Fatalf("expected impl.go diff in gitBuilderDiffScript output, got:\n%s", diffStr)
+	}
+	for _, oracleFile := range []string{"swarm_contract_spec_test.go", "swarm_contract_chaos_test.go", "swarm_contract_test.go"} {
+		if strings.Contains(diffStr, oracleFile) {
+			t.Fatalf("expected %s excluded from gitBuilderDiffScript output, got:\n%s", oracleFile, diffStr)
+		}
+	}
 }
 
 func TestAXBackendAgyACPModelGuard(t *testing.T) {

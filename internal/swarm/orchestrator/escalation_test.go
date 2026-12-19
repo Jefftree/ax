@@ -691,3 +691,148 @@ func TestSpecBasicStore(t *testing.T) {
 		}
 	})
 }
+
+func TestTournamentSynthR2EscalationTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 30, 0, 0, time.UTC)
+
+	// 440s total, 300s remaining -> 55% = 165s, capped at 130s.
+	pb := phaseBudget{enabled: true, total: 440 * time.Second, deadline: now.Add(300 * time.Second)}
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 130*time.Second {
+		t.Fatalf("rem=300s: got %v, want 130s", got)
+	}
+
+	// 440s total, 200s remaining -> 55% = 110s.
+	pb.deadline = now.Add(200 * time.Second)
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 110*time.Second {
+		t.Fatalf("rem=200s: got %v, want 110s", got)
+	}
+
+	// 440s total, 100s remaining -> 55% = 55s, floored to 60s.
+	pb.deadline = now.Add(100 * time.Second)
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 60*time.Second {
+		t.Fatalf("rem=100s: got %v, want 60s", got)
+	}
+
+	// 440s total, 45s remaining -> clamped to 45s.
+	pb.deadline = now.Add(45 * time.Second)
+	if got := pb.tournamentSynthR2EscalationTimeout(now); got != 45*time.Second {
+		t.Fatalf("rem=45s: got %v, want 45s", got)
+	}
+
+	// End-to-end check: when EscalationModel is set, synth-r2 receives a bounded
+	// context deadline <= 130s (well below the 440s outer budget).
+	repo := initTournamentGoRepo(t)
+	var r2Rem time.Duration
+	var r2HasDeadline bool
+	withTW := true
+	dual := false
+	withSA := false
+	orch, err := New(Config{
+		RepoDir:            repo,
+		Prompt:             "Implement A, B, C.",
+		Strategy:           StrategyTournament,
+		Workers:            2,
+		ModelWorker:        "gemini-3-flash-preview",
+		EscalationModel:    "gemini-4-carbon",
+		WallBudget:         440 * time.Second,
+		WithTestWriter:     &withTW,
+		WithDualTestOracle: &dual,
+		WithSpecAuditor:    &withSA,
+		Backend: funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "w-test":
+				src := "package calc\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal(\"A\") } }\nfunc TestB(t *testing.T) { if B() != 2 { t.Fatal(\"B\") } }\n"
+				return WorkerResult{Summary: "tests", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "b1", "b2":
+				src := "package calc\nfunc A() int { return 1 }\nfunc B() int { return 0 }\nfunc C() int { return 0 }\n"
+				return WorkerResult{Summary: "1/2", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+			case "synth-r2":
+				if dl, ok := ctx.Deadline(); ok {
+					r2HasDeadline = true
+					r2Rem = time.Until(dl)
+				}
+				src := "package calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+				return WorkerResult{Summary: "fixed", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if !r2HasDeadline || r2Rem > 131*time.Second || r2Rem < 55*time.Second {
+		t.Fatalf("expected synth-r2 bounded to [60s, 130s] under escalation, got hasDeadline=%v rem=%v", r2HasDeadline, r2Rem)
+	}
+}
+
+func TestEquivOraclePromptNilEmptySliceTolerance(t *testing.T) {
+	prompt := buildEquivOraclePrompt("Optimize Engine", "")
+	want := "When comparing slice results in differential equivalence tests, treat nil and empty slice (len == 0) as equal — do NOT fail reflect.DeepEqual on nil vs []T{}. Also test n=0 / empty input to catch divide-by-zero."
+	if !strings.Contains(prompt, want) {
+		t.Fatalf("w-equiv prompt missing nil/empty slice guidance %q:\n%s", want, prompt)
+	}
+}
+
+func TestSpecAuditIntegratorLowThinkingUnderTightBudget(t *testing.T) {
+	runCase := func(t *testing.T, wallBudget time.Duration, wantTL string) {
+		t.Helper()
+		repo := initTournamentGoRepo(t)
+		var gotTL string
+		withTW := true
+		dual := false
+		withSA := true
+		orch, err := New(Config{
+			RepoDir:             repo,
+			Prompt:              "Implement A, B, C.",
+			Strategy:            StrategyTournament,
+			Workers:             2,
+			ModelWorker:         "gemini-3-flash-preview",
+			ThinkingLevel:       "MEDIUM",
+			ThinkingLevelWorker: "LOW",
+			WallBudget:          wallBudget,
+			WithTestWriter:      &withTW,
+			WithDualTestOracle:  &dual,
+			WithSpecAuditor:     &withSA,
+			Backend: funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+				switch task.WorkerID {
+				case "w-test":
+					src := "package calc\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal(\"A\") } }\n"
+					return WorkerResult{Summary: "tests", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+				case "b1", "b2":
+					src := "package calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+					return WorkerResult{Summary: "ok", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+				case "w-review":
+					return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Add doc comment"]}`, Tokens: 10}, nil
+				case "integrator-audit":
+					gotTL = task.ThinkingLevel
+					src := "// calc implements A, B, C.\npackage calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+					return WorkerResult{Summary: "audited", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+				default:
+					return WorkerResult{}, nil
+				}
+			}},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected success, got %+v", res)
+		}
+		if gotTL != wantTL {
+			t.Fatalf("integrator-audit ThinkingLevel = %q, want %q (wallBudget=%v)", gotTL, wantTL, wallBudget)
+		}
+	}
+
+	t.Run("switches to LOW when remaining wall budget < 120s", func(t *testing.T) {
+		runCase(t, 90*time.Second, "LOW")
+	})
+	t.Run("keeps MEDIUM when remaining wall budget >= 120s", func(t *testing.T) {
+		runCase(t, 240*time.Second, "MEDIUM")
+	})
+}

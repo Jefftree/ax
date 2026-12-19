@@ -79,6 +79,7 @@ func main() {
 	boardURL := flag.String("board-url", os.Getenv("AX_SWARM_BOARD_URL"), "optional live swarm board URL (env: AX_SWARM_BOARD_URL)")
 	boardToken := flag.String("board-token", os.Getenv("AX_SWARM_BOARD_TOKEN"), "bearer token for the live swarm board (env: AX_SWARM_BOARD_TOKEN)")
 	workerID := flag.String("worker-id", defaultEnv("AX_SWARM_WORKER_ID", os.Getenv("AX_SWARM_WORKER")), "worker identifier for live swarm board attribution (env: AX_SWARM_WORKER_ID)")
+	disableLiveOracle := flag.Bool("disable-live-oracle", envBool("AX_SWARM_DISABLE_LIVE_ORACLE"), "disable hot-injection of read-only live oracle test files from the board (env: AX_SWARM_DISABLE_LIVE_ORACLE)")
 	flag.Parse()
 
 	promptText, err := loadPrompt(*prompt, *promptFile)
@@ -109,19 +110,20 @@ func main() {
 	}
 
 	agent, err := fastagent.New(fastagent.Config{
-		Client:          client,
-		WorkDir:         *workDir,
-		SystemPrompt:    *systemPrompt,
-		PreflightCmd:    *preflight,
-		CmdTimeout:      *cmdTimeout,
-		MaxTurns:        *maxTurns,
-		MaxTokens:       *maxTokens,
-		MaxContextChars: *maxContextChars,
-		AllowTextOnly:   *allowTextOnly,
-		BoardURL:        strings.TrimSpace(*boardURL),
-		BoardToken:      strings.TrimSpace(*boardToken),
-		WorkerID:        strings.TrimSpace(*workerID),
-		Log:             os.Stderr,
+		Client:            client,
+		WorkDir:           *workDir,
+		SystemPrompt:      *systemPrompt,
+		PreflightCmd:      *preflight,
+		CmdTimeout:        *cmdTimeout,
+		MaxTurns:          *maxTurns,
+		MaxTokens:         *maxTokens,
+		MaxContextChars:   *maxContextChars,
+		AllowTextOnly:     *allowTextOnly,
+		BoardURL:          strings.TrimSpace(*boardURL),
+		BoardToken:        strings.TrimSpace(*boardToken),
+		WorkerID:          strings.TrimSpace(*workerID),
+		DisableLiveOracle: *disableLiveOracle,
+		Log:               os.Stderr,
 	})
 	if err != nil {
 		emitAndExit(fastagent.Result{Error: err.Error()}, 1)
@@ -184,4 +186,9 @@ func defaultEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBool(key string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	return v == "1" || v == "true" || v == "yes"
 }

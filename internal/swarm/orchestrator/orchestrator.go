@@ -376,6 +376,9 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 			"AX_SWARM_BOARD_TOKEN="+task.Token,
 			"AX_SWARM_WORKER_ID="+task.WorkerID,
 		)
+		if task.Role == "integrator" {
+			cmd.Env = append(cmd.Env, "AX_SWARM_DISABLE_LIVE_ORACLE=1")
+		}
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -411,57 +414,58 @@ type incompleteSubtask struct {
 
 // Config configures an Orchestrator run.
 type Config struct {
-	RepoDir             string
-	Prompt              string
-	Strategy            Strategy
-	Workers             int
-	MaxRetries          int
-	FastCheck           []string
-	VerifyCmd           []string
-	VerifyTimeout       time.Duration
-	VerifyRunner        gate.VerifyRunner
-	MaxTokens           int64
-	MaxCostUSD          float64
-	MaxWallClock        time.Duration
-	WallBudget          time.Duration
-	StragglerGrace      time.Duration
-	StallTimeout        time.Duration
-	StallMaxRepeats     int
-	ClaimTTL            time.Duration
-	ContractFirst       *bool
-	WithTestWriter      *bool
-	WithDualTestOracle  *bool
-	WithSpecAuditor     *bool
-	StopOnFirstPass     *bool
-	PreferTournament    bool
-	Rounds              int
-	AutoSingleThreshold int
-	MaxTurns            int
-	AgentCoordinator    string
-	AgentWorker         string
-	AgentIntegrator     string
-	EscalationAgent     string
-	BuilderAgents       []string
-	ModelCoordinator    string
-	ModelWorker         string
-	ModelIntegrator     string
-	ModelAuditor        string
-	EscalationModel     string
-	BuilderModels       []string
-	Temperature         *float64
-	ThinkingBudget      *int
-	ThinkingLevel       string
-	ThinkingLevelWorker string
-	Board               board.Store
-	SwarmID             string
-	BoardRouter         *mcp.SwarmBoardRouter
-	RetainBoard         bool
-	LiveBoardURL        string
-	BoardAdminURL       string
-	BoardAdminToken     string
-	Backend             WorkerBackend
-	Subtasks            []SubtaskSpec
-	Env                 []string
+	RepoDir              string
+	Prompt               string
+	Strategy             Strategy
+	Workers              int
+	MaxRetries           int
+	FastCheck            []string
+	VerifyCmd            []string
+	VerifyTimeout        time.Duration
+	VerifyRunner         gate.VerifyRunner
+	MaxTokens            int64
+	MaxCostUSD           float64
+	MaxWallClock         time.Duration
+	WallBudget           time.Duration
+	StragglerGrace       time.Duration
+	StallTimeout         time.Duration
+	StallMaxRepeats      int
+	ClaimTTL             time.Duration
+	ContractFirst        *bool
+	WithTestWriter       *bool
+	WithDualTestOracle   *bool
+	WithLiveOracleStream *bool
+	WithSpecAuditor      *bool
+	StopOnFirstPass      *bool
+	PreferTournament     bool
+	Rounds               int
+	AutoSingleThreshold  int
+	MaxTurns             int
+	AgentCoordinator     string
+	AgentWorker          string
+	AgentIntegrator      string
+	EscalationAgent      string
+	BuilderAgents        []string
+	ModelCoordinator     string
+	ModelWorker          string
+	ModelIntegrator      string
+	ModelAuditor         string
+	EscalationModel      string
+	BuilderModels        []string
+	Temperature          *float64
+	ThinkingBudget       *int
+	ThinkingLevel        string
+	ThinkingLevelWorker  string
+	Board                board.Store
+	SwarmID              string
+	BoardRouter          *mcp.SwarmBoardRouter
+	RetainBoard          bool
+	LiveBoardURL         string
+	BoardAdminURL        string
+	BoardAdminToken      string
+	Backend              WorkerBackend
+	Subtasks             []SubtaskSpec
+	Env                  []string
 }
 
 // RunResult summarizes a completed swarm run.
@@ -655,6 +659,13 @@ func (o *Orchestrator) agentForRole(role string) string {
 func (o *Orchestrator) useDualTestOracle(strat Strategy) bool {
 	if o.cfg.WithDualTestOracle != nil {
 		return *o.cfg.WithDualTestOracle
+	}
+	return strat == StrategyTournament
+}
+
+func (o *Orchestrator) useLiveOracleStream(strat Strategy) bool {
+	if o.cfg.WithLiveOracleStream != nil {
+		return *o.cfg.WithLiveOracleStream
 	}
 	return strat == StrategyTournament
 }

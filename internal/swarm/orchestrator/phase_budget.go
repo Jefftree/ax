@@ -29,6 +29,9 @@ const (
 	specRound1BudgetPercent                 = 55
 	tournamentPhase1BudgetPercent           = 55
 	tournamentPhase1EscalationBudgetPercent = 48
+	tournamentSynthR2EscalationPercent      = 55
+	tournamentSynthR2EscalationCap          = 130 * time.Second
+	tournamentSynthR2EscalationFloor        = 60 * time.Second
 	auditorMinRemainingPercent              = 15
 	auditorMinRemainingCap                  = 60 * time.Second
 	auditorMinRemainingFloor                = 45 * time.Second
@@ -177,7 +180,28 @@ func (p phaseBudget) tournamentPhase1Timeout(now time.Time, hasEscalation bool) 
 	return d
 }
 
-// specAuditorMinRemaining returns the minimum remaining wall budget required
+// tournamentSynthR2EscalationTimeout bounds synth-r2 when escalation is
+// configured to min(55% of remaining wall budget, 130s) with a 60s minimum on
+// real (>=120s) budgets (clamped to rem), so synth-r2 never consumes all of
+// Phase 2 and starves synth-escalate.
+func (p phaseBudget) tournamentSynthR2EscalationTimeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := min(rem*tournamentSynthR2EscalationPercent/100, tournamentSynthR2EscalationCap)
+	if p.total >= minBudgetForHardPhaseMin && d < tournamentSynthR2EscalationFloor {
+		d = tournamentSynthR2EscalationFloor
+	}
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
 // to launch w-review: min(60s, 15% of total budget), floored at 45s on real
 // (>=120s) budgets.
 func (p phaseBudget) specAuditorMinRemaining() time.Duration {

@@ -634,9 +634,14 @@ type CreateSwarmRequest struct {
 	// Optional git branch, tag, or commit ref to checkout when git_repo is set.
 	GitRef string `protobuf:"bytes,47,opt,name=git_ref,json=gitRef,proto3" json:"git_ref,omitempty"`
 	// Optional relative subdirectory within git_repo to use as the swarm root.
-	GitSubdir     string `protobuf:"bytes,48,opt,name=git_subdir,json=gitSubdir,proto3" json:"git_subdir,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	GitSubdir string `protobuf:"bytes,48,opt,name=git_subdir,json=gitSubdir,proto3" json:"git_subdir,omitempty"`
+	// Stream finished contract oracle tests (w-test-spec, w-test-chaos) into
+	// active tournament builders via SwarmBoard (read-only) and short-circuit
+	// Phase 1 on the first clean 100%-passing builder (>= 6 oracle tests,
+	// 0 API drift, 0 data races). Defaults to true in tournament mode when unset.
+	WithLiveOracleStream *bool `protobuf:"varint,49,opt,name=with_live_oracle_stream,json=withLiveOracleStream,proto3,oneof" json:"with_live_oracle_stream,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -1003,6 +1008,13 @@ func (x *CreateSwarmRequest) GetGitSubdir() string {
 		return x.GitSubdir
 	}
 	return ""
+}
+
+func (x *CreateSwarmRequest) GetWithLiveOracleStream() bool {
+	if x != nil && x.WithLiveOracleStream != nil {
+		return *x.WithLiveOracleStream
+	}
+	return false
 }
 
 type GetSwarmRequest struct {
@@ -1881,7 +1893,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\xa2\x0f\n" +
+	"tokensUsed\"\xfa\x0f\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1936,7 +1948,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\bgit_repo\x18. \x01(\tR\agitRepo\x12\x17\n" +
 	"\agit_ref\x18/ \x01(\tR\x06gitRef\x12\x1d\n" +
 	"\n" +
-	"git_subdir\x180 \x01(\tR\tgitSubdirB\x13\n" +
+	"git_subdir\x180 \x01(\tR\tgitSubdir\x12:\n" +
+	"\x17with_live_oracle_stream\x181 \x01(\bH\tR\x14withLiveOracleStream\x88\x01\x01B\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
@@ -1945,7 +1958,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\f_temperatureB\x12\n" +
 	"\x10_thinking_budgetB\x1a\n" +
 	"\x18_straggler_grace_secondsB\x18\n" +
-	"\x16_with_dual_test_oracle\"=\n" +
+	"\x16_with_dual_test_oracleB\x1a\n" +
+	"\x18_with_live_oracle_stream\"=\n" +
 	"\x0fGetSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\"\x9a\x01\n" +

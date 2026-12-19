@@ -1339,3 +1339,122 @@ func TestSwarmServiceBudgetUSDHardCapBlocksRetries(t *testing.T) {
 		t.Fatalf("worker calls = %d, want 1 (USD cap must stop retries)", calls.Load())
 	}
 }
+
+func TestSwarmServiceLiveOracleCompactEventAndToggle(t *testing.T) {
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	defer router.Close()
+
+	specSrc := "package demo\nimport \"testing\"\n// HUGE_ORACLE_BODY_SHOULD_NOT_FLOOD_EVENTS\nfunc TestSpec_Add(t *testing.T) { if Add(2, 3) != 5 { t.Fatal(\"bad\") } }\n"
+	chaosSrc := "package demo\nimport \"testing\"\nfunc TestChaos_Add(t *testing.T) { if Add(0, 0) != 0 { t.Fatal(\"bad\") } }\n"
+
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BoardRouter: router,
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				switch task.WorkerID {
+				case "w-test-spec":
+					return orchestrator.WorkerResult{Summary: "spec", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(specSrc), 0o644)
+				case "w-test-chaos":
+					return orchestrator.WorkerResult{Summary: "chaos", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(chaosSrc), 0o644)
+				case "b1", "b2":
+					fixed := "package demo\n\nfunc Add(a, b int) int { return a + b }\n"
+					return orchestrator.WorkerResult{Summary: "fixed", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(fixed), 0o644)
+				default:
+					return orchestrator.WorkerResult{}, nil
+				}
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	withSA := false
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-live-oracle-1",
+		Prompt:          "Fix Add(a, b) to return a + b.",
+		Mode:            "tournament",
+		Workers:         2,
+		Files:           sampleGoFiles(),
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	sawCompactOracleEvent := false
+	for {
+		ev, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if strings.Contains(ev.GetMessage(), "HUGE_ORACLE_BODY_SHOULD_NOT_FLOOD_EVENTS") {
+			t.Fatalf("SwarmEvent must summarize live oracle artifact compactly, got raw source: %s", ev.GetMessage())
+		}
+		if strings.Contains(ev.GetMessage(), "published live oracle swarm_contract_spec_test.go") {
+			sawCompactOracleEvent = true
+		}
+	}
+	if !sawCompactOracleEvent {
+		t.Fatal("expected compact published live oracle event in SwarmEvent stream")
+	}
+
+	// Verify full KindArtifact with metadata is still stored on the board for live workers / post-mortem inspection.
+	boardResp, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: sw.GetId(), Kind: "artifact"})
+	if err != nil {
+		t.Fatalf("GetSwarmBoard: %v", err)
+	}
+	foundSpec := false
+	for _, e := range boardResp.GetEntries() {
+		if e.GetMetadata()["oracle_file"] == "swarm_contract_spec_test.go" && strings.Contains(e.GetBody(), "HUGE_ORACLE_BODY_SHOULD_NOT_FLOOD_EVENTS") {
+			foundSpec = true
+		}
+	}
+	if !foundSpec {
+		t.Fatalf("expected full oracle KindArtifact on GetSwarmBoard, got %+v", boardResp.GetEntries())
+	}
+
+	// Verify WithLiveOracleStream=false suppresses oracle artifact publication.
+	liveOff := false
+	swOff, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:                   "swarm-live-oracle-off",
+		Prompt:               "Fix Add(a, b) to return a + b.",
+		Mode:                 "tournament",
+		Workers:              2,
+		Files:                sampleGoFiles(),
+		WithSpecAuditor:      &withSA,
+		WithLiveOracleStream: &liveOff,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm off: %v", err)
+	}
+	stOff, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: swOff.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents off: %v", err)
+	}
+	for {
+		if _, err := stOff.Recv(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("Recv off: %v", err)
+		}
+	}
+	boardOff, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: swOff.GetId(), Kind: "artifact"})
+	if err != nil {
+		t.Fatalf("GetSwarmBoard off: %v", err)
+	}
+	for _, e := range boardOff.GetEntries() {
+		if e.GetMetadata()["oracle_file"] != "" {
+			t.Fatalf("unexpected oracle artifact when WithLiveOracleStream=false: %+v", e)
+		}
+	}
+}

@@ -641,3 +641,75 @@ func TestAXSwarmCLIGitRepoOutDiffEscalationAndCostMetrics(t *testing.T) {
 		t.Fatal("expected error for negative --budget-usd")
 	}
 }
+
+func TestSwarmCLILiveOracleStreamFlag(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		captured *v1alpha1.CreateSwarmRequest
+	)
+	svc := swarmservice.New(swarmservice.Options{
+		Store:       swarmservice.NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, req *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			mu.Lock()
+			captured = req
+			mu.Unlock()
+			return cliMockBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				return orchestrator.WorkerResult{Summary: "ok", Tokens: 5}, nil
+			}}, nil, nil
+		},
+	})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	gsrv := grpc.NewServer()
+	v1alpha1.RegisterSwarmServiceServer(gsrv, svc)
+	go func() { _ = gsrv.Serve(lis) }()
+	t.Cleanup(func() {
+		svc.Close()
+		gsrv.Stop()
+		_ = lis.Close()
+	})
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	sc := v1alpha1.NewSwarmServiceClient(conn)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "PROMPT.md"), []byte("implement"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--dir", dir,
+		"--mode", "tournament",
+		"--live-oracle-stream=false",
+		"--with-test-writer=false",
+		"--with-spec-auditor=false",
+		"--watch=false",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm run --live-oracle-stream=false: %v", err)
+	}
+
+	var gotReq *v1alpha1.CreateSwarmRequest
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		gotReq = captured
+		mu.Unlock()
+		if gotReq != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotReq == nil || gotReq.WithLiveOracleStream == nil || gotReq.GetWithLiveOracleStream() {
+		t.Fatalf("expected WithLiveOracleStream=false in CreateSwarmRequest, got %+v", gotReq)
+	}
+}

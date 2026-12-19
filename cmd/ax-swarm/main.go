@@ -209,6 +209,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 32 tournament builders, 3 coordinator, 30 integrator/single)")
 	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab/tournament mode")
 	withDualTestOracle := fs.Bool("dual-test-oracle", true, "run parallel functional (w-test-spec) and chaos/concurrency (w-test-chaos) test writers instead of a single w-test (defaults true in tournament)")
+	withLiveOracleStream := fs.Bool("live-oracle-stream", true, "stream finished contract oracle tests into active tournament builders and short-circuit Phase 1 on first clean 100% pass")
 	withSpecAuditor := fs.Bool("with-spec-auditor", true, "run a fast adversarial spec auditor (w-review) after contract tests pass")
 	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
 	rounds := fs.Int("rounds", 1, "speculative rounds (>1 runs cross-branch synthesis on top 2 attempts when SCORE < 1.0)")
@@ -244,12 +245,15 @@ func runSwarm(ctx context.Context, args []string) error {
 
 	workersSet := false
 	dualOracleSet := false
+	liveOracleStreamSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "workers":
 			workersSet = true
 		case "dual-test-oracle":
 			dualOracleSet = true
+		case "live-oracle-stream":
+			liveOracleStreamSet = true
 		}
 	})
 	numWorkers := *workers
@@ -443,48 +447,54 @@ func runSwarm(ctx context.Context, args []string) error {
 		v := *withDualTestOracle
 		withDualOracle = &v
 	}
+	var withLiveOracleStreamPtr *bool
+	if liveOracleStreamSet {
+		v := *withLiveOracleStream
+		withLiveOracleStreamPtr = &v
+	}
 	withSA := *withSpecAuditor
 	orch, err := orchestrator.New(orchestrator.Config{
-		RepoDir:             absDir,
-		Prompt:              string(promptBytes),
-		Strategy:            orchestrator.Strategy(effectiveMode),
-		PreferTournament:    *preferTournament,
-		Workers:             numWorkers,
-		MaxRetries:          *maxRetries,
-		FastCheck:           shellArgv(*fastCheck),
-		VerifyCmd:           shellArgv(vCmd),
-		VerifyTimeout:       2 * time.Minute,
-		MaxTokens:           *maxTokens,
-		MaxCostUSD:          *budgetUSD,
-		MaxWallClock:        *timeout,
-		WallBudget:          *wallBudget,
-		StragglerGrace:      max(*stragglerGrace, 0),
-		WithTestWriter:      &withTW,
-		WithDualTestOracle:  withDualOracle,
-		WithSpecAuditor:     &withSA,
-		StopOnFirstPass:     &stopFirst,
-		Rounds:              *rounds,
-		AutoSingleThreshold: *autoSingleThreshold,
-		MaxTurns:            *maxTurns,
-		AgentCoordinator:    coordAgent,
-		AgentWorker:         workerAgent,
-		AgentIntegrator:     integAgent,
-		EscalationAgent:     escAgent,
-		BuilderAgents:       builderAgents,
-		ModelCoordinator:    coordModel,
-		ModelWorker:         workerModel,
-		ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
-		ModelAuditor:        strings.TrimSpace(*modelAuditor),
-		EscalationModel:     strings.TrimSpace(*escalationModel),
-		BuilderModels:       builderModels,
-		Temperature:         tempPtr,
-		ThinkingBudget:      thinkingBudgetPtr,
-		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
-		ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
-		LiveBoardURL:        strings.TrimSpace(*liveBoardURL),
-		BoardAdminURL:       strings.TrimSpace(*boardAdminURL),
-		BoardAdminToken:     strings.TrimSpace(*boardAdminToken),
-		Backend:             backend,
+		RepoDir:              absDir,
+		Prompt:               string(promptBytes),
+		Strategy:             orchestrator.Strategy(effectiveMode),
+		PreferTournament:     *preferTournament,
+		Workers:              numWorkers,
+		MaxRetries:           *maxRetries,
+		FastCheck:            shellArgv(*fastCheck),
+		VerifyCmd:            shellArgv(vCmd),
+		VerifyTimeout:        2 * time.Minute,
+		MaxTokens:            *maxTokens,
+		MaxCostUSD:           *budgetUSD,
+		MaxWallClock:         *timeout,
+		WallBudget:           *wallBudget,
+		StragglerGrace:       max(*stragglerGrace, 0),
+		WithTestWriter:       &withTW,
+		WithDualTestOracle:   withDualOracle,
+		WithLiveOracleStream: withLiveOracleStreamPtr,
+		WithSpecAuditor:      &withSA,
+		StopOnFirstPass:      &stopFirst,
+		Rounds:               *rounds,
+		AutoSingleThreshold:  *autoSingleThreshold,
+		MaxTurns:             *maxTurns,
+		AgentCoordinator:     coordAgent,
+		AgentWorker:          workerAgent,
+		AgentIntegrator:      integAgent,
+		EscalationAgent:      escAgent,
+		BuilderAgents:        builderAgents,
+		ModelCoordinator:     coordModel,
+		ModelWorker:          workerModel,
+		ModelIntegrator:      strings.TrimSpace(*modelIntegrator),
+		ModelAuditor:         strings.TrimSpace(*modelAuditor),
+		EscalationModel:      strings.TrimSpace(*escalationModel),
+		BuilderModels:        builderModels,
+		Temperature:          tempPtr,
+		ThinkingBudget:       thinkingBudgetPtr,
+		ThinkingLevel:        strings.TrimSpace(*thinkingLevel),
+		ThinkingLevelWorker:  strings.TrimSpace(*thinkingLevelWorker),
+		LiveBoardURL:         strings.TrimSpace(*liveBoardURL),
+		BoardAdminURL:        strings.TrimSpace(*boardAdminURL),
+		BoardAdminToken:      strings.TrimSpace(*boardAdminToken),
+		Backend:              backend,
 	})
 	if err != nil {
 		return err
