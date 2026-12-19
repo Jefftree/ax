@@ -427,6 +427,7 @@ type Config struct {
 	ClaimTTL            time.Duration
 	ContractFirst       *bool
 	WithTestWriter      *bool
+	WithDualTestOracle  *bool
 	WithSpecAuditor     *bool
 	StopOnFirstPass     *bool
 	PreferTournament    bool
@@ -591,6 +592,20 @@ func (o *Orchestrator) agentForRole(role string) string {
 	default:
 		return strings.TrimSpace(o.cfg.AgentWorker)
 	}
+}
+
+func (o *Orchestrator) useDualTestOracle(strat Strategy) bool {
+	if o.cfg.WithDualTestOracle != nil {
+		return *o.cfg.WithDualTestOracle
+	}
+	return strat == StrategyTournament
+}
+
+func (o *Orchestrator) dualTestWriterMaxTurns() int {
+	if o.cfg.MaxTurns > 0 && o.cfg.MaxTurns < DefaultDualTestWriterMaxTurns {
+		return o.cfg.MaxTurns
+	}
+	return DefaultDualTestWriterMaxTurns
 }
 
 func (o *Orchestrator) maxTurnsForRole(role string) int {
@@ -873,7 +888,7 @@ func (o *Orchestrator) runCollab(
 	if twCtx == nil {
 		twCtx, cancelTW = context.WithCancel(ctx)
 	}
-	var twCh <-chan testWriterOutcome
+	var twCh <-chan contractTestOutcome
 	defer func() {
 		cancelTW()
 		if twCh != nil {
@@ -895,7 +910,7 @@ func (o *Orchestrator) runCollab(
 	for waveIdx, wave := range waves {
 		starterSection := FormatStarterFiles(o.cfg.RepoDir)
 		if waveIdx == 0 && withTestWriter {
-			twCh = o.startTestWriter(twCtx, g, budget, boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath, subtasks)
+			twCh = o.startContractTests(twCtx, g, budget, boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath, subtasks)
 		}
 		waveCtx := ctx
 		cancelWave := func() {}
@@ -1094,8 +1109,11 @@ func (o *Orchestrator) runCollab(
 		} else {
 			twOut := <-twCh
 			twCh = nil
-			if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
-				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.content, allIncomplete, &merged)
+			for _, msg := range twOut.errs {
+				postBoardFinding(ctx, b, msg)
+			}
+			if len(twOut.files) > 0 {
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.files, allIncomplete, &merged)
 				if fallbackErr != "" {
 					waveVerifyErr = fallbackErr
 				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
@@ -1105,9 +1123,6 @@ func (o *Orchestrator) runCollab(
 					}
 				}
 			} else {
-				if twOut.err != nil {
-					postBoardFinding(ctx, b, "test-writer skipped: "+twOut.err.Error())
-				}
 				needFallbackTakeover := !singleOnly && hasMissingOwnedFiles(allIncomplete)
 				if (lastWaveNeedsVerify || needFallbackTakeover) && ctx.Err() == nil {
 					if exceeded, _ := budget.Exceeded(); !exceeded {
@@ -1231,7 +1246,11 @@ func (o *Orchestrator) runSpeculative(
 	useEquiv := o.useEquivOracle(isOpt)
 	specCtx, cancelSpec := context.WithCancel(roundCtx)
 	defer cancelSpec()
-	quorum := newStragglerQuorum(o.cfg.StragglerGrace, o.cfg.Workers, useEquiv, cancelSpec)
+	auxCount := 0
+	if useEquiv {
+		auxCount = 1
+	}
+	quorum := newStragglerQuorum(o.cfg.StragglerGrace, o.cfg.Workers, auxCount, cancelSpec)
 	defer quorum.stop()
 
 	var equivCh <-chan testWriterOutcome

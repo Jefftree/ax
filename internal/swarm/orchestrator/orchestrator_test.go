@@ -2725,7 +2725,7 @@ func (s *Store) Get() int {
 }
 `
 			return WorkerResult{Summary: "clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(clean+"// ok\n"), 0o644)
-		case "w-test":
+		case "w-test", "w-test-chaos":
 			testSrc := `package auditrace
 
 import (
@@ -2733,23 +2733,47 @@ import (
 	"testing"
 )
 
-func TestConcurrentStore(t *testing.T) {
+func TestChaosConcurrentStore(t *testing.T) {
 	var s Store
-	var wg sync.WaitGroup
+	start := make(chan struct{})
+	var ready, wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 20; j++ {
+			ready.Done()
+			<-start
+			for j := 0; j < 200; j++ {
 				s.Inc()
 				_ = s.Get()
 			}
 		}()
 	}
+	ready.Wait()
+	close(start)
 	wg.Wait()
 }
 `
-			return WorkerResult{Summary: "race tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+			target := "swarm_contract_test.go"
+			if task.WorkerID == "w-test-chaos" {
+				target = "swarm_contract_chaos_test.go"
+			}
+			return WorkerResult{Summary: "race tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, target), []byte(testSrc), 0o644)
+		case "w-test-spec":
+			testSrc := `package auditrace
+
+import "testing"
+
+func TestSpecBasicStore(t *testing.T) {
+	var s Store
+	s.Inc()
+	if s.Get() != 1 {
+		t.Fatalf("got %d, want 1", s.Get())
+	}
+}
+`
+			return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(testSrc), 0o644)
 		case "w-review":
 			return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Optimize Get lock contention"]}`, Tokens: 10}, nil
 		case "integrator-audit":

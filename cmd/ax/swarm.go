@@ -175,7 +175,8 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		stragglerGrace      = fs.Duration("straggler-grace", 30*time.Second, "grace period before cancelling straggler builders once quorum is reached in 3+ builder tournaments (0 disables)")
 		timeout             = fs.Duration("timeout", 0, "hard wall-clock timeout (e.g. 15m)")
 		withTestWriter      = fs.Bool("with-test-writer", true, "spawn parallel test-writer worker")
-		withSpecAuditor     = fs.Bool("with-spec-auditor", true, "run adversarial spec auditor in collab mode")
+		withDualTestOracle  = fs.Bool("dual-test-oracle", true, "run parallel functional (w-test-spec) and chaos/concurrency (w-test-chaos) test writers (defaults true in tournament)")
+		withSpecAuditor     = fs.Bool("with-spec-auditor", true, "run adversarial spec auditor in collab/tournament mode")
 		useFork             = fs.Bool("fork", true, "spawn workers via ForkSession from a warm base session")
 		stopOnFirstPass     = fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers on first passing SCORE >= 1.0")
 		preferTournament    = fs.Bool("prefer-tournament", false, "when --mode=auto, route non-single tasks to tournament")
@@ -259,6 +260,10 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		v := *withTestWriter
 		req.WithTestWriter = &v
 	}
+	if visited["dual-test-oracle"] {
+		v := *withDualTestOracle
+		req.WithDualTestOracle = &v
+	}
 	if visited["with-spec-auditor"] {
 		v := *withSpecAuditor
 		req.WithSpecAuditor = &v
@@ -286,6 +291,7 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		req.MaxRetries = &v
 	}
 
+	runStart := time.Now()
 	created, err := sc.CreateSwarm(ctx, req)
 	if err != nil {
 		return fmt.Errorf("create swarm: %w", err)
@@ -295,7 +301,8 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		return nil
 	}
 
-	if err := streamEventsToWriter(ctx, sc, atespace, created.GetId(), 0, stderr); err != nil {
+	streamElapsed, err := streamEventsToWriter(ctx, sc, atespace, created.GetId(), 0, stderr)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			_, _ = fmt.Fprintf(stderr, "detached from swarm %s (still running on server; run 'ax swarm cancel %s' to stop)\n", created.GetId(), created.GetId())
 		}
@@ -322,6 +329,24 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		}
 		errMsg += applyErr.Error()
 	}
+
+	wall := time.Since(runStart)
+	if streamElapsed > wall {
+		wall = streamElapsed
+	}
+	writeSwarmSummaryTable(stderr, swarmSummaryInfo{
+		SwarmID:         created.GetId(),
+		State:           formatSwarmState(diffResp.GetState()),
+		Strategy:        diffResp.GetStrategy(),
+		Merged:          diffResp.GetMerged(),
+		TotalTokens:     diffResp.GetTotalTokens(),
+		NonCachedTokens: diffResp.GetNonCachedTokens(),
+		Wall:            wall,
+		DiffBytes:       len(diffResp.GetDiff()),
+		BestWorker:      diffResp.GetBestWorker(),
+		BestScore:       diffResp.GetBestScore(),
+		Error:           errMsg,
+	})
 
 	summary := swarmRunJSON{
 		SwarmID:           created.GetId(),
@@ -479,7 +504,34 @@ func runSwarmWatch(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace
 	if err != nil {
 		return err
 	}
-	return streamEventsToWriter(ctx, sc, atespace, id, *sinceSeq, stdout)
+	streamElapsed, err := streamEventsToWriter(ctx, sc, atespace, id, *sinceSeq, stdout)
+	if err != nil {
+		return err
+	}
+	if diffResp, derr := sc.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Atespace: atespace, Id: id}); derr == nil {
+		wall := streamElapsed
+		if sw, gerr := sc.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Atespace: atespace, Id: id}); gerr == nil {
+			if sw.GetStartTime() != nil && sw.GetFinishTime() != nil {
+				if d := sw.GetFinishTime().AsTime().Sub(sw.GetStartTime().AsTime()); d > 0 {
+					wall = d
+				}
+			}
+		}
+		writeSwarmSummaryTable(stdout, swarmSummaryInfo{
+			SwarmID:         id,
+			State:           formatSwarmState(diffResp.GetState()),
+			Strategy:        diffResp.GetStrategy(),
+			Merged:          diffResp.GetMerged(),
+			TotalTokens:     diffResp.GetTotalTokens(),
+			NonCachedTokens: diffResp.GetNonCachedTokens(),
+			Wall:            wall,
+			DiffBytes:       len(diffResp.GetDiff()),
+			BestWorker:      diffResp.GetBestWorker(),
+			BestScore:       diffResp.GetBestScore(),
+			Error:           diffResp.GetError(),
+		})
+	}
+	return nil
 }
 
 func runSwarmDiff(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout, stderr io.Writer) error {
@@ -907,11 +959,124 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 	return nil
 }
 
-func streamEventsToWriter(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace, id string, sinceSeq int64, w io.Writer) error {
-	shortID := id
-	if len(shortID) > 8 {
-		shortID = shortID[:8]
+type swarmSummaryInfo struct {
+	SwarmID         string
+	State           string
+	Strategy        string
+	Merged          int32
+	TotalTokens     int64
+	NonCachedTokens int64
+	Wall            time.Duration
+	DiffBytes       int
+	BestWorker      string
+	BestScore       float64
+	Error           string
+}
+
+func writeSwarmSummaryTable(w io.Writer, info swarmSummaryInfo) {
+	_, _ = fmt.Fprintln(w, "\n--- Swarm Summary ---")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintf(tw, "Swarm ID:\t%s\n", info.SwarmID)
+	_, _ = fmt.Fprintf(tw, "State:\t%s\n", info.State)
+	_, _ = fmt.Fprintf(tw, "Strategy:\t%s\n", info.Strategy)
+	_, _ = fmt.Fprintf(tw, "Merged:\t%d\n", info.Merged)
+	_, _ = fmt.Fprintf(tw, "Total/NC Tokens:\t%d / %d (%s / %s)\n",
+		info.TotalTokens, info.NonCachedTokens,
+		formatCompactTokens(info.TotalTokens), formatCompactTokens(info.NonCachedTokens))
+	_, _ = fmt.Fprintf(tw, "Wall:\t%.1fs\n", max(info.Wall.Seconds(), 0))
+	_, _ = fmt.Fprintf(tw, "Diff Bytes:\t%d\n", info.DiffBytes)
+	if info.BestWorker != "" {
+		_, _ = fmt.Fprintf(tw, "Best Worker:\t%s (score=%.4f)\n", info.BestWorker, info.BestScore)
 	}
+	if strings.TrimSpace(info.Error) != "" {
+		_, _ = fmt.Fprintf(tw, "Error:\t%s\n", strings.TrimSpace(info.Error))
+	}
+	_ = tw.Flush()
+}
+
+func formatSwarmPhaseBadge(ev *v1alpha1.SwarmEvent) string {
+	kind := strings.ToLower(strings.TrimSpace(ev.GetKind()))
+	worker := strings.TrimSpace(ev.GetWorkerId())
+	msg := strings.ToLower(ev.GetMessage())
+	switch {
+	case kind == "state":
+		return "STATE"
+	case kind == "budget":
+		return "BUDGET"
+	case kind == "error":
+		return "ERROR"
+	case strings.Contains(msg, "tournament round 1 matrix"):
+		return "MATRIX"
+	case worker == "w-test" || strings.HasPrefix(worker, "w-test-") || worker == "w-equiv":
+		return "ORACLE"
+	case worker == "w-review" || worker == "integrator-audit" || strings.Contains(msg, "spec auditor"):
+		return "AUDIT"
+	case strings.HasPrefix(worker, "synth-") || strings.HasPrefix(worker, "integrator-") || strings.HasPrefix(worker, "spec-synth-"):
+		return "SYNTH"
+	case len(worker) == 2 && worker[0] == 'b' && worker[1] >= '0' && worker[1] <= '9':
+		return "BUILD"
+	case strings.HasPrefix(worker, "spec-"):
+		return "SPEC"
+	case kind == "artifact":
+		return "GATE"
+	case kind == "finding":
+		return "FINDING"
+	case kind == "phase":
+		return "PHASE"
+	case kind == "worker":
+		return "WORKER"
+	default:
+		if kind == "" {
+			return "EVENT"
+		}
+		return strings.ToUpper(kind)
+	}
+}
+
+func formatCompactTokens(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.2fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func formatSwarmEventLine(ev *v1alpha1.SwarmEvent, elapsed time.Duration) string {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	tsTag := fmt.Sprintf("[+%.1fs]", elapsed.Seconds())
+	badge := formatSwarmPhaseBadge(ev)
+	worker := strings.TrimSpace(ev.GetWorkerId())
+	if worker == "" {
+		worker = "swarm"
+	}
+	tok := formatCompactTokens(ev.GetTokensUsed())
+	lines := strings.Split(strings.TrimRight(ev.GetMessage(), "\n"), "\n")
+	head := ""
+	if len(lines) > 0 {
+		head = strings.TrimSpace(lines[0])
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%-9s [%-7s] %-16s tok=%-7s %s", tsTag, badge, worker, tok, head)
+	for _, cont := range lines[1:] {
+		if trimmed := strings.TrimSpace(cont); trimmed != "" {
+			fmt.Fprintf(&sb, "\n%-48s %s", "", trimmed)
+		}
+	}
+	return sb.String()
+}
+
+func streamEventsToWriter(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace, id string, sinceSeq int64, w io.Writer) (time.Duration, error) {
+	_, _ = fmt.Fprintf(w, "==> Swarm %s\n", id)
+	var (
+		hasStart  bool
+		startTime time.Time
+		lastTime  time.Time
+	)
 	lastSeq := sinceSeq
 	const maxRetries = 5
 	for attempt := 0; ; attempt++ {
@@ -922,42 +1087,47 @@ func streamEventsToWriter(ctx context.Context, sc v1alpha1.SwarmServiceClient, a
 		})
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return lastTime.Sub(startTime), ctx.Err()
 			}
 			if isRetryableSwarmErr(err) && attempt < maxRetries {
 				time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
 				continue
 			}
-			return fmt.Errorf("stream swarm events %s: %w", id, err)
+			return lastTime.Sub(startTime), fmt.Errorf("stream swarm events %s: %w", id, err)
 		}
 		for {
 			ev, err := stream.Recv()
 			if errors.Is(err, io.EOF) {
-				return nil
+				if !hasStart {
+					return 0, nil
+				}
+				return max(lastTime.Sub(startTime), 0), nil
 			}
 			if err != nil {
 				if ctx.Err() != nil {
-					return ctx.Err()
+					return max(lastTime.Sub(startTime), 0), ctx.Err()
 				}
 				if isRetryableSwarmErr(err) && attempt < maxRetries {
 					break
 				}
-				return fmt.Errorf("receiving swarm event %s: %w", id, err)
+				return max(lastTime.Sub(startTime), 0), fmt.Errorf("receiving swarm event %s: %w", id, err)
 			}
 			if ev.GetSeq() <= lastSeq {
 				continue
 			}
 			lastSeq = ev.GetSeq()
-			ts := ""
+			evTime := time.Now()
 			if ev.GetTimestamp() != nil {
-				ts = ev.GetTimestamp().AsTime().Local().Format("15:04:05")
+				evTime = ev.GetTimestamp().AsTime()
 			}
-			worker := ev.GetWorkerId()
-			if worker == "" {
-				worker = "swarm"
+			if !hasStart {
+				startTime = evTime
+				hasStart = true
 			}
-			_, _ = fmt.Fprintf(w, "[%s %s #%d %s/%s tokens=%d] %s\n",
-				ts, shortID, ev.GetSeq(), ev.GetKind(), worker, ev.GetTokensUsed(), ev.GetMessage())
+			if evTime.After(lastTime) || lastTime.IsZero() {
+				lastTime = evTime
+			}
+			_, _ = fmt.Fprintln(w, formatSwarmEventLine(ev, evTime.Sub(startTime)))
 		}
 		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
 	}

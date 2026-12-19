@@ -51,35 +51,40 @@ var (
 )
 
 // stragglerQuorum cancels slow straggler builders after a grace period once
-// auxiliary workers (w-test or w-equiv) finish and a quorum of >=2 builders
-// have already produced valid non-empty patches.
+// auxiliary workers (w-test / w-test-spec + w-test-chaos / w-equiv) finish and
+// a quorum of >=2 builders have already produced valid non-empty patches.
 type stragglerQuorum struct {
-	mu        sync.Mutex
-	grace     time.Duration
-	total     int
-	quorum    int
-	finished  int
-	withPatch int
-	auxDone   bool
-	timer     *time.Timer
-	stopped   bool
-	triggered bool
-	onCancel  func()
+	mu           sync.Mutex
+	grace        time.Duration
+	total        int
+	quorum       int
+	finished     int
+	withPatch    int
+	auxRemaining int
+	timer        *time.Timer
+	stopped      bool
+	triggered    bool
+	onCancel     func()
 }
 
-func newStragglerQuorum(grace time.Duration, total int, hasAux bool, onCancel func()) *stragglerQuorum {
+func newStragglerQuorum(grace time.Duration, total int, auxCount int, onCancel func()) *stragglerQuorum {
+	if auxCount < 0 {
+		auxCount = 0
+	}
 	return &stragglerQuorum{
-		grace:    grace,
-		total:    total,
-		quorum:   2,
-		auxDone:  !hasAux,
-		onCancel: onCancel,
+		grace:        grace,
+		total:        total,
+		quorum:       2,
+		auxRemaining: auxCount,
+		onCancel:     onCancel,
 	}
 }
 
 func (q *stragglerQuorum) markAuxDone() {
 	q.mu.Lock()
-	q.auxDone = true
+	if q.auxRemaining > 0 {
+		q.auxRemaining--
+	}
 	q.maybeArmLocked()
 	q.mu.Unlock()
 }
@@ -108,7 +113,7 @@ func (q *stragglerQuorum) maybeArmLocked() {
 	if q.timer != nil || q.triggered {
 		return
 	}
-	if q.auxDone && q.withPatch >= q.quorum {
+	if q.auxRemaining == 0 && q.withPatch >= q.quorum {
 		q.timer = time.AfterFunc(q.grace, func() {
 			q.mu.Lock()
 			if q.stopped || q.finished >= q.total || q.triggered {
@@ -513,7 +518,6 @@ func (o *Orchestrator) runTournament(
 		cancelledSiblings atomic.Int64
 		errMu             sync.Mutex
 		workerErr         = make(map[string]string)
-		twOutcomeCh       chan testWriterOutcome
 	)
 	recordErr := func(id, msg string) {
 		msg = strings.TrimSpace(msg)
@@ -525,66 +529,83 @@ func (o *Orchestrator) runTournament(
 		errMu.Unlock()
 	}
 
-	useTW := o.useTournamentTestWriter()
+	var twJobs []testWriterJob
+	if o.useTournamentTestWriter() {
+		twJobs = o.testWriterJobs(StrategyTournament)
+	}
+	twFiles := make([]contractTestFile, len(twJobs))
+	twErrs := make([]string, len(twJobs))
+
 	buildersCtx, cancelBuilders := context.WithCancel(phase1Ctx)
 	defer cancelBuilders()
-	quorum := newStragglerQuorum(o.cfg.StragglerGrace, len(specs), useTW, cancelBuilders)
+	quorum := newStragglerQuorum(o.cfg.StragglerGrace, len(specs), len(twJobs), cancelBuilders)
 	defer quorum.stop()
 
-	// Launch independent adversarial w-test in parallel at t=0 (zero added wall time).
-	if useTW {
-		twOutcomeCh = make(chan testWriterOutcome, 1)
+	// Launch independent adversarial test writer(s) in parallel at t=0 (zero added wall time).
+	for i, job := range twJobs {
 		wg.Add(1)
-		go func() {
+		go func(idx int, j testWriterJob) {
 			defer wg.Done()
 			defer quorum.markAuxDone()
-			defer close(twOutcomeCh)
 			if exceeded, reason := budget.Exceeded(); exceeded {
-				twOutcomeCh <- testWriterOutcome{err: fmt.Errorf("budget exceeded: %s", reason)}
+				twErrs[idx] = fmt.Sprintf("tournament %s skipped: budget exceeded: %s", j.WorkerID, reason)
 				return
 			}
 			if phase1Ctx.Err() != nil {
-				twOutcomeCh <- testWriterOutcome{err: phase1Ctx.Err()}
+				twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, phase1Ctx.Err())
 				return
 			}
 			wt, err := createWorktree(phase1Ctx, o.cfg.RepoDir, origSHA)
 			if err != nil {
-				twOutcomeCh <- testWriterOutcome{err: err}
+				twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, err)
 				return
 			}
 			defer removeWorktree(o.cfg.RepoDir, wt)
 
-			prompt := buildTournamentTestWriterPrompt(o.cfg.Prompt, starterSection, origTestFiles)
+			var prompt string
+			if j.Lens == lensGeneric {
+				prompt = buildTournamentTestWriterPrompt(o.cfg.Prompt, starterSection, origTestFiles)
+			} else {
+				prompt = buildDualTestWriterPrompt(j.Lens, o.cfg.Prompt, starterSection, "", "", nil, origTestFiles, true)
+			}
 			wres, werr := o.cfg.Backend.RunWorker(phase1Ctx, WorkerTask{
-				WorkerID:       "w-test",
+				WorkerID:       j.WorkerID,
 				Role:           "test-writer",
 				Agent:          o.agentForRole("test-writer"),
 				Prompt:         prompt,
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
-				OwnedPaths:     []string{contractTestFilename},
+				OwnedPaths:     []string{j.Filename},
 				BoardURL:       boardURL,
 				Token:          token,
 				Model:          o.cfg.ModelWorker,
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
-				MaxTurns:       o.maxTurnsForRole("test-writer"),
+				MaxTurns:       j.MaxTurns,
 			})
 			budget.AddResult(wres)
 			if werr != nil && strings.TrimSpace(wres.Patch) == "" {
-				twOutcomeCh <- testWriterOutcome{err: werr}
+				twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, werr)
 				return
 			}
 			extractCtx, extractCancel := context.WithTimeout(context.WithoutCancel(phase1Ctx), 5*time.Second)
-			content, cerr := extractContractTest(extractCtx, wt, wres.Patch)
+			content, cerr := extractContractTestFile(extractCtx, wt, wres.Patch, j.Filename, origTestFiles)
 			extractCancel()
-			if cerr != nil && werr != nil {
-				twOutcomeCh <- testWriterOutcome{err: werr}
+			if cerr != nil {
+				if werr != nil {
+					twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, werr)
+				} else {
+					twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, cerr)
+				}
 				return
 			}
-			twOutcomeCh <- testWriterOutcome{content: content, err: cerr}
-		}()
+			twFiles[idx] = contractTestFile{
+				Filename: j.Filename,
+				WorkerID: j.WorkerID,
+				Content:  content,
+			}
+		}(i, job)
 	}
 
 	// Launch N parallel full-package builders at t=0.
@@ -711,23 +732,19 @@ func (o *Orchestrator) runTournament(
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament straggler quorum reached (%d/%d builders finished with patches); cancelled straggler(s) after %s grace", quorum.patchCount(), len(specs), o.cfg.StragglerGrace))
 	}
 
-	var contractTestContent string
-	if twOutcomeCh != nil {
-		twOut := <-twOutcomeCh
-		if twOut.err == nil && strings.TrimSpace(twOut.content) != "" {
-			contractTestContent = twOut.content
-		} else if twOut.err != nil {
-			postBoardFinding(ctx, b, "tournament w-test skipped: "+twOut.err.Error())
+	var contractTests []contractTestFile
+	for i := range twJobs {
+		if strings.TrimSpace(twFiles[i].Content) != "" {
+			contractTests = append(contractTests, twFiles[i])
+		}
+		if twErrs[i] != "" {
+			postBoardFinding(ctx, b, twErrs[i])
 		}
 	}
 
-	// Phase 2: evaluate all builders in parallel against w-test's contract suite.
-	type evalSlot struct {
-		cand        tournamentCandidate
-		cleanedTest string
-		valid       bool
-	}
-	slots := make([]evalSlot, len(rawResults))
+	// Phase 2: evaluate all builders in parallel against the contract test suite
+	// with graceful compile isolation across dual-lens oracle files.
+	slots := make([]tournamentEvalSlot, len(rawResults))
 	var evalWG sync.WaitGroup
 	evalBaseCtx := ctx
 	if evalBaseCtx.Err() != nil {
@@ -740,38 +757,44 @@ func (o *Orchestrator) runTournament(
 		evalWG.Add(1)
 		go func(idx int, r rawBuilderResult) {
 			defer evalWG.Done()
-			evalCtx, cancel := context.WithTimeout(evalBaseCtx, tournamentEvalCmdTimeout*2)
+			evalCtx, cancel := context.WithTimeout(evalBaseCtx, tournamentEvalCmdTimeout*3)
 			defer cancel()
-			prodPatch, cleanedTest, mat, ok := o.evaluateTournamentBuilder(evalCtx, origSHA, origTestFiles, origAPI, contractTestContent, r.patch)
+			ev, ok := o.evaluateTournamentBuilder(evalCtx, origSHA, origTestFiles, origAPI, contractTests, r.patch)
 			if !ok {
-				recordErr(r.spec.id, mat.errMsg)
+				recordErr(r.spec.id, ev.matrix.errMsg)
 				rejected.Add(1)
 				return
 			}
-			slots[idx] = evalSlot{
+			slots[idx] = tournamentEvalSlot{
 				cand: tournamentCandidate{
 					worker:        r.spec.id,
 					order:         r.order,
-					patch:         prodPatch,
+					patch:         ev.prodPatch,
 					summary:       r.summary,
 					partial:       r.partial,
 					salvageReason: r.salvageReason,
-					matrix:        mat,
+					matrix:        ev.matrix,
 				},
-				cleanedTest: cleanedTest,
-				valid:       true,
+				cleanedTests:  ev.cleanedTests,
+				compiledFiles: ev.compiledFiles,
+				failedCompile: ev.failedCompile,
+				collided:      ev.collided,
+				valid:         true,
 			}
 		}(i, rr)
 	}
 	evalWG.Wait()
 
+	activeContractTests, droppedTests := resolveActiveContractTests(contractTests, slots)
+	if len(droppedTests) > 0 {
+		keptNames := contractTestFilenames(activeContractTests)
+		postBoardFinding(ctx, b, fmt.Sprintf("tournament compile isolation: dropped non-compiling contract test %s (kept %s)", strings.Join(droppedTests, ", "), strings.Join(keptNames, ", ")))
+	}
+
 	var candidates []tournamentCandidate
 	for _, sl := range slots {
 		if !sl.valid {
 			continue
-		}
-		if sl.cleanedTest != "" {
-			contractTestContent = sl.cleanedTest
 		}
 		candidates = append(candidates, sl.cand)
 	}
@@ -809,24 +832,32 @@ func (o *Orchestrator) runTournament(
 	}
 	merged.Add(1)
 
-	contractInstalled := false
+	var installedFiles []string
 	cleanedUp := false
 	cleanupContract := func() {
-		if !contractInstalled || cleanedUp {
+		if len(installedFiles) == 0 || cleanedUp {
 			return
 		}
 		cleanedUp = true
-		_, _ = g.RemoveBaseFile(context.WithoutCancel(ctx), contractTestFilename, "swarm: remove temporary contract tests")
+		for i := len(installedFiles) - 1; i >= 0; i-- {
+			_, _ = g.RemoveBaseFile(context.WithoutCancel(ctx), installedFiles[i], "swarm: remove temporary contract tests")
+		}
 	}
 	defer cleanupContract()
 
-	if strings.TrimSpace(contractTestContent) != "" && ctx.Err() == nil {
-		if _, cerr := g.CommitBaseFile(ctx, contractTestFilename, contractTestContent, "swarm(w-test): add temporary contract tests"); cerr == nil {
-			contractInstalled = true
-		} else {
-			postBoardFinding(ctx, b, "tournament contract test install skipped: "+cerr.Error())
+	if ctx.Err() == nil {
+		for _, cf := range activeContractTests {
+			if strings.TrimSpace(cf.Content) == "" {
+				continue
+			}
+			if _, cerr := g.CommitBaseFile(ctx, cf.Filename, cf.Content, fmt.Sprintf("swarm(%s): add temporary contract tests", cf.WorkerID)); cerr == nil {
+				installedFiles = append(installedFiles, cf.Filename)
+			} else {
+				postBoardFinding(ctx, b, fmt.Sprintf("tournament contract test install (%s) skipped: %v", cf.Filename, cerr))
+			}
 		}
 	}
+	contractInstalled := len(installedFiles) > 0
 
 	testFreeNoContract := !contractInstalled &&
 		best.matrix.compiles &&
@@ -841,8 +872,8 @@ func (o *Orchestrator) runTournament(
 			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
 		}
 	} else if testFreeNoContract {
-		// Case A2: w-test failed/timed out on a test-free repo. Avoid wasting Phase 2
-		// on a 0/0 synth round; run w-review + integrator-audit directly against the
+		// Case A2: contract test writers failed/timed out on a test-free repo. Avoid wasting
+		// Phase 2 on a 0/0 synth round; run w-review + integrator-audit directly against the
 		// best compiling, API-clean builder ranked via build + API + vet + diff heuristics.
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament w-test unavailable; running w-review + integrator-audit directly on top compiling builder %s (vet_ok=%v)", best.worker, best.matrix.vetOK))
 		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
@@ -852,9 +883,9 @@ func (o *Orchestrator) runTournament(
 		// Case B: Run Round 2 Cross-Pollination Repair/Synthesis (synth-r2).
 		if ctx.Err() == nil {
 			if exceeded, _ := budget.Exceeded(); !exceeded {
-				best, contractTestContent = o.runTournamentSynthRound(
+				best = o.runTournamentSynthRound(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
-					2, origSHA, origTestFiles, origAPI, best, candidates, contractTestContent, contractInstalled, &merged, &rejected,
+					2, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
 				)
 			}
 		}
@@ -868,9 +899,9 @@ func (o *Orchestrator) runTournament(
 		if !isTournamentAllPass(best.matrix) && !resolvedTestFree && ctx.Err() == nil {
 			if exceeded, _ := budget.Exceeded(); !exceeded {
 				if !pb.enabled || pb.remaining(time.Now()) >= minTournamentSynthR3Remaining {
-					best, contractTestContent = o.runTournamentSynthRound(
+					best = o.runTournamentSynthRound(
 						ctx, b, g, budget, boardURL, liveBoardURL, token,
-						3, origSHA, origTestFiles, origAPI, best, candidates, contractTestContent, contractInstalled, &merged, &rejected,
+						3, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
 					)
 				}
 			}
@@ -913,26 +944,184 @@ func (o *Orchestrator) runTournament(
 	res.Error = "tournament best candidate failed to compile: " + truncateError(best.matrix.output, 1024)
 }
 
+type tournamentEvalSlot struct {
+	cand          tournamentCandidate
+	cleanedTests  map[string]string
+	compiledFiles map[string]bool
+	failedCompile map[string]string
+	collided      bool
+	valid         bool
+}
+
+type tournamentEvalResult struct {
+	prodPatch     string
+	cleanedTests  map[string]string
+	compiledFiles map[string]bool
+	failedCompile map[string]string
+	collided      bool
+	matrix        testMatrix
+}
+
+func unionTestMatrices(mats []testMatrix) testMatrix {
+	out := testMatrix{
+		compiles:     true,
+		testCompiles: true,
+		testCmdOK:    true,
+		passedTests:  make(map[string]bool),
+	}
+	failedSet := make(map[string]bool)
+	var outParts []string
+	for _, m := range mats {
+		if !m.testCmdOK {
+			out.testCmdOK = false
+		}
+		if m.hasDataRace {
+			out.hasDataRace = true
+		}
+		if out.errMsg == "" && m.errMsg != "" {
+			out.errMsg = m.errMsg
+		}
+		for _, f := range m.failedTests {
+			if !failedSet[f] {
+				failedSet[f] = true
+				out.failedTests = append(out.failedTests, f)
+				delete(out.passedTests, f)
+			}
+		}
+		for p := range m.passedTests {
+			if !failedSet[p] {
+				out.passedTests[p] = true
+			}
+		}
+		if trimmed := strings.TrimSpace(m.output); trimmed != "" {
+			outParts = append(outParts, trimmed)
+		}
+	}
+	out.passCount = len(out.passedTests)
+	out.totalCount = out.passCount + len(out.failedTests)
+	out.testCmdOK = out.testCmdOK && !out.hasDataRace
+	out.output = strings.Join(outParts, "\n")
+	return out
+}
+
+func resolveActiveContractTests(contractTests []contractTestFile, slots []tournamentEvalSlot) ([]contractTestFile, []string) {
+	if len(contractTests) == 0 {
+		return nil, nil
+	}
+	updated := make([]contractTestFile, len(contractTests))
+	copy(updated, contractTests)
+
+	compilingSlots := 0
+	compiledBy := make(map[string]int, len(updated))
+	collidedCount := 0
+	for i := range slots {
+		sl := &slots[i]
+		if !sl.valid {
+			continue
+		}
+		for j := range updated {
+			if cleaned, ok := sl.cleanedTests[updated[j].Filename]; ok && strings.TrimSpace(cleaned) != "" {
+				updated[j].Content = cleaned
+			}
+		}
+		if !sl.cand.matrix.compiles {
+			continue
+		}
+		compilingSlots++
+		if sl.collided {
+			collidedCount++
+		}
+		for fname, ok := range sl.compiledFiles {
+			if ok {
+				compiledBy[fname]++
+			}
+		}
+	}
+
+	var active []contractTestFile
+	var dropped []string
+	if len(updated) > 1 && compilingSlots > 0 {
+		for _, cf := range updated {
+			if compiledBy[cf.Filename] > 0 {
+				active = append(active, cf)
+			} else {
+				dropped = append(dropped, cf.Filename)
+			}
+		}
+		if len(active) == 0 {
+			// None compiled on any builder; still drop files with Go syntax errors
+			// while retaining syntactically valid files (e.g. missing exported API).
+			dropped = nil
+			for _, cf := range updated {
+				if parsesGoTestSource(cf.Filename, cf.Content) {
+					active = append(active, cf)
+				} else {
+					dropped = append(dropped, cf.Filename)
+				}
+			}
+		} else if len(active) > 1 && collidedCount == compilingSlots {
+			// Both compiled individually on every builder but collided when
+			// combined; keep the primary spec oracle on the staging branch so
+			// synth-r2 can run `go test ./...` cleanly.
+			for _, cf := range active[1:] {
+				dropped = append(dropped, cf.Filename)
+			}
+			active = active[:1]
+		}
+	} else {
+		active = updated
+	}
+
+	// If an active contract file compiled on at least one builder, ensure any
+	// other compiling builder that failed to compile that file cannot falsely
+	// claim 100% pass from a fallback subset.
+	if len(active) > 1 {
+		for i := range slots {
+			sl := &slots[i]
+			if !sl.valid || !sl.cand.matrix.compiles || len(sl.compiledFiles) == 0 {
+				continue
+			}
+			for _, cf := range active {
+				if sl.compiledFiles[cf.Filename] {
+					continue
+				}
+				failName := "compile:" + cf.Filename
+				sl.cand.matrix.failedTests = append(sl.cand.matrix.failedTests, failName)
+				sl.cand.matrix.totalCount++
+				sl.cand.matrix.testCmdOK = false
+				if cerrOut := strings.TrimSpace(sl.failedCompile[cf.Filename]); cerrOut != "" {
+					if sl.cand.matrix.output != "" {
+						sl.cand.matrix.output += "\n"
+					}
+					sl.cand.matrix.output += fmt.Sprintf("--- %s compile error ---\n%s", cf.Filename, cerrOut)
+				}
+			}
+		}
+	}
+
+	return active, dropped
+}
+
 func (o *Orchestrator) evaluateTournamentBuilder(
 	ctx context.Context,
 	origSHA string,
 	origTestFiles map[string]struct{},
 	origAPI gate.OrigAPISnapshot,
-	contractTestContent string,
+	contractTests []contractTestFile,
 	rawPatch string,
-) (prodPatch string, cleanedContractTest string, mat testMatrix, ok bool) {
+) (tournamentEvalResult, bool) {
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, origSHA)
 	if err != nil {
-		return "", "", testMatrix{errMsg: err.Error()}, false
+		return tournamentEvalResult{matrix: testMatrix{errMsg: err.Error()}}, false
 	}
 	defer removeWorktree(o.cfg.RepoDir, wt)
 
 	if out, aerr := applyPatchInDir(ctx, wt, rawPatch); aerr != nil {
-		return "", "", testMatrix{errMsg: fmt.Sprintf("patch apply failed: %v (%s)", aerr, strings.TrimSpace(out))}, false
+		return tournamentEvalResult{matrix: testMatrix{errMsg: fmt.Sprintf("patch apply failed: %v (%s)", aerr, strings.TrimSpace(out))}}, false
 	}
 
 	// Strip agent-created *_test.go files (preserving starter tests) so helper
-	// symbols like fakeClock never collide with w-test's swarm_contract_test.go.
+	// symbols like fakeClock never collide with orchestrator contract tests.
 	_, _ = gate.StripNewTestFilesFromDir(wt, origTestFiles)
 
 	env := withLocalToolchainEnv(o.cfg.Env)
@@ -957,7 +1146,7 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 
 	prodPatch, perr := gate.CaptureDiff(ctx, wt)
 	if perr != nil || strings.TrimSpace(prodPatch) == "" {
-		return "", "", testMatrix{errMsg: "empty production patch after stripping test files"}, false
+		return tournamentEvalResult{matrix: testMatrix{errMsg: "empty production patch after stripping test files"}}, false
 	}
 	diffIssues := countDiffLintIssues(prodPatch)
 
@@ -966,31 +1155,37 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 		if len(apiViolations) > 0 {
 			out = gate.FormatAPIViolations(apiViolations) + "\n\n" + out
 		}
-		return prodPatch, "", testMatrix{
-			compiles:      false,
-			compileErrors: countCompileErrors(buildOut),
-			apiViolations: apiViolations,
-			diffIssues:    diffIssues,
-			passedTests:   make(map[string]bool),
-			output:        out,
-			errMsg:        "go build ./... failed",
+		return tournamentEvalResult{
+			prodPatch: prodPatch,
+			matrix: testMatrix{
+				compiles:      false,
+				compileErrors: countCompileErrors(buildOut),
+				apiViolations: apiViolations,
+				diffIssues:    diffIssues,
+				passedTests:   make(map[string]bool),
+				output:        out,
+				errMsg:        "go build ./... failed",
+			},
 		}, true
 	}
 
 	if !hasGo {
-		return prodPatch, "", testMatrix{
-			compiles:      true,
-			testCompiles:  true,
-			testCmdOK:     true,
-			vetOK:         true,
-			apiViolations: apiViolations,
-			diffIssues:    diffIssues,
-			passedTests:   make(map[string]bool),
+		return tournamentEvalResult{
+			prodPatch: prodPatch,
+			matrix: testMatrix{
+				compiles:      true,
+				testCompiles:  true,
+				testCmdOK:     true,
+				vetOK:         true,
+				apiViolations: apiViolations,
+				diffIssues:    diffIssues,
+				passedTests:   make(map[string]bool),
+			},
 		}, true
 	}
 
-	// Run go vet ./... before installing w-test so compiling builders can be
-	// ranked cleanly even when w-test fails or times out.
+	// Run go vet ./... before installing contract tests so compiling builders
+	// can be ranked cleanly even when contract tests fail or time out.
 	vetOut, vetErr := o.runEvalCmd(ctx, wt, env, tournamentVetCmdTimeout, "go", "vet", "./...")
 	vetOK := vetErr == nil
 	vetIssues := 0
@@ -998,32 +1193,78 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 		vetIssues = countVetIssues(vetOut)
 	}
 
-	wroteContract := false
-	if strings.TrimSpace(contractTestContent) != "" {
-		if werr := os.WriteFile(filepath.Join(wt, contractTestFilename), []byte(contractTestContent), 0o644); werr == nil {
-			wroteContract = true
-		}
-	}
+	cleanedTests := make(map[string]string)
+	compiledFiles := make(map[string]bool)
+	failedCompile := make(map[string]string)
 
-	testOut, testErr := o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
-	if testErr != nil {
-		if cleaned, cerr := gate.CleanUnusedImports(wt, testOut); cerr == nil && cleaned {
-			testOut, testErr = o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
-			if wroteContract {
-				if data, rerr := os.ReadFile(filepath.Join(wt, contractTestFilename)); rerr == nil && len(bytes.TrimSpace(data)) > 0 {
-					cleanedContractTest = string(data)
+	runSubset := func(subset []contractTestFile) testMatrix {
+		for _, cf := range contractTests {
+			_ = os.Remove(filepath.Join(wt, cf.Filename))
+		}
+		var written []contractTestFile
+		for _, cf := range subset {
+			if strings.TrimSpace(cf.Content) == "" {
+				continue
+			}
+			if werr := os.WriteFile(filepath.Join(wt, cf.Filename), []byte(cf.Content), 0o644); werr == nil {
+				written = append(written, cf)
+			}
+		}
+		testOut, testErr := o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+		if testErr != nil {
+			if cleaned, cerr := gate.CleanUnusedImports(wt, testOut); cerr == nil && cleaned {
+				testOut, testErr = o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+				for _, cf := range written {
+					if data, rerr := os.ReadFile(filepath.Join(wt, cf.Filename)); rerr == nil && len(bytes.TrimSpace(data)) > 0 {
+						cleanedTests[cf.Filename] = string(data)
+					}
+					_ = os.Remove(filepath.Join(wt, cf.Filename))
 				}
-				_ = os.Remove(filepath.Join(wt, contractTestFilename))
 				if updatedPatch, uerr := gate.CaptureDiff(ctx, wt); uerr == nil && strings.TrimSpace(updatedPatch) != "" {
 					prodPatch = updatedPatch
 				}
-			} else if updatedPatch, uerr := gate.CaptureDiff(ctx, wt); uerr == nil && strings.TrimSpace(updatedPatch) != "" {
-				prodPatch = updatedPatch
+			}
+		}
+		return parseGoTestMatrix(testOut, true, testErr)
+	}
+
+	var mat testMatrix
+	collided := false
+	if len(contractTests) == 0 {
+		mat = runSubset(nil)
+	} else {
+		mat = runSubset(contractTests)
+		if mat.testCompiles {
+			for _, cf := range contractTests {
+				compiledFiles[cf.Filename] = true
+			}
+		} else if len(contractTests) == 1 {
+			failedCompile[contractTests[0].Filename] = mat.output
+		} else {
+			// Graceful compile isolation: test each contract file individually
+			// so a syntax/helper error in one lens never blanks out the oracle.
+			var compilingMats []testMatrix
+			for _, cf := range contractTests {
+				subMat := runSubset([]contractTestFile{cf})
+				if subMat.testCompiles {
+					compiledFiles[cf.Filename] = true
+					compilingMats = append(compilingMats, subMat)
+				} else {
+					failedCompile[cf.Filename] = subMat.output
+				}
+			}
+			switch len(compilingMats) {
+			case 1:
+				mat = compilingMats[0]
+			case 0:
+				// Neither test file compiled; keep combined output.
+			default:
+				collided = true
+				mat = unionTestMatrices(compilingMats)
 			}
 		}
 	}
 
-	mat = parseGoTestMatrix(testOut, true, testErr)
 	if !mat.testCmdOK {
 		mat.output = fastagent.DistillGoroutineDump(mat.output)
 	}
@@ -1035,7 +1276,14 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	if len(apiViolations) > 0 {
 		mat.output = gate.FormatAPIViolations(apiViolations) + "\n\n" + mat.output
 	}
-	return prodPatch, cleanedContractTest, mat, true
+	return tournamentEvalResult{
+		prodPatch:     prodPatch,
+		cleanedTests:  cleanedTests,
+		compiledFiles: compiledFiles,
+		failedCompile: failedCompile,
+		collided:      collided,
+		matrix:        mat,
+	}, true
 }
 
 func (o *Orchestrator) runTournamentSynthRound(
@@ -1050,17 +1298,17 @@ func (o *Orchestrator) runTournamentSynthRound(
 	origAPI gate.OrigAPISnapshot,
 	best tournamentCandidate,
 	allCandidates []tournamentCandidate,
-	contractTestContent string,
-	contractInstalled bool,
+	installedFiles []string,
 	merged *atomic.Int64,
 	rejected *atomic.Int64,
-) (tournamentCandidate, string) {
+) tournamentCandidate {
 	workerID := fmt.Sprintf("synth-r%d", round)
 	baseSHA := g.BaseSHA()
+	contractInstalled := len(installedFiles) > 0
 
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
-		return best, contractTestContent
+		return best
 	}
 	var basePatch string
 	if baseSHA != origSHA {
@@ -1071,7 +1319,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 
 	hints := collectCrossPollinationHints(best, allCandidates)
 	starterSection := FormatStarterFiles(wt)
-	prompt := buildTournamentSynthPrompt(o.cfg.Prompt, round, best, hints, starterSection, contractInstalled)
+	prompt := buildTournamentSynthPrompt(o.cfg.Prompt, round, best, hints, starterSection, installedFiles)
 
 	wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       workerID,
@@ -1109,37 +1357,39 @@ func (o *Orchestrator) runTournamentSynthRound(
 			rejected.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("%s failed: %v; keeping %s (%d/%d)", workerID, werr, best.worker, best.matrix.passCount, best.matrix.totalCount))
 		}
-		return best, contractTestContent
+		return best
 	}
 	if salvaged {
 		postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", workerID, len(patch), truncateError(werr.Error(), 160)))
 	}
-	if contractInstalled && patchDeletesFile(patch, contractTestFilename) {
-		rejected.Add(1)
-		postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: attempted to delete %s; keeping %s", workerID, contractTestFilename, best.worker))
-		return best, contractTestContent
+	if contractInstalled {
+		if deletedFile, ok := patchDeletesAnyFile(patch, installedFiles); ok {
+			rejected.Add(1)
+			postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: attempted to delete %s; keeping %s", workerID, deletedFile, best.worker))
+			return best
+		}
 	}
 
 	// Evaluate synth patch in an isolated temp worktree BEFORE committing to g
 	// so strict monotonic regression protection never mutates baseSHA on failure.
 	evalWT, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
-		return best, contractTestContent
+		return best
 	}
 	defer removeWorktree(o.cfg.RepoDir, evalWT)
 
 	if out, aerr := applyPatchInDir(ctx, evalWT, patch); aerr != nil {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s patch apply failed (%s); keeping %s", workerID, truncateError(out, 200), best.worker))
-		return best, contractTestContent
+		return best
 	}
 
 	if contractInstalled {
-		_, _ = gate.StripNewTestFilesFromDir(evalWT, origTestFiles, contractTestFilename)
-		if !hasValidContractTests(evalWT) {
+		_, _ = gate.StripNewTestFilesFromDir(evalWT, origTestFiles, installedFiles...)
+		if badFile, ok := invalidContractTestFile(evalWT, installedFiles); ok {
 			rejected.Add(1)
-			postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: removed all tests from %s; keeping %s", workerID, contractTestFilename, best.worker))
-			return best, contractTestContent
+			postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: removed all tests from %s; keeping %s", workerID, badFile, best.worker))
+			return best
 		}
 	} else {
 		_, _ = gate.StripNewTestFilesFromDir(evalWT, origTestFiles)
@@ -1166,14 +1416,14 @@ func (o *Orchestrator) runTournamentSynthRound(
 	if !synthCompiles {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s broke compilation (%s); rejected to preserve %s (%d/%d)", workerID, truncateError(buildOut, 240), best.worker, best.matrix.passCount, best.matrix.totalCount))
-		return best, contractTestContent
+		return best
 	}
 
 	synthAPIViolations := gate.CheckExportedAPI(origAPI, evalWT)
 	if len(synthAPIViolations) > 0 {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s violated exported API contract (%s); rejected to preserve %s", workerID, truncateError(gate.FormatAPIViolations(synthAPIViolations), 240), best.worker))
-		return best, contractTestContent
+		return best
 	}
 
 	var synthMatrix testMatrix
@@ -1201,12 +1451,12 @@ func (o *Orchestrator) runTournamentSynthRound(
 	if !isTournamentImproved(best.matrix, synthMatrix) {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s did not improve (%d/%d vs %s %d/%d); keeping %s", workerID, synthMatrix.passCount, synthMatrix.totalCount, best.worker, best.matrix.passCount, best.matrix.totalCount, best.worker))
-		return best, contractTestContent
+		return best
 	}
 
 	cleanPatch, cerr := gate.CaptureDiff(ctx, evalWT)
 	if cerr != nil || strings.TrimSpace(cleanPatch) == "" {
-		return best, contractTestContent
+		return best
 	}
 	gres := g.Submit(ctx, gate.Submission{
 		Worker:     workerID,
@@ -1218,25 +1468,20 @@ func (o *Orchestrator) runTournamentSynthRound(
 	if !gres.Accepted {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s commit rejected (%s); keeping %s", workerID, gres.Error, best.worker))
-		return best, contractTestContent
+		return best
 	}
 
 	merged.Add(1)
-	if contractInstalled {
-		if data, rerr := os.ReadFile(filepath.Join(o.cfg.RepoDir, contractTestFilename)); rerr == nil && len(bytes.TrimSpace(data)) > 0 {
-			contractTestContent = string(data)
-		}
-	}
 	postBoardFinding(ctx, b, fmt.Sprintf("%s improved tournament winner: %d/%d -> %d/%d", workerID, best.matrix.passCount, best.matrix.totalCount, synthMatrix.passCount, synthMatrix.totalCount))
 
-	fullProdPatch, _ := gitDiffExcluding(ctx, o.cfg.RepoDir, origSHA, g.BaseSHA(), contractTestFilename)
+	fullProdPatch, _ := gitDiffExcludingFiles(ctx, o.cfg.RepoDir, origSHA, g.BaseSHA(), installedFiles)
 	return tournamentCandidate{
 		worker:  workerID,
 		order:   best.order,
 		patch:   fullProdPatch,
 		summary: wres.Summary,
 		matrix:  synthMatrix,
-	}, contractTestContent
+	}
 }
 
 func collectCrossPollinationHints(best tournamentCandidate, all []tournamentCandidate) []crossPollinationHint {
@@ -1312,7 +1557,7 @@ func buildTournamentSynthPrompt(
 	best tournamentCandidate,
 	hints []crossPollinationHint,
 	starterSection string,
-	contractInstalled bool,
+	installedFiles []string,
 ) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
@@ -1366,8 +1611,9 @@ func buildTournamentSynthPrompt(
 
 	sb.WriteString("\nInstructions:\n")
 	sb.WriteString("- Fix all failing tests, compile errors, and race conditions directly in the implementation files.\n")
-	if contractInstalled {
-		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", contractTestFilename, contractTestFilename)
+	if len(installedFiles) > 0 {
+		filesLabel := strings.Join(installedFiles, ", ")
+		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
 	}
 	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
 	if starterSection != "" {

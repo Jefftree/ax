@@ -15,11 +15,9 @@
 package orchestrator
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -31,10 +29,11 @@ import (
 )
 
 const (
-	DefaultAuditorMaxTurns = 4
-	maxAuditDiffBytes      = 40 * 1024
-	maxAuditTestBytes      = 24 * 1024
-	maxAuditGaps           = 5
+	DefaultAuditorMaxTurns   = 4
+	maxAuditDiffBytes        = 40 * 1024
+	maxAuditTestBytes        = 24 * 1024
+	maxAuditPerDualTestBytes = 16 * 1024
+	maxAuditGaps             = 5
 )
 
 var auditRaceVerifyCmd = []string{"go", "test", "-race", "-count=1", "-timeout", "45s", "./..."}
@@ -81,16 +80,14 @@ func (o *Orchestrator) runSpecAudit(
 	}
 
 	baseSHA := g.BaseSHA()
-	diff, err := gitDiffExcluding(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA, contractTestFilename)
+	contractTests := readInstalledContractTests(o.cfg.RepoDir)
+	contractFilenames := contractTestFilenames(contractTests)
+	hasContractTest := len(contractFilenames) > 0
+
+	diff, err := gitDiffExcludingFiles(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA, contractFilenames)
 	if err != nil {
 		postBoardFinding(ctx, b, "spec auditor skipped: diff failed: "+err.Error())
 		return
-	}
-	contractTestBytes, ctErr := os.ReadFile(filepath.Join(o.cfg.RepoDir, contractTestFilename))
-	hasContractTest := ctErr == nil && len(bytes.TrimSpace(contractTestBytes)) > 0
-	var contractTestStr string
-	if hasContractTest {
-		contractTestStr = string(contractTestBytes)
 	}
 
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
@@ -105,7 +102,7 @@ func (o *Orchestrator) runSpecAudit(
 	}
 
 	auditCtx, cancelAudit := withPhaseTimeout(ctx, pb.auditorTimeout(time.Now()))
-	auditPrompt := buildSpecAuditPrompt(o.cfg.Prompt, diff, contractTestStr)
+	auditPrompt := buildSpecAuditPrompt(o.cfg.Prompt, diff, contractTests)
 	wres, werr := o.cfg.Backend.RunWorker(auditCtx, WorkerTask{
 		WorkerID:       "w-review",
 		Role:           "auditor",
@@ -154,7 +151,7 @@ func (o *Orchestrator) runSpecAudit(
 	if err != nil {
 		return
 	}
-	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatStarterFiles(iwt), hasContractTest)
+	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatStarterFiles(iwt), contractFilenames)
 	ires, ierr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       "integrator-audit",
 		Role:           "integrator",
@@ -187,9 +184,11 @@ func (o *Orchestrator) runSpecAudit(
 	if salvaged {
 		postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from integrator-audit (%d bytes) after: %s", len(patch), truncateError(ierr.Error(), 160)))
 	}
-	if hasContractTest && patchDeletesFile(patch, contractTestFilename) {
-		postBoardFinding(ctx, b, "integrator-audit rejected: attempted to delete "+contractTestFilename)
-		return
+	if hasContractTest {
+		if deletedFile, ok := patchDeletesAnyFile(patch, contractFilenames); ok {
+			postBoardFinding(ctx, b, "integrator-audit rejected: attempted to delete "+deletedFile)
+			return
+		}
 	}
 
 	gres := g.Submit(ctx, gate.Submission{
@@ -203,10 +202,12 @@ func (o *Orchestrator) runSpecAudit(
 		postBoardFinding(ctx, b, "integrator-audit patch rejected: "+gres.Error)
 		return
 	}
-	if hasContractTest && !hasValidContractTests(o.cfg.RepoDir) {
-		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-		postBoardFinding(ctx, b, "integrator-audit rolled back: removed all tests from "+contractTestFilename)
-		return
+	if hasContractTest {
+		if badFile, ok := invalidContractTestFile(o.cfg.RepoDir, contractFilenames); ok {
+			_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
+			postBoardFinding(ctx, b, "integrator-audit rolled back: removed all tests from "+badFile)
+			return
+		}
 	}
 	if builds, _ := g.CheckGoBuild(ctx); !builds {
 		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
@@ -224,19 +225,29 @@ func (o *Orchestrator) runSpecAudit(
 	postBoardFinding(ctx, b, fmt.Sprintf("integrator-audit resolved %d spec audit gap(s) and passed under -race -count=1", len(audit.Gaps)))
 }
 
-func buildSpecAuditPrompt(rootPrompt, diff, contractTest string) string {
+func buildSpecAuditPrompt(rootPrompt, diff string, contractTests []contractTestFile) string {
 	var sb strings.Builder
-	sb.WriteString("You are an adversarial specification auditor (w-review).\n")
-	if strings.TrimSpace(contractTest) != "" {
-		sb.WriteString("Your job is to inspect PROMPT.md, the current implementation git diff, and swarm_contract_test.go to identify concrete missing requirements, subtle concurrency/edge-case bugs, or untested spec invariants.\n")
+	sb.WriteString("You are an adversarial requirement-checklist specification auditor (w-review).\n")
+	if len(contractTests) > 0 {
+		names := contractTestFilenames(contractTests)
+		fmt.Fprintf(&sb, "Your job is to perform a deterministic requirement-by-requirement coverage audit across PROMPT.md, the current implementation git diff, and the contract test suite (%s).\n", strings.Join(names, ", "))
 	} else {
-		sb.WriteString("Your job is to inspect PROMPT.md and the current implementation git diff to identify concrete missing requirements, subtle concurrency/edge-case bugs, or broken spec invariants.\n")
+		sb.WriteString("Your job is to perform a deterministic requirement-by-requirement coverage audit across PROMPT.md and the current implementation git diff.\n")
 	}
-	sb.WriteString("Do NOT edit files and do NOT run tests.\n")
-	sb.WriteString("Reply with ONLY a single compact JSON object matching this exact schema (no prose outside the JSON):\n")
-	sb.WriteString(`{"verdict": "PASS" | "GAPS", "gaps": ["concrete missing requirement or subtle concurrency edge case not yet tested or broken in diff"]}`)
+	sb.WriteString("Do NOT edit files and do NOT run tests.\n\n")
+	sb.WriteString("Audit method (execute systematically before emitting JSON):\n")
+	sb.WriteString("1. Extract every distinct concrete requirement, exported API behavior, error code, SQL/protocol clause, boundary condition, durability/reopen invariant, and concurrency/lifecycle rule from PROMPT.md.\n")
+	if len(contractTests) > 0 {
+		sb.WriteString("2. For EACH requirement, check BOTH: (a) is it accurately and completely implemented in the git diff, AND (b) is it explicitly tested and asserted in swarm_contract_*_test.go?\n")
+		sb.WriteString("3. Flag any requirement that is missing/broken in the diff OR untested in swarm_contract_*_test.go, prioritizing: (i) wrong/missing spec behavior or error codes, (ii) untested spec clauses or boundary values, and (iii) untested concurrency, crash+reopen, partition, backpressure/deadlock, or lifecycle edge cases.\n")
+	} else {
+		sb.WriteString("2. For EACH requirement, verify whether it is accurately and completely implemented in the git diff.\n")
+		sb.WriteString("3. Flag any requirement that is missing, broken, or vulnerable to error-code, boundary, durability/reopen, or concurrency/race bugs.\n")
+	}
+	sb.WriteString("\nReply with ONLY a single compact JSON object matching this exact schema (no prose outside the JSON):\n")
+	sb.WriteString(`{"verdict": "PASS" | "GAPS", "gaps": ["concrete missing/broken requirement or untested spec clause naming the exact PROMPT.md requirement"]}`)
 	sb.WriteString("\n\nRules:\n")
-	sb.WriteString("- Return \"verdict\": \"PASS\" and \"gaps\": [] if every requirement in PROMPT.md is implemented correctly and covered by tests.\n")
+	sb.WriteString("- Return \"verdict\": \"PASS\" and \"gaps\": [] ONLY if every concrete requirement in PROMPT.md is both implemented correctly in the diff and explicitly covered by tests.\n")
 	sb.WriteString("- Otherwise return \"verdict\": \"GAPS\" with at most 5 specific, high-signal, actionable gaps (skip style nits or non-requirements).\n")
 	fmt.Fprintf(&sb, "\nPROMPT.md specification:\n%s\n", rootPrompt)
 	if trimmedDiff := strings.TrimSpace(diff); trimmedDiff != "" {
@@ -244,13 +255,19 @@ func buildSpecAuditPrompt(rootPrompt, diff, contractTest string) string {
 	} else {
 		sb.WriteString("\nCurrent git diff: (empty)\n")
 	}
-	if trimmedTest := strings.TrimSpace(contractTest); trimmedTest != "" {
-		fmt.Fprintf(&sb, "\nCurrent %s:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(trimmedTest, maxAuditTestBytes))
+	perFileBudget := maxAuditTestBytes
+	if len(contractTests) > 1 {
+		perFileBudget = maxAuditPerDualTestBytes
+	}
+	for _, cf := range contractTests {
+		if trimmedTest := strings.TrimSpace(cf.Content); trimmedTest != "" {
+			fmt.Fprintf(&sb, "\nCurrent %s:\n```go\n%s\n```\n", cf.Filename, truncateHeadTailError(trimmedTest, perFileBudget))
+		}
 	}
 	return sb.String()
 }
 
-func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection string, hasContractTest bool) string {
+func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection string, contractFiles []string) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
@@ -259,15 +276,16 @@ func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection str
 		fmt.Fprintf(&sb, "%d. %s\n", i+1, gap)
 	}
 	sb.WriteString("\nInstructions:\n")
-	if hasContractTest {
-		fmt.Fprintf(&sb, "- Add targeted, concurrent `-race` stress tests (spawning multiple goroutines exercising every newly-fixed gap, flush/compaction/background/lifecycle, and read/write path concurrently — not just single-threaded tests) to %s covering each gap above.\n", contractTestFilename)
+	if len(contractFiles) > 0 {
+		filesLabel := strings.Join(contractFiles, ", ")
+		fmt.Fprintf(&sb, "- Add targeted, concurrent `-race` stress tests (spawning multiple goroutines exercising every newly-fixed gap, flush/compaction/background/lifecycle, and read/write path concurrently — not just single-threaded tests) to %s covering each gap above (keep `spec*` / `chaos*` helper prefixes distinct if both files exist so symbols never collide).\n", filesLabel)
 	} else {
 		sb.WriteString("- Add temporary concurrent `-race` stress tests (multiple goroutines exercising every newly-fixed gap and background/read/write path concurrently) to verify your changes before calling done.\n")
 	}
 	sb.WriteString("- Fix any uncovered bugs or missing requirements in the implementation files without introducing data races (never mix atomic and non-atomic access on shared fields or read mutable shared state outside the protecting lock).\n")
 	sb.WriteString("- Do NOT change or remove any starter exported function, method, struct field, or interface signature.\n")
-	if hasContractTest {
-		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken existing passing tests.\n", contractTestFilename)
+	if len(contractFiles) > 0 {
+		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken existing passing tests.\n", strings.Join(contractFiles, ", "))
 	}
 	sb.WriteString("- Run `go test -race -count=1 -timeout 45s ./...` at the repo root until all tests pass with zero data races, then call done.\n")
 	if starterSection != "" {
@@ -326,10 +344,17 @@ func parseSpecAuditResult(raw string) (*SpecAuditResult, error) {
 	return &SpecAuditResult{Verdict: "GAPS", Gaps: cleaned}, nil
 }
 
-func gitDiffExcluding(ctx context.Context, repoDir, fromSHA, toSHA, excludePath string) (string, error) {
+func gitDiffExcludingFiles(ctx context.Context, repoDir, fromSHA, toSHA string, excludePaths []string) (string, error) {
 	args := []string{"-C", repoDir, "diff", fromSHA, toSHA}
-	if excludePath != "" {
-		args = append(args, "--", ".", ":!"+filepath.ToSlash(filepath.Clean(excludePath)))
+	var excludes []string
+	for _, p := range excludePaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			excludes = append(excludes, ":!"+filepath.ToSlash(filepath.Clean(trimmed)))
+		}
+	}
+	if len(excludes) > 0 {
+		args = append(args, "--", ".")
+		args = append(args, excludes...)
 	}
 	out, err := exec.CommandContext(ctx, "git", args...).Output()
 	if err != nil {

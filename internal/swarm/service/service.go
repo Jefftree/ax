@@ -912,6 +912,11 @@ func (s *Service) executeSwarm(
 	if req.WithTestWriter != nil {
 		withTW = req.GetWithTestWriter()
 	}
+	var withDualOracle *bool
+	if req.WithDualTestOracle != nil {
+		v := req.GetWithDualTestOracle()
+		withDualOracle = &v
+	}
 	withSA := true
 	if req.WithSpecAuditor != nil {
 		withSA = req.GetWithSpecAuditor()
@@ -967,6 +972,7 @@ func (s *Service) executeSwarm(
 		WallBudget:          wallBudget,
 		StragglerGrace:      stragglerGrace,
 		WithTestWriter:      &withTW,
+		WithDualTestOracle:  withDualOracle,
 		WithSpecAuditor:     &withSA,
 		StopOnFirstPass:     &stopFirst,
 		Rounds:              int(req.GetRounds()),

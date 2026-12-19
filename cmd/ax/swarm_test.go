@@ -359,3 +359,136 @@ func TestAXSwarmCLIStragglerGraceFlag(t *testing.T) {
 		t.Fatal("expected error for negative --straggler-grace")
 	}
 }
+
+func TestAXSwarmCLILiveProgressAndDualOracleFlag(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		workers []string
+	)
+	sc := startTestSwarmCLI(t, func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		mu.Lock()
+		workers = append(workers, task.WorkerID)
+		mu.Unlock()
+		switch task.WorkerID {
+		case "b1", "b2":
+			fixed := "package greeter\n\nfunc Greet(name string) string { return \"hello \" + name }\n"
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "greet.go"), []byte(fixed), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			return orchestrator.WorkerResult{Summary: "fixed Greet", Tokens: 400, CachedTokens: 100}, nil
+		case "w-test-spec":
+			src := "package greeter\n\nimport \"testing\"\n\nfunc TestSpec_Greet(t *testing.T) { if Greet(\"ax\") != \"hello ax\" { t.Fatal(\"bad\") } }\n"
+			return orchestrator.WorkerResult{Summary: "spec", Tokens: 100, CachedTokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+		case "w-test-chaos":
+			src := "package greeter\n\nimport \"testing\"\n\nfunc TestChaos_Greet(t *testing.T) { if Greet(\"\") != \"hello \" { t.Fatal(\"bad\") } }\n"
+			return WorkerResultWithTokens("chaos", 100, 20), os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
+		case "w-test":
+			src := "package greeter\n\nimport \"testing\"\n\nfunc TestLegacy_Greet(t *testing.T) { if Greet(\"ax\") != \"hello ax\" { t.Fatal(\"bad\") } }\n"
+			return WorkerResultWithTokens("legacy", 100, 20), os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+		default:
+			return orchestrator.WorkerResult{}, nil
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. Dual oracle enabled (default in tournament) + verify live progress & summary table on stderr,
+	//    while stdout emits ONLY the single unchanged JSON line.
+	taskDir := writeSampleTaskDir(t)
+	var stdout, stderr bytes.Buffer
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-dual-1",
+		"--dir", taskDir,
+		"--mode", "tournament",
+		"--workers", "2",
+		"--with-spec-auditor=false",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm run tournament dual: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	// Stdout must be strictly a single JSON line parseable as swarmRunJSON.
+	stdoutLines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(stdoutLines) != 1 {
+		t.Fatalf("expected exactly 1 JSON line on stdout, got %d:\n%s", len(stdoutLines), stdout.String())
+	}
+	var runOut swarmRunJSON
+	if err := json.Unmarshal([]byte(stdoutLines[0]), &runOut); err != nil {
+		t.Fatalf("stdout JSON invalid %q: %v", stdoutLines[0], err)
+	}
+	if runOut.SwarmID != "cli-dual-1" || runOut.Strategy != "tournament" || runOut.State != "Succeeded" {
+		t.Fatalf("unexpected stdout summary: %+v", runOut)
+	}
+
+	// Stderr must have structured live progress badges, elapsed timestamps, and crisp summary table.
+	errText := stderr.String()
+	for _, want := range []string{
+		"==> Swarm cli-dual-1",
+		"[+",
+		"[STATE  ]",
+		"[ORACLE ]",
+		"[BUILD  ]",
+		"[MATRIX ]",
+		"--- Swarm Summary ---",
+		"Swarm ID:",
+		"cli-dual-1",
+		"State:",
+		"Succeeded",
+		"Strategy:",
+		"tournament",
+		"Merged:",
+		"Total/NC Tokens:",
+		"Wall:",
+		"Diff Bytes:",
+	} {
+		if !strings.Contains(errText, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, errText)
+		}
+	}
+
+	mu.Lock()
+	joined := strings.Join(workers, ",")
+	workers = nil
+	mu.Unlock()
+	if !strings.Contains(joined, "w-test-spec") || !strings.Contains(joined, "w-test-chaos") {
+		t.Fatalf("expected dual oracle workers w-test-spec and w-test-chaos, got %s", joined)
+	}
+
+	// Verify `ax swarm watch` also emits structured elapsed lines and final summary table.
+	stdout.Reset()
+	stderr.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "watch", []string{"cli-dual-1"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm watch: %v", err)
+	}
+	watchOut := stdout.String()
+	for _, want := range []string{"[+", "[ORACLE ]", "[MATRIX ]", "--- Swarm Summary ---", "Diff Bytes:", "swarm succeeded"} {
+		if !strings.Contains(watchOut, want) {
+			t.Fatalf("watch output missing %q:\n%s", want, watchOut)
+		}
+	}
+
+	// 2. Verify `--dual-test-oracle=false` routes back to single `w-test`.
+	taskDir2 := writeSampleTaskDir(t)
+	stdout.Reset()
+	stderr.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-single-oracle-1",
+		"--dir", taskDir2,
+		"--mode", "tournament",
+		"--workers", "2",
+		"--dual-test-oracle=false",
+		"--with-spec-auditor=false",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm run --dual-test-oracle=false: %v\nstderr:\n%s", err, stderr.String())
+	}
+	mu.Lock()
+	gotSingleWorkers := strings.Join(workers, ",")
+	mu.Unlock()
+	if !strings.Contains(gotSingleWorkers, "w-test") || strings.Contains(gotSingleWorkers, "w-test-spec") || strings.Contains(gotSingleWorkers, "w-test-chaos") {
+		t.Fatalf("expected single w-test when --dual-test-oracle=false, got %s", gotSingleWorkers)
+	}
+}
+
+func WorkerResultWithTokens(summary string, total, cached int64) orchestrator.WorkerResult {
+	return orchestrator.WorkerResult{Summary: summary, Tokens: total, CachedTokens: cached}
+}

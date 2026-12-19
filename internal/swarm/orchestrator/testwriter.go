@@ -26,7 +26,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/ax/internal/swarm/board"
@@ -35,19 +37,81 @@ import (
 )
 
 const (
-	contractTestFilename    = "swarm_contract_test.go"
-	maxContractRepairRounds = 2
-	maxRepairOutputBytes    = 8192
+	contractTestFilename          = "swarm_contract_test.go"
+	contractSpecTestFilename      = "swarm_contract_spec_test.go"
+	contractChaosTestFilename     = "swarm_contract_chaos_test.go"
+	DefaultDualTestWriterMaxTurns = 12
+	maxContractRepairRounds       = 2
+	maxRepairOutputBytes          = 8192
 )
 
 var (
+	allContractTestFilenames = []string{
+		contractSpecTestFilename,
+		contractChaosTestFilename,
+		contractTestFilename,
+	}
 	contractTestCmd = []string{"go", "test", "-race", "-v", "-timeout", "45s", "./..."}
 	failTestLineRe  = regexp.MustCompile(`(?m)^--- FAIL:\s+(\S+)`)
+)
+
+type testWriterLens string
+
+const (
+	lensGeneric testWriterLens = "generic"
+	lensSpec    testWriterLens = "spec"
+	lensChaos   testWriterLens = "chaos"
 )
 
 type testWriterOutcome struct {
 	content string
 	err     error
+}
+
+type contractTestFile struct {
+	Filename string
+	WorkerID string
+	Content  string
+}
+
+type contractTestOutcome struct {
+	files []contractTestFile
+	errs  []string
+}
+
+type testWriterJob struct {
+	WorkerID string
+	Filename string
+	Lens     testWriterLens
+	MaxTurns int
+}
+
+func (o *Orchestrator) testWriterJobs(strat Strategy) []testWriterJob {
+	if o.useDualTestOracle(strat) {
+		mt := o.dualTestWriterMaxTurns()
+		return []testWriterJob{
+			{
+				WorkerID: "w-test-spec",
+				Filename: contractSpecTestFilename,
+				Lens:     lensSpec,
+				MaxTurns: mt,
+			},
+			{
+				WorkerID: "w-test-chaos",
+				Filename: contractChaosTestFilename,
+				Lens:     lensChaos,
+				MaxTurns: mt,
+			},
+		}
+	}
+	return []testWriterJob{
+		{
+			WorkerID: "w-test",
+			Filename: contractTestFilename,
+			Lens:     lensGeneric,
+			MaxTurns: o.maxTurnsForRole("test-writer"),
+		},
+	}
 }
 
 // useTestWriter returns true when collab mode should spawn a parallel w-test
@@ -94,17 +158,20 @@ func hasGoTestFiles(repoDir string) bool {
 	return found
 }
 
-// startTestWriter launches w-test asynchronously against Wave 0's starting
-// BaseSHA so it executes completely in parallel with implementation waves.
-func (o *Orchestrator) startTestWriter(
+// startContractTests launches w-test (or dual-lens w-test-spec + w-test-chaos)
+// asynchronously against Wave 0's starting BaseSHA so contract test authoring
+// runs completely in parallel with implementation waves.
+func (o *Orchestrator) startContractTests(
 	ctx context.Context,
 	g *gate.Gate,
 	budget *BudgetTracker,
 	boardURL, liveBoardURL, token, starterSection, sharedTypes, committedPath string,
 	subtasks []SubtaskSpec,
-) <-chan testWriterOutcome {
-	ch := make(chan testWriterOutcome, 1)
+) <-chan contractTestOutcome {
+	ch := make(chan contractTestOutcome, 1)
 	baseSHA := g.BaseSHA()
+	origTestFiles := g.OrigTestFiles()
+	jobs := o.testWriterJobs(StrategyCollab)
 	var basePatch string
 	if baseSHA != g.OrigBaseSHA() {
 		if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
@@ -114,49 +181,168 @@ func (o *Orchestrator) startTestWriter(
 
 	go func() {
 		defer close(ch)
-		if exceeded, reason := budget.Exceeded(); exceeded {
-			ch <- testWriterOutcome{err: fmt.Errorf("budget exceeded: %s", reason)}
-			return
-		}
-		if ctx.Err() != nil {
-			ch <- testWriterOutcome{err: ctx.Err()}
-			return
-		}
-		wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
-		if err != nil {
-			ch <- testWriterOutcome{err: err}
-			return
-		}
-		defer removeWorktree(o.cfg.RepoDir, wt)
+		fileSlots := make([]contractTestFile, len(jobs))
+		errSlots := make([]string, len(jobs))
 
-		prompt := buildTestWriterPrompt(o.cfg.Prompt, starterSection, sharedTypes, committedPath, subtasks)
-		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
-			WorkerID:       "w-test",
-			Role:           "test-writer",
-			Agent:          o.agentForRole("test-writer"),
-			Prompt:         prompt,
-			WorkDir:        wt,
-			BaseSHA:        baseSHA,
-			BasePatch:      basePatch,
-			OwnedPaths:     []string{contractTestFilename},
-			BoardURL:       boardURL,
-			LiveBoardURL:   liveBoardURL,
-			Token:          token,
-			Model:          o.cfg.ModelWorker,
-			Temperature:    o.cfg.Temperature,
-			ThinkingBudget: o.cfg.ThinkingBudget,
-			ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
-			MaxTurns:       o.maxTurnsForRole("test-writer"),
-		})
-		budget.AddResult(wres)
-		if err != nil {
-			ch <- testWriterOutcome{err: err}
-			return
+		var wg sync.WaitGroup
+		for i, job := range jobs {
+			wg.Add(1)
+			go func(idx int, j testWriterJob) {
+				defer wg.Done()
+				if exceeded, reason := budget.Exceeded(); exceeded {
+					errSlots[idx] = fmt.Sprintf("%s skipped: budget exceeded: %s", j.WorkerID, reason)
+					return
+				}
+				if ctx.Err() != nil {
+					errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, ctx.Err())
+					return
+				}
+				wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
+				if err != nil {
+					errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, err)
+					return
+				}
+				defer removeWorktree(o.cfg.RepoDir, wt)
+
+				var prompt string
+				if j.Lens == lensGeneric {
+					prompt = buildTestWriterPrompt(o.cfg.Prompt, starterSection, sharedTypes, committedPath, subtasks)
+				} else {
+					prompt = buildDualTestWriterPrompt(j.Lens, o.cfg.Prompt, starterSection, sharedTypes, committedPath, subtasks, origTestFiles, false)
+				}
+				wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+					WorkerID:       j.WorkerID,
+					Role:           "test-writer",
+					Agent:          o.agentForRole("test-writer"),
+					Prompt:         prompt,
+					WorkDir:        wt,
+					BaseSHA:        baseSHA,
+					BasePatch:      basePatch,
+					OwnedPaths:     []string{j.Filename},
+					BoardURL:       boardURL,
+					LiveBoardURL:   liveBoardURL,
+					Token:          token,
+					Model:          o.cfg.ModelWorker,
+					Temperature:    o.cfg.Temperature,
+					ThinkingBudget: o.cfg.ThinkingBudget,
+					ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
+					MaxTurns:       j.MaxTurns,
+				})
+				budget.AddResult(wres)
+				if err != nil && strings.TrimSpace(wres.Patch) == "" {
+					errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, err)
+					return
+				}
+				content, cerr := extractContractTestFile(ctx, wt, wres.Patch, j.Filename, origTestFiles)
+				if cerr != nil {
+					if err != nil {
+						errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, err)
+					} else {
+						errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, cerr)
+					}
+					return
+				}
+				fileSlots[idx] = contractTestFile{
+					Filename: j.Filename,
+					WorkerID: j.WorkerID,
+					Content:  content,
+				}
+			}(i, job)
 		}
-		content, cerr := extractContractTest(ctx, wt, wres.Patch)
-		ch <- testWriterOutcome{content: content, err: cerr}
+		wg.Wait()
+
+		var out contractTestOutcome
+		for i := range jobs {
+			if strings.TrimSpace(fileSlots[i].Content) != "" {
+				out.files = append(out.files, fileSlots[i])
+			}
+			if errSlots[i] != "" {
+				out.errs = append(out.errs, errSlots[i])
+			}
+		}
+		ch <- out
 	}()
 	return ch
+}
+
+func buildDualTestWriterPrompt(
+	lens testWriterLens,
+	rootPrompt, starterSection, sharedTypes, committedPath string,
+	subtasks []SubtaskSpec,
+	origTestFiles map[string]struct{},
+	forTournament bool,
+) string {
+	var sb strings.Builder
+	switch lens {
+	case lensSpec:
+		sb.WriteString("You are the functional & protocol compliance adversarial test writer (w-test-spec) running in parallel with implementation builders and a companion chaos/concurrency test writer (w-test-chaos).\n")
+		fmt.Fprintf(&sb, "Your ONLY deliverable is a thorough, self-contained Go test file at /workspace/%s.\n\n", contractSpecTestFilename)
+		sb.WriteString("Strict rules:\n")
+		fmt.Fprintf(&sb, "- Write ONLY /workspace/%s. Do NOT edit or create any non-test .go file, do NOT create %s, and NEVER create a nested go.mod.\n", contractSpecTestFilename, contractChaosTestFilename)
+		if forTournament {
+			sb.WriteString("- " + tournamentIncrementalWriteRule + "\n")
+		}
+		sb.WriteString("- Use ONLY the exported API from PROMPT.md / starter files / shared types and the Go standard library (no third-party imports).\n")
+		sb.WriteString("- Match the exact package name declared in the starter .go files in /workspace.\n")
+		sb.WriteString("- SYMBOL ISOLATION (CRITICAL): Prefix ALL helper functions, types, vars, and consts with `spec` (e.g., `specFakeClock`, `specNewCluster`, `specMustOpen`) and name every test `TestSpec_*` so you NEVER collide with symbols in swarm_contract_chaos_test.go or starter test files.\n")
+		sb.WriteString("- LENS FOCUS (Functional & Protocol Compliance): Read every bullet, exported function/method, error code, SQL clause (WHERE, JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET, aggregates, NULL semantics), protocol frame/state rule (e.g. WINDOW_UPDATE(0), stream state transitions, flow control, max frame size), and boundary value (0, empty string, nil/NULL, negative, max size, duplicate keys, invalid state transitions) in PROMPT.md, and write 1 clear, focused test per requirement.\n")
+		sb.WriteString("- Keep every test deterministic and fast (<=5s per test) so the combined suite runs cleanly under `go test -race -v -timeout 45s ./...`.\n")
+	default:
+		sb.WriteString("You are the concurrency, lifecycle, durability & chaos adversarial test writer (w-test-chaos) running in parallel with implementation builders and a companion functional test writer (w-test-spec).\n")
+		fmt.Fprintf(&sb, "Your ONLY deliverable is a thorough, self-contained Go test file at /workspace/%s.\n\n", contractChaosTestFilename)
+		sb.WriteString("Strict rules:\n")
+		fmt.Fprintf(&sb, "- Write ONLY /workspace/%s. Do NOT edit or create any non-test .go file, do NOT create %s, and NEVER create a nested go.mod.\n", contractChaosTestFilename, contractSpecTestFilename)
+		if forTournament {
+			sb.WriteString("- " + tournamentIncrementalWriteRule + "\n")
+		}
+		sb.WriteString("- Use ONLY the exported API from PROMPT.md / starter files / shared types and the Go standard library (no third-party imports).\n")
+		sb.WriteString("- Match the exact package name declared in the starter .go files in /workspace.\n")
+		sb.WriteString("- SYMBOL ISOLATION (CRITICAL): Prefix ALL helper functions, types, vars, and consts with `chaos` (e.g., `chaosFakeClock`, `chaosNewCluster`, `chaosWaitFor`) and name every test `TestChaos_*` so you NEVER collide with symbols in swarm_contract_spec_test.go or starter test files.\n")
+		sb.WriteString("- LENS FOCUS (Concurrency, Lifecycle, Durability & Adversarial Chaos): Write `-race`-safe tests with bounded 5-10s per-test timeouts covering:\n")
+		sb.WriteString("  1. Concurrent mutations and reads from multiple goroutines simultaneously (exposing data races, lock-order inversions, and torn state).\n")
+		sb.WriteString("  2. Network partitions, leader step-down, split-brain, dropped/reordered frames, and crash+reopen durability/recovery on disk (e.g. reopening storage/WAL/LSM and verifying persisted state).\n")
+		sb.WriteString("  3. Unbuffered `net.Pipe()` bidirectional streams, flow-control backpressure, full buffers, and deadlock resistance.\n")
+		sb.WriteString("  4. Shutdown and lifecycle ordering (concurrent Close(), double Close(), operations after Close(), mid-flight context cancellation).\n")
+		sb.WriteString("  5. Goroutine-leak checks (`runtime.NumGoroutine()` before/after close with a short settle window).\n")
+		sb.WriteString("  6. Scale and performance assertions from PROMPT.md (bounded so the full suite completes well within `go test -race -v -timeout 45s ./...`).\n")
+	}
+	if len(origTestFiles) > 0 {
+		existing := make([]string, 0, len(origTestFiles))
+		for p := range origTestFiles {
+			existing = append(existing, p)
+		}
+		sort.Strings(existing)
+		fmt.Fprintf(&sb, "- Existing starter test file(s) already exist (%s): never redefine any helper or Test* symbol from them.\n", strings.Join(existing, ", "))
+	}
+	targetFile := contractSpecTestFilename
+	if lens == lensChaos {
+		targetFile = contractChaosTestFilename
+	}
+	fmt.Fprintf(&sb, "- IMPORTANT: Implementers are editing the starter stubs in parallel right now. Do NOT expect `go test ./...` to pass yet, and do NOT weaken assertions to match unimplemented stubs. Once /workspace/%s is written and clean, call done immediately.\n", targetFile)
+
+	if trimmed := strings.TrimSpace(sharedTypes); trimmed != "" {
+		if committedPath != "" {
+			fmt.Fprintf(&sb, "\nShared types contract (already committed in %s):\n```go\n%s\n```\n", committedPath, trimmed)
+		} else {
+			fmt.Fprintf(&sb, "\nShared types contract:\n```go\n%s\n```\n", trimmed)
+		}
+	}
+	if len(subtasks) > 0 {
+		var contracts []string
+		for _, st := range subtasks {
+			if len(st.OwnedPaths) > 0 {
+				contracts = append(contracts, fmt.Sprintf("- %s (%s)", st.WorkerID, strings.Join(st.OwnedPaths, ", ")))
+			}
+		}
+		if len(contracts) > 0 {
+			fmt.Fprintf(&sb, "\nParallel worker file scopes:\n%s\n", strings.Join(contracts, "\n"))
+		}
+	}
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", starterSection)
+	}
+	fmt.Fprintf(&sb, "\nPROMPT.md specification:\n%s\n", rootPrompt)
+	return sb.String()
 }
 
 func buildTestWriterPrompt(rootPrompt, starterSection, sharedTypes, committedPath string, subtasks []SubtaskSpec) string {
@@ -196,20 +382,23 @@ func buildTestWriterPrompt(rootPrompt, starterSection, sharedTypes, committedPat
 	return sb.String()
 }
 
-func extractContractTest(ctx context.Context, wt, patch string) (string, error) {
+func extractContractTestFile(ctx context.Context, wt, patch, targetFilename string, origTestFiles map[string]struct{}) (string, error) {
+	if targetFilename == "" {
+		targetFilename = contractTestFilename
+	}
 	if strings.TrimSpace(patch) != "" {
-		if _, err := os.Stat(filepath.Join(wt, contractTestFilename)); err != nil {
+		if _, err := os.Stat(filepath.Join(wt, targetFilename)); err != nil {
 			cmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
 			cmd.Dir = wt
 			cmd.Stdin = strings.NewReader(patch)
 			_, _ = cmd.CombinedOutput()
 		}
 	}
-	target := filepath.Join(wt, contractTestFilename)
+	target := filepath.Join(wt, targetFilename)
 	if data, err := os.ReadFile(target); err == nil && len(bytes.TrimSpace(data)) > 0 {
 		return string(data), nil
 	}
-	// Fallback if w-test created another *_test.go file at repo root.
+	// Fallback only to newly-created root *_test.go files (never starter tests).
 	entries, err := os.ReadDir(wt)
 	if err != nil {
 		return "", err
@@ -219,48 +408,150 @@ func extractContractTest(ctx context.Context, wt, patch string) (string, error) 
 			continue
 		}
 		name := e.Name()
-		if strings.HasSuffix(name, "_test.go") && !strings.HasPrefix(name, ".") {
-			data, rerr := os.ReadFile(filepath.Join(wt, name))
-			if rerr == nil && len(bytes.TrimSpace(data)) > 0 {
-				return string(data), nil
-			}
+		if !strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, existed := origTestFiles[filepath.ToSlash(filepath.Clean(name))]; existed {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(wt, name))
+		if rerr == nil && len(bytes.TrimSpace(data)) > 0 {
+			return string(data), nil
 		}
 	}
-	return "", fmt.Errorf("w-test did not produce %s", contractTestFilename)
+	return "", fmt.Errorf("test-writer did not produce %s", targetFilename)
 }
 
-// runContractTestBarrier installs swarm_contract_test.go onto the staging
-// branch, runs `go test -race -timeout 45s ./...`, and runs up to 2 targeted
-// repair rounds (integrator-r1, integrator-r2) on failure. Before returning,
-// swarm_contract_test.go is unconditionally removed from the repo and diff.
+func parsesGoTestSource(filename, src string) bool {
+	if strings.TrimSpace(src) == "" {
+		return false
+	}
+	fset := token.NewFileSet()
+	_, err := parser.ParseFile(fset, filename, src, 0)
+	return err == nil
+}
+
+func readInstalledContractTests(repoDir string) []contractTestFile {
+	var out []contractTestFile
+	for _, name := range allContractTestFilenames {
+		data, err := os.ReadFile(filepath.Join(repoDir, name))
+		if err != nil || len(bytes.TrimSpace(data)) == 0 {
+			continue
+		}
+		workerID := "w-test"
+		switch name {
+		case contractSpecTestFilename:
+			workerID = "w-test-spec"
+		case contractChaosTestFilename:
+			workerID = "w-test-chaos"
+		}
+		out = append(out, contractTestFile{
+			Filename: name,
+			WorkerID: workerID,
+			Content:  string(data),
+		})
+	}
+	return out
+}
+
+func contractTestFilenames(files []contractTestFile) []string {
+	out := make([]string, 0, len(files))
+	for _, cf := range files {
+		if strings.TrimSpace(cf.Filename) != "" {
+			out = append(out, cf.Filename)
+		}
+	}
+	return out
+}
+
+// runContractTestBarrier installs temporary contract test file(s) onto the
+// staging branch, runs `go test -race -v -timeout 45s ./...`, and runs up to 2
+// targeted repair rounds (integrator-r1, integrator-r2) on failure. Before
+// returning, all temporary contract test files are unconditionally removed.
 func (o *Orchestrator) runContractTestBarrier(
 	ctx context.Context,
 	pb phaseBudget,
 	b board.Store,
 	g *gate.Gate,
 	budget *BudgetTracker,
-	boardURL, liveBoardURL, token, contractTestContent string,
+	boardURL, liveBoardURL, token string,
+	contractTests []contractTestFile,
 	incomplete []incompleteSubtask,
 	merged *atomic.Int64,
 ) (bool, string) {
-	if _, err := g.CommitBaseFile(ctx, contractTestFilename, contractTestContent, "swarm(w-test): add temporary contract tests"); err != nil {
-		postBoardFinding(ctx, b, "contract test install skipped: "+err.Error())
+	var installed []contractTestFile
+	for _, cf := range contractTests {
+		if strings.TrimSpace(cf.Content) == "" {
+			continue
+		}
+		if _, err := g.CommitBaseFile(ctx, cf.Filename, cf.Content, fmt.Sprintf("swarm(%s): add temporary contract tests", cf.WorkerID)); err != nil {
+			postBoardFinding(ctx, b, fmt.Sprintf("contract test install (%s) skipped: %v", cf.Filename, err))
+			continue
+		}
+		installed = append(installed, cf)
+	}
+	if len(installed) == 0 {
 		return false, ""
 	}
+	installedNames := contractTestFilenames(installed)
 	cleanedUp := false
 	cleanup := func() {
 		if cleanedUp {
 			return
 		}
 		cleanedUp = true
-		_, _ = g.RemoveBaseFile(context.WithoutCancel(ctx), contractTestFilename, "swarm: remove temporary contract tests")
+		for i := len(installedNames) - 1; i >= 0; i-- {
+			_, _ = g.RemoveBaseFile(context.WithoutCancel(ctx), installedNames[i], "swarm: remove temporary contract tests")
+		}
 	}
 	defer cleanup()
 
 	needTakeover := hasMissingOwnedFiles(incomplete)
 	vres := g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
+
+	// Graceful compile isolation when multiple contract test files are installed
+	// in collab mode: if production code compiles cleanly but one test file fails
+	// to compile, drop the broken test file so the compiling oracle still runs.
+	if !vres.Accepted && len(installed) > 1 {
+		if prodBuilds, _ := g.CheckGoBuild(ctx); prodBuilds {
+			initMat := parseGoTestMatrix(vres.Output, true, gateResultErr(vres))
+			if !initMat.testCompiles {
+				var compiling []contractTestFile
+				var dropped []string
+				for _, cf := range installed {
+					wt, werr := createWorktree(ctx, o.cfg.RepoDir, g.BaseSHA())
+					if werr != nil {
+						continue
+					}
+					for _, other := range installed {
+						if other.Filename != cf.Filename {
+							_ = os.Remove(filepath.Join(wt, other.Filename))
+						}
+					}
+					subOut, subErr := o.runEvalCmd(ctx, wt, withLocalToolchainEnv(o.cfg.Env), tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+					removeWorktree(o.cfg.RepoDir, wt)
+					subMat := parseGoTestMatrix(subOut, true, subErr)
+					if subMat.testCompiles {
+						compiling = append(compiling, cf)
+					} else {
+						dropped = append(dropped, cf.Filename)
+					}
+				}
+				if len(compiling) > 0 && len(dropped) > 0 {
+					for _, f := range dropped {
+						_, _ = g.RemoveBaseFile(ctx, f, "swarm: drop non-compiling contract test "+f)
+					}
+					installed = compiling
+					installedNames = contractTestFilenames(installed)
+					postBoardFinding(ctx, b, fmt.Sprintf("collab compile isolation: dropped non-compiling contract test %s (kept %s)", strings.Join(dropped, ", "), strings.Join(installedNames, ", ")))
+					vres = g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
+				}
+			}
+		}
+	}
+
 	if vres.Accepted && !needTakeover {
-		postBoardFinding(ctx, b, "contract tests (swarm_contract_test.go) passed under -race")
+		postBoardFinding(ctx, b, fmt.Sprintf("contract tests (%s) passed under -race", strings.Join(installedNames, ", ")))
 		o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
 		cleanup()
 		return true, ""
@@ -295,7 +586,7 @@ func (o *Orchestrator) runContractTestBarrier(
 		failingTests := extractFailingTests(vres.Output)
 		repoStatus := captureRepoStatus(ctx, wt, g.OrigBaseSHA(), baseSHA)
 		starterSection := FormatStarterFiles(wt)
-		prompt := buildContractRepairPrompt(o.cfg.Prompt, round, failingTests, vres.Error, vres.Output, repoStatus, starterSection, remainingIncomplete)
+		prompt := buildContractRepairPrompt(o.cfg.Prompt, round, installedNames, failingTests, vres.Error, vres.Output, repoStatus, starterSection, remainingIncomplete)
 
 		wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       workerID,
@@ -333,8 +624,8 @@ func (o *Orchestrator) runContractTestBarrier(
 			vres.Error = fmt.Sprintf("%s produced an empty patch", workerID)
 			continue
 		}
-		if patchDeletesFile(patch, contractTestFilename) {
-			vres.Error = fmt.Sprintf("rejected: %s deleted %s; fix the implementation or mistaken test assertion instead", workerID, contractTestFilename)
+		if deletedFile, ok := patchDeletesAnyFile(patch, installedNames); ok {
+			vres.Error = fmt.Sprintf("rejected: %s deleted %s; fix the implementation or mistaken test assertion instead", workerID, deletedFile)
 			continue
 		}
 
@@ -349,9 +640,9 @@ func (o *Orchestrator) runContractTestBarrier(
 			vres.Error = strings.TrimSpace(gres.Error + "\n" + gres.Output)
 			continue
 		}
-		if !hasValidContractTests(o.cfg.RepoDir) {
+		if badFile, ok := invalidContractTestFile(o.cfg.RepoDir, installedNames); ok {
 			_ = g.ResetBase(context.WithoutCancel(ctx), baseSHA)
-			vres.Error = fmt.Sprintf("rejected: %s removed all tests from %s; fix the underlying bug or mistaken assertion instead", workerID, contractTestFilename)
+			vres.Error = fmt.Sprintf("rejected: %s removed all tests from %s; fix the underlying bug or mistaken assertion instead", workerID, badFile)
 			continue
 		}
 
@@ -402,17 +693,21 @@ func (o *Orchestrator) runContractTestBarrier(
 	return false, ""
 }
 
-func buildContractRepairPrompt(rootPrompt string, round int, failingTests []string, errMsg, testOutput, repoStatus, starterSection string, incomplete []incompleteSubtask) string {
+func buildContractRepairPrompt(rootPrompt string, round int, contractFiles, failingTests []string, errMsg, testOutput, repoStatus, starterSection string, incomplete []incompleteSubtask) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
 	if incSection := formatIncompleteSubtasks(incomplete); incSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", incSection)
 	}
+	filesLabel := contractTestFilename
+	if len(contractFiles) > 0 {
+		filesLabel = strings.Join(contractFiles, ", ")
+	}
 	if strings.TrimSpace(errMsg) == "" && len(failingTests) == 0 && len(incomplete) > 0 {
-		fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves completed with incomplete subtasks listed above. Implement their missing files and verify with `go test -race -timeout 45s ./...` against %s.\n", round, maxContractRepairRounds, contractTestFilename)
+		fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves completed with incomplete subtasks listed above. Implement their missing files and verify with `go test -race -timeout 45s ./...` against %s.\n", round, maxContractRepairRounds, filesLabel)
 	} else {
-		fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves were merged and tested with `go test -race -timeout 45s ./...` against %s, which failed.\n", round, maxContractRepairRounds, contractTestFilename)
+		fmt.Fprintf(&sb, "\nIntegration repair round %d/%d: parallel implementation waves were merged and tested with `go test -race -timeout 45s ./...` against %s, which failed.\n", round, maxContractRepairRounds, filesLabel)
 	}
 	if len(failingTests) > 0 {
 		fmt.Fprintf(&sb, "\nFailing tests: %s\n", strings.Join(failingTests, ", "))
@@ -431,7 +726,7 @@ func buildContractRepairPrompt(rootPrompt string, round int, failingTests []stri
 		sb.WriteString("- Write any missing files and implement the incomplete subtask contracts listed above.\n")
 	}
 	sb.WriteString("- Fix the root cause in the implementation files.\n")
-	sb.WriteString("- You may also fix a mistaken assumption in swarm_contract_test.go ONLY if the contract test itself contradicts PROMPT.md. Do NOT delete swarm_contract_test.go or weaken valid tests.\n")
+	fmt.Fprintf(&sb, "- You may also fix a mistaken assumption in %s ONLY if the contract test itself contradicts PROMPT.md. Do NOT delete %s or weaken valid tests.\n", filesLabel, filesLabel)
 	sb.WriteString("- Run `go test -race -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
@@ -498,13 +793,22 @@ func patchDeletesFile(patch, relPath string) bool {
 	return false
 }
 
-func hasValidContractTests(repoDir string) bool {
-	data, err := os.ReadFile(filepath.Join(repoDir, contractTestFilename))
+func patchDeletesAnyFile(patch string, filenames []string) (string, bool) {
+	for _, f := range filenames {
+		if patchDeletesFile(patch, f) {
+			return f, true
+		}
+	}
+	return "", false
+}
+
+func hasValidContractTestFile(repoDir, filename string) bool {
+	data, err := os.ReadFile(filepath.Join(repoDir, filename))
 	if err != nil || len(bytes.TrimSpace(data)) == 0 {
 		return false
 	}
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, contractTestFilename, data, 0)
+	f, err := parser.ParseFile(fset, filename, data, 0)
 	if err != nil {
 		// File still exists; let go test surface any syntax error.
 		return true
@@ -516,6 +820,15 @@ func hasValidContractTests(repoDir string) bool {
 		}
 	}
 	return false
+}
+
+func invalidContractTestFile(repoDir string, filenames []string) (string, bool) {
+	for _, f := range filenames {
+		if !hasValidContractTestFile(repoDir, f) {
+			return f, true
+		}
+	}
+	return "", false
 }
 
 func truncateHeadTailError(s string, maxBytes int) string {
