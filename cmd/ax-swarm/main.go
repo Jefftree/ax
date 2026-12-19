@@ -190,7 +190,9 @@ func runSwarm(ctx context.Context, args []string) error {
 	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
 	thinkingBudget := fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
 	thinkingLevel := fs.String("thinking-level", "", "optional Gemini 3 thinking level: MINIMAL, LOW, MEDIUM, HIGH (overrides --thinking-budget)")
-	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request LLM HTTP timeout for fast agent workers")
+	thinkingLevelWorker := fs.String("thinking-level-worker", "", "optional Gemini 3 thinking level for parallel workers and test-writer (defaults to --thinking-level)")
+	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total LLM HTTP timeout for fast agent workers")
+	chunkTimeout := fs.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout for fast agent workers")
 	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 3 coordinator, 30 integrator/single)")
 	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab mode when repo has zero *_test.go files")
 	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
@@ -205,6 +207,9 @@ func runSwarm(ctx context.Context, args []string) error {
 	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
 	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
+	liveBoardURL := fs.String("live-board-url", os.Getenv("AX_SWARM_LIVE_BOARD_URL"), "optional in-cluster live swarm board base URL passed to workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090)")
+	boardAdminURL := fs.String("board-admin-url", os.Getenv("AX_SWARM_BOARD_ADMIN_URL"), "optional local/admin URL for registering swarm boards (e.g. http://127.0.0.1:18090; defaults to --live-board-url)")
+	boardAdminToken := fs.String("board-admin-token", os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"), "optional admin bearer token for swarm board registration")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -276,25 +281,27 @@ func runSwarm(ctx context.Context, args []string) error {
 			extraEnv = map[string]string{"AGY_MODEL": *modelName}
 		}
 		axb, berr := axbackend.New(axbackend.Config{
-			AXClient:         v1alpha1.NewAXClient(conn),
-			AgentClient:      v1alpha1.NewAgentServiceClient(conn),
-			Atespace:         *atespace,
-			Gateway:          *gateway,
-			Agent:            *agentName,
-			Model:            *modelName,
-			ModelCoordinator: coordModel,
-			ModelWorker:      workerModel,
-			Temperature:      tempPtr,
-			ThinkingBudget:   thinkingBudgetPtr,
-			ThinkingLevel:    strings.TrimSpace(*thinkingLevel),
-			RequestTimeout:   *reqTimeout,
-			MaxTurns:         *maxTurns,
-			Image:            *image,
-			WorkspaceName:    *workspaceName,
-			UseFork:          *useFork && effectiveMode != "single",
-			SnapshotFidelity: parsedFidelity,
-			IdleGraceSeconds: int32(*idleGrace),
-			Env:              extraEnv,
+			AXClient:            v1alpha1.NewAXClient(conn),
+			AgentClient:         v1alpha1.NewAgentServiceClient(conn),
+			Atespace:            *atespace,
+			Gateway:             *gateway,
+			Agent:               *agentName,
+			Model:               *modelName,
+			ModelCoordinator:    coordModel,
+			ModelWorker:         workerModel,
+			Temperature:         tempPtr,
+			ThinkingBudget:      thinkingBudgetPtr,
+			ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
+			ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
+			RequestTimeout:      *reqTimeout,
+			ChunkTimeout:        *chunkTimeout,
+			MaxTurns:            *maxTurns,
+			Image:               *image,
+			WorkspaceName:       *workspaceName,
+			UseFork:             *useFork && effectiveMode != "single",
+			SnapshotFidelity:    parsedFidelity,
+			IdleGraceSeconds:    int32(*idleGrace),
+			Env:                 extraEnv,
 		})
 		if berr != nil {
 			return berr
@@ -439,6 +446,10 @@ func runSwarm(ctx context.Context, args []string) error {
 		Temperature:         tempPtr,
 		ThinkingBudget:      thinkingBudgetPtr,
 		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
+		ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
+		LiveBoardURL:        strings.TrimSpace(*liveBoardURL),
+		BoardAdminURL:       strings.TrimSpace(*boardAdminURL),
+		BoardAdminToken:     strings.TrimSpace(*boardAdminToken),
 		Backend:             backend,
 	})
 	if err != nil {

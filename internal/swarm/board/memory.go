@@ -123,6 +123,9 @@ func (s *MemoryStore) Read(_ context.Context, sinceSeq int64, filter Filter) ([]
 		if filter.From != "" && NormalizeTarget(e.From) != NormalizeTarget(filter.From) {
 			continue
 		}
+		if filter.ExcludeFrom != "" && NormalizeTarget(e.From) == NormalizeTarget(filter.ExcludeFrom) {
+			continue
+		}
 		if filter.To != "" && !MatchesTarget(e, filter.To) {
 			continue
 		}

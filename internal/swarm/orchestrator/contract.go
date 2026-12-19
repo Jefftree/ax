@@ -86,7 +86,7 @@ func (o *Orchestrator) planContractFirst(
 		Model:          o.cfg.ModelCoordinator,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.cfg.ThinkingLevel,
+		ThinkingLevel:  o.thinkingLevelForRole("coordinator"),
 		MaxTurns:       o.maxTurnsForRole("coordinator"),
 	})
 	budget.AddResult(wres)
@@ -108,11 +108,23 @@ func (o *Orchestrator) planContractFirst(
 		}
 	}
 
+	if b != nil {
+		if summary := formatContractBoardSummary(plan, committedPath); summary != "" {
+			_, _ = b.Post(ctx, board.Entry{
+				Kind: board.KindFinding,
+				From: "coordinator",
+				To:   "@all",
+				Body: summary,
+			})
+		}
+	}
+
 	out := make([]SubtaskSpec, 0, len(plan.Tasks))
 	for _, ct := range plan.Tasks {
 		out = append(out, SubtaskSpec{
 			WorkerID:   ct.ID,
-			Prompt:     buildContractWorkerPrompt(o.cfg.Prompt, ct, plan.SharedTypes, committedPath),
+			Prompt:     buildContractWorkerPrompt(o.cfg.Prompt, ct, plan.Tasks, plan.SharedTypes, committedPath),
+			Contract:   ct.Contract,
 			OwnedPaths: ct.Files,
 			DependsOn:  ct.DependsOn,
 		})
@@ -140,10 +152,10 @@ func buildCoordinatorPrompt(rootPrompt string, files []string, starterSection st
 	sb.WriteString(`{"shared_types": "<go code or '// path.go' followed by go code>", "tasks": [{"id": "w1", "files": ["wal.go"], "contract": "exact exported signatures and behavior", "depends_on": []}]}`)
 	sb.WriteString("\n\nRules:\n")
 	fmt.Fprintf(&sb, "- Produce at most %d tasks with disjoint file ownership.\n", maxWorkers)
-	sb.WriteString("- Put NEW shared structs, interfaces, sentinel errors, and constants in \"shared_types\" as valid Go (with a package declaration) ONLY when needed beyond the starter files; otherwise leave \"shared_types\" empty (\"\").\n")
+	sb.WriteString("- STRONGLY PREFER a single parallel wave (\"depends_on\": [] on ALL tasks) whenever all files are in the same Go package so all workers and test-writer start together at t=0 without wave-1 starvation. Only set non-empty \"depends_on\" if a task strictly depends on generated files from a different package (no cycles).\n")
+	sb.WriteString("- Put ALL shared structs (including EVERY exported and unexported field name/type accessed across files in the package), interfaces, sentinel errors, and constants in \"shared_types\" as valid Go (with a package declaration) ONLY when needed beyond the starter files; otherwise leave \"shared_types\" empty (\"\").\n")
 	sb.WriteString("- Do NOT redeclare types or functions that already exist in starter files.\n")
-	sb.WriteString("- Use \"depends_on\" only when a task genuinely depends on an earlier task (no cycles).\n")
-	sb.WriteString("- Keep every contract concise and exact (exported signatures and invariants).\n")
+	sb.WriteString("- In every task's \"contract\", explicitly specify EVERY exported AND unexported function/method/helper signature and shared struct field that sibling files will call or reference so all parallel files compile cleanly against each other on the first merge.\n")
 	sb.WriteString("- Assign ONLY files in the repository root (/workspace); NEVER propose a nested go.mod or duplicate subdirectory package.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
@@ -156,7 +168,7 @@ func buildCoordinatorPrompt(rootPrompt string, files []string, starterSection st
 	return sb.String()
 }
 
-func buildContractWorkerPrompt(rootPrompt string, ct ContractTask, sharedTypes, committedPath string) string {
+func buildContractWorkerPrompt(rootPrompt string, ct ContractTask, allTasks []ContractTask, sharedTypes, committedPath string) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	if trimmed := strings.TrimSpace(sharedTypes); trimmed != "" {
@@ -168,6 +180,28 @@ func buildContractWorkerPrompt(rootPrompt string, ct ContractTask, sharedTypes, 
 	}
 	if strings.TrimSpace(ct.Contract) != "" {
 		fmt.Fprintf(&sb, "\n\nYour contract (%s):\n%s", ct.ID, strings.TrimSpace(ct.Contract))
+	}
+	var siblings []string
+	for _, other := range allTasks {
+		if other.ID == ct.ID {
+			continue
+		}
+		oc := strings.TrimSpace(other.Contract)
+		if oc == "" && len(other.Files) == 0 {
+			continue
+		}
+		files := strings.Join(other.Files, ", ")
+		if files == "" {
+			files = "unscoped"
+		}
+		if oc != "" {
+			siblings = append(siblings, fmt.Sprintf("- %s (%s): %s", other.ID, files, oc))
+		} else {
+			siblings = append(siblings, fmt.Sprintf("- %s (%s)", other.ID, files))
+		}
+	}
+	if len(siblings) > 0 {
+		fmt.Fprintf(&sb, "\n\nSibling contracts (do NOT edit their files; match these exact signatures/fields when calling across files):\n%s", strings.Join(siblings, "\n"))
 	}
 	return sb.String()
 }

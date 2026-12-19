@@ -17,6 +17,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -58,26 +59,54 @@ func LoadToken(envVar, tokenFile string) (string, error) {
 type HTTPServer struct {
 	board      board.Store
 	gate       *gate.Gate
-	token      string
+	tokenHash  [32]byte
+	hasToken   bool
 	budgetFunc func() BudgetInfo
 	mux        *http.ServeMux
 }
 
 // NewHTTPServer creates an authenticated HTTP handler for board and gate.
 func NewHTTPServer(b board.Store, g *gate.Gate, token string, budgetFunc func() BudgetInfo) *HTTPServer {
+	var hash [32]byte
+	hasToken := token != ""
+	if hasToken {
+		hash = sha256.Sum256([]byte(token))
+	}
+	return newHTTPServer(b, g, hash, hasToken, budgetFunc)
+}
+
+// NewHTTPServerWithTokenHash creates an authenticated HTTP handler validating
+// bearer tokens against a precomputed SHA-256 digest.
+func NewHTTPServerWithTokenHash(b board.Store, g *gate.Gate, tokenHash [32]byte, budgetFunc func() BudgetInfo) *HTTPServer {
+	return newHTTPServer(b, g, tokenHash, true, budgetFunc)
+}
+
+func newHTTPServer(b board.Store, g *gate.Gate, tokenHash [32]byte, hasToken bool, budgetFunc func() BudgetInfo) *HTTPServer {
 	s := &HTTPServer{
 		board:      b,
 		gate:       g,
-		token:      token,
+		tokenHash:  tokenHash,
+		hasToken:   hasToken,
 		budgetFunc: budgetFunc,
 		mux:        http.NewServeMux(),
 	}
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
 	s.mux.HandleFunc("POST /v1/post", s.auth(s.handlePost))
 	s.mux.HandleFunc("GET /v1/read", s.auth(s.handleRead))
 	s.mux.HandleFunc("POST /v1/claim", s.auth(s.handleClaim))
 	s.mux.HandleFunc("POST /v1/release", s.auth(s.handleRelease))
 	s.mux.HandleFunc("POST /v1/submit", s.auth(s.handleSubmit))
 	s.mux.HandleFunc("GET /v1/status", s.auth(s.handleStatus))
+
+	// RESTful live board routes used by mid-turn fastagent integration.
+	s.mux.HandleFunc("POST /v1/board/entries", s.auth(s.handlePost))
+	s.mux.HandleFunc("GET /v1/board/entries", s.auth(s.handleRead))
+	s.mux.HandleFunc("POST /v1/board/claims", s.auth(s.handleClaim))
+	s.mux.HandleFunc("GET /v1/board/claims", s.auth(s.handleListClaims))
+	s.mux.HandleFunc("DELETE /v1/board/claims", s.auth(s.handleRelease))
+	s.mux.HandleFunc("POST /v1/board/claims/release", s.auth(s.handleRelease))
 	return s
 }
 
@@ -88,18 +117,26 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *HTTPServer) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.token == "" {
+		if !s.hasToken {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "server token unset"})
 			return
 		}
 		hdr := r.Header.Get("Authorization")
 		got, ok := strings.CutPrefix(hdr, "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+		if !ok || !s.matchesToken(got) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 		next(w, r)
 	}
+}
+
+func (s *HTTPServer) matchesToken(tok string) bool {
+	if !s.hasToken || tok == "" {
+		return false
+	}
+	gotHash := sha256.Sum256([]byte(tok))
+	return subtle.ConstantTimeCompare(gotHash[:], s.tokenHash[:]) == 1
 }
 
 func (s *HTTPServer) handlePost(w http.ResponseWriter, r *http.Request) {
@@ -143,10 +180,11 @@ func (s *HTTPServer) handleRead(w http.ResponseWriter, r *http.Request) {
 		limit = v
 	}
 	entries, err := s.board.Read(r.Context(), sinceSeq, board.Filter{
-		Kind:  board.Kind(q.Get("kind")),
-		To:    q.Get("to"),
-		From:  q.Get("from"),
-		Limit: limit,
+		Kind:        board.Kind(q.Get("kind")),
+		To:          q.Get("to"),
+		From:        q.Get("from"),
+		ExcludeFrom: q.Get("exclude_from"),
+		Limit:       limit,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -192,6 +230,18 @@ func (s *HTTPServer) handleRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *HTTPServer) handleListClaims(w http.ResponseWriter, r *http.Request) {
+	claims, err := s.board.ListClaims(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if claims == nil {
+		claims = []board.Claim{}
+	}
+	writeJSON(w, http.StatusOK, claims)
 }
 
 func (s *HTTPServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -260,53 +310,106 @@ func NewClient(baseURL, token, worker string) *Client {
 	}
 }
 
+// PostEntry posts a full board.Entry (preserving From, To, and Metadata).
+func (c *Client) PostEntry(ctx context.Context, entry board.Entry) (board.Entry, error) {
+	from := entry.From
+	if from == "" {
+		from = c.worker
+	}
+	var out board.Entry
+	err := c.doJSON(ctx, http.MethodPost, "/v1/board/entries", PostRequest{
+		Kind:     entry.Kind,
+		From:     from,
+		To:       entry.To,
+		Body:     entry.Body,
+		Metadata: entry.Metadata,
+	}, &out)
+	return out, err
+}
+
 // Post posts a board entry authored by this client's worker.
 func (c *Client) Post(ctx context.Context, kind board.Kind, to, body string) (board.Entry, error) {
-	var out board.Entry
-	err := c.doJSON(ctx, http.MethodPost, "/v1/post", PostRequest{
+	return c.PostEntry(ctx, board.Entry{
 		Kind: kind,
 		From: c.worker,
 		To:   to,
 		Body: body,
-	}, &out)
+	})
+}
+
+// ReadEntries reads board entries after sinceSeq using full Filter criteria.
+func (c *Client) ReadEntries(ctx context.Context, sinceSeq int64, filter board.Filter) ([]board.Entry, error) {
+	q := url.Values{}
+	q.Set("since_seq", strconv.FormatInt(sinceSeq, 10))
+	if filter.Kind != "" {
+		q.Set("kind", string(filter.Kind))
+	}
+	if filter.To != "" {
+		q.Set("to", filter.To)
+	}
+	if filter.From != "" {
+		q.Set("from", filter.From)
+	}
+	if filter.ExcludeFrom != "" {
+		q.Set("exclude_from", filter.ExcludeFrom)
+	}
+	if filter.Limit > 0 {
+		q.Set("limit", strconv.Itoa(filter.Limit))
+	}
+	var out []board.Entry
+	err := c.doJSON(ctx, http.MethodGet, "/v1/board/entries?"+q.Encode(), nil, &out)
 	return out, err
 }
 
 // Read reads board entries after sinceSeq.
 func (c *Client) Read(ctx context.Context, sinceSeq int64, kind board.Kind, limit int) ([]board.Entry, error) {
-	q := url.Values{}
-	q.Set("since_seq", strconv.FormatInt(sinceSeq, 10))
-	if kind != "" {
-		q.Set("kind", string(kind))
-	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
-	if c.worker != "" {
-		q.Set("to", c.worker)
-	}
-	var out []board.Entry
-	err := c.doJSON(ctx, http.MethodGet, "/v1/read?"+q.Encode(), nil, &out)
-	return out, err
+	return c.ReadEntries(ctx, sinceSeq, board.Filter{
+		Kind:  kind,
+		To:    c.worker,
+		Limit: limit,
+	})
 }
 
-// Claim requests advisory leases for paths.
-func (c *Client) Claim(ctx context.Context, paths []string, ttl time.Duration) ([]board.Claim, error) {
+// ClaimFor requests advisory leases for paths on behalf of worker.
+func (c *Client) ClaimFor(ctx context.Context, worker string, paths []string, ttl time.Duration) ([]board.Claim, error) {
+	if worker == "" {
+		worker = c.worker
+	}
 	var out []board.Claim
-	err := c.doJSON(ctx, http.MethodPost, "/v1/claim", ClaimRequest{
-		Worker:     c.worker,
+	err := c.doJSON(ctx, http.MethodPost, "/v1/board/claims", ClaimRequest{
+		Worker:     worker,
 		Paths:      paths,
 		TTLSeconds: int(ttl.Seconds()),
 	}, &out)
 	return out, err
 }
 
-// Release releases advisory leases for paths (or all if empty).
-func (c *Client) Release(ctx context.Context, paths []string) error {
-	return c.doJSON(ctx, http.MethodPost, "/v1/release", ReleaseRequest{
-		Worker: c.worker,
+// Claim requests advisory leases for paths.
+func (c *Client) Claim(ctx context.Context, paths []string, ttl time.Duration) ([]board.Claim, error) {
+	return c.ClaimFor(ctx, c.worker, paths, ttl)
+}
+
+// ReleaseFor releases advisory leases for paths held by worker (or all if empty).
+func (c *Client) ReleaseFor(ctx context.Context, worker string, paths []string) error {
+	if worker == "" {
+		worker = c.worker
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/board/claims/release", ReleaseRequest{
+		Worker: worker,
 		Paths:  paths,
 	}, nil)
+}
+
+// Release releases advisory leases for paths (or all if empty).
+func (c *Client) Release(ctx context.Context, paths []string) error {
+	return c.ReleaseFor(ctx, c.worker, paths)
+}
+
+// ListClaims returns all currently active claims on the board.
+func (c *Client) ListClaims(ctx context.Context) ([]board.Claim, error) {
+	var out []board.Claim
+	err := c.doJSON(ctx, http.MethodGet, "/v1/board/claims", nil, &out)
+	return out, err
 }
 
 // Submit sends a git diff patch to the serialized gate.

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -54,6 +55,8 @@ Minimize turns and token usage:
 2. Plan carefully and write or update all needed files in a single write_files call (or minimal patch_file calls).
 3. Run tests once with run_cmd (e.g. "go test -race ./...") at the repo root and fix any failures.
 4. As soon as the task is complete and verified, call done immediately with a concise summary (or the exact requested output). No fluff.`
+
+	liveBoardSystemHint = "\n5. Live swarm board is active: call swarm_share_finding whenever you define an unexported helper/struct field, make an interface decision, or uncover a tricky bug/root cause affecting siblings, and heed any [LIVE SWARM BOARD UPDATES] appended to tool responses."
 )
 
 // Config configures a fastagent Agent loop.
@@ -69,6 +72,11 @@ type Config struct {
 	MaxContextChars  int
 	KeepRecentTurns  int
 	AllowTextOnly    bool
+	BoardURL         string
+	BoardToken       string
+	WorkerID         string
+	BoardTimeout     time.Duration
+	BoardHTTPClient  *http.Client
 	Log              io.Writer
 }
 
@@ -88,6 +96,7 @@ type Result struct {
 type Agent struct {
 	cfg   Config
 	tools *toolbox
+	board *boardClient
 	decls []Tool
 }
 
@@ -96,8 +105,12 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.Client == nil {
 		return nil, errors.New("fastagent: Client is required")
 	}
+	bc := newBoardClient(cfg.BoardURL, cfg.BoardToken, cfg.WorkerID, cfg.BoardTimeout, cfg.BoardHTTPClient)
 	if cfg.SystemPrompt == "" {
 		cfg.SystemPrompt = DefaultSystemPrompt
+		if bc != nil {
+			cfg.SystemPrompt += liveBoardSystemHint
+		}
 	}
 	if cfg.CmdTimeout <= 0 {
 		cfg.CmdTimeout = defaultCmdTime
@@ -118,10 +131,12 @@ func New(cfg Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	tb.board = bc
 	return &Agent{
 		cfg:   cfg,
 		tools: tb,
-		decls: toolDeclarations(),
+		board: bc,
+		decls: toolDeclarations(bc != nil),
 	}, nil
 }
 
@@ -147,6 +162,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		consecutiveMaxTokens int
 		lastTurnFP           string
 		repeatCount          int
+		lastBoardSeq         int64
 	)
 
 	makeResult := func(summary, errMsg string) Result {
@@ -223,7 +239,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			if logFinish == "" {
 				logFinish = "UNKNOWN"
 			}
-			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d dur=%dms tools=%s finish=%s tokens=%d\n", turn, time.Since(turnStart).Milliseconds(), toolList, logFinish, usage.TotalTokens)
+			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d ttft=%dms dur=%dms tools=%s finish=%s tokens=%d\n", turn, resp.TTFT.Milliseconds(), time.Since(turnStart).Milliseconds(), toolList, logFinish, usage.TotalTokens)
 		}
 
 		if len(calls) == 0 {
@@ -395,6 +411,29 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			}
 		}
 
+		if a.board != nil && len(respParts) > 0 {
+			updates, nextSeq, berr := a.board.fetchUpdates(ctx, lastBoardSeq)
+			if berr != nil {
+				if a.cfg.Log != nil {
+					_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d board_poll_err=%q\n", turn, berr.Error())
+				}
+			} else {
+				if nextSeq > lastBoardSeq {
+					lastBoardSeq = nextSeq
+				}
+				if footer := formatBoardUpdates(updates); footer != "" {
+					if lastFR := respParts[len(respParts)-1].FunctionResponse; lastFR != nil {
+						if m, ok := lastFR.Response.(map[string]any); ok {
+							m["swarm_board_updates"] = footer
+						}
+					}
+					if a.cfg.Log != nil {
+						_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d board_updates=%d last_seq=%d\n", turn, len(updates), lastBoardSeq)
+					}
+				}
+			}
+		}
+
 		contents = append(contents, Content{
 			Role:  "user",
 			Parts: respParts,
@@ -560,14 +599,20 @@ func pruneContents(contents []Content, maxChars, keepRecentTurns int) {
 			if err != nil || len(raw) <= minPruneResponseBytes {
 				continue
 			}
+			var savedBoardUpdates any
 			if m, ok := fr.Response.(map[string]any); ok {
 				if _, already := m["pruned"]; already {
 					continue
 				}
+				savedBoardUpdates = m["swarm_board_updates"]
 			}
-			fr.Response = map[string]any{
+			pruned := map[string]any{
 				"pruned": fmt.Sprintf("[pruned: %d bytes]", len(raw)),
 			}
+			if savedBoardUpdates != nil {
+				pruned["swarm_board_updates"] = savedBoardUpdates
+			}
+			fr.Response = pruned
 			changed = true
 		}
 		if changed {

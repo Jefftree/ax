@@ -13,10 +13,11 @@
 // limitations under the License.
 
 // Package fastagent implements a minimal, zero-external-dependency Go agent
-// loop talking directly to the Gemini REST generateContent API.
+// loop talking directly to the Gemini REST streaming generateContent API.
 package fastagent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,33 +38,48 @@ const (
 	DefaultBaseURL         = "https://generativelanguage.googleapis.com"
 	DefaultModel           = "gemini-2.5-pro"
 	DefaultMaxOutputTokens = 65536
-	DefaultRequestTimeout  = 120 * time.Second
-	defaultMaxHTTPRetries  = 2
-	defaultRetryBaseDelay  = 500 * time.Millisecond
-	maxRetryDelay          = 15 * time.Second
-	maxErrorBodyBytes      = 4096
+	DefaultRequestTimeout  = 240 * time.Second
+	DefaultChunkTimeout    = 45 * time.Second
+
+	defaultMaxHTTPRetries      = 2
+	defaultMaxTimeoutRetries   = 1
+	defaultMaxRateLimitRetries = 5
+	defaultRetryBaseDelay      = 500 * time.Millisecond
+	defaultRateLimitBaseDelay  = 2 * time.Second
+	maxRetryDelay              = 15 * time.Second
+	maxRateLimitDelay          = 30 * time.Second
+	maxRetryAfterDelay         = 60 * time.Second
+	maxErrorBodyBytes          = 4096
+	maxSSETokenBytes           = 4 * 1024 * 1024
 )
+
+var errChunkIdleTimeout = errors.New("stream chunk idle timeout")
 
 // ClientConfig configures a Gemini REST Client.
 type ClientConfig struct {
-	BaseURL         string
-	APIKey          string
-	Model           string
-	ThinkingBudget  *int
-	ThinkingLevel   string
-	MaxOutputTokens int
-	Temperature     *float64
-	Timeout         time.Duration
-	MaxRetries      int
-	RetryBaseDelay  time.Duration
-	HTTPClient      *http.Client
+	BaseURL             string
+	APIKey              string
+	Model               string
+	ThinkingBudget      *int
+	ThinkingLevel       string
+	MaxOutputTokens     int
+	Temperature         *float64
+	Timeout             time.Duration
+	ChunkTimeout        time.Duration
+	DisableStreaming    bool
+	MaxRetries          int
+	MaxRateLimitRetries int
+	RetryBaseDelay      time.Duration
+	RateLimitBaseDelay  time.Duration
+	HTTPClient          *http.Client
 }
 
 // Client is a lightweight Gemini REST API client for generateContent.
 type Client struct {
-	cfg        ClientConfig
-	httpClient *http.Client
-	temp       float64
+	cfg               ClientConfig
+	httpClient        *http.Client
+	temp              float64
+	maxTimeoutRetries int
 }
 
 // NewClient creates a Gemini REST client with defaults applied.
@@ -87,13 +104,34 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultRequestTimeout
 	}
+	if cfg.ChunkTimeout <= 0 {
+		cfg.ChunkTimeout = DefaultChunkTimeout
+	}
+	maxTimeoutRetries := defaultMaxTimeoutRetries
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
-	} else if cfg.MaxRetries == 0 {
-		cfg.MaxRetries = defaultMaxHTTPRetries
+		cfg.MaxRateLimitRetries = 0
+		maxTimeoutRetries = 0
+	} else {
+		if cfg.MaxRetries == 0 {
+			cfg.MaxRetries = defaultMaxHTTPRetries
+		}
+		if cfg.MaxRateLimitRetries < 0 {
+			cfg.MaxRateLimitRetries = 0
+		} else if cfg.MaxRateLimitRetries == 0 {
+			cfg.MaxRateLimitRetries = defaultMaxRateLimitRetries
+		}
 	}
+	explicitRetryBase := cfg.RetryBaseDelay > 0
 	if cfg.RetryBaseDelay <= 0 {
 		cfg.RetryBaseDelay = defaultRetryBaseDelay
+	}
+	if cfg.RateLimitBaseDelay <= 0 {
+		if explicitRetryBase {
+			cfg.RateLimitBaseDelay = cfg.RetryBaseDelay
+		} else {
+			cfg.RateLimitBaseDelay = defaultRateLimitBaseDelay
+		}
 	}
 	temp := 0.0
 	if cfg.Temperature != nil {
@@ -104,9 +142,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		hc = &http.Client{}
 	}
 	return &Client{
-		cfg:        cfg,
-		httpClient: hc,
-		temp:       temp,
+		cfg:               cfg,
+		httpClient:        hc,
+		temp:              temp,
+		maxTimeoutRetries: maxTimeoutRetries,
 	}, nil
 }
 
@@ -167,15 +206,18 @@ type GenerationConfig struct {
 // ThinkingConfig configures Gemini's reasoning token budget or level.
 // Gemini 3 models use ThinkingLevel and reject requests specifying both fields.
 type ThinkingConfig struct {
-	ThinkingBudget *int   `json:"thinkingBudget,omitempty"`
-	ThinkingLevel  string `json:"thinkingLevel,omitempty"`
+	ThinkingBudget  *int   `json:"thinkingBudget,omitempty"`
+	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
+	IncludeThoughts bool   `json:"includeThoughts,omitempty"`
 }
 
-// GenerateResponse is the response payload from models.generateContent.
+// GenerateResponse is the response payload from models.generateContent or
+// merged SSE chunks from models.streamGenerateContent.
 type GenerateResponse struct {
 	Candidates    []Candidate    `json:"candidates"`
 	UsageMetadata *UsageMetadata `json:"usageMetadata,omitempty"`
 	FinishReason  string         `json:"finishReason,omitempty"`
+	TTFT          time.Duration  `json:"-"`
 }
 
 // Candidate is a single generated response candidate.
@@ -218,7 +260,18 @@ func (u *Usage) Add(m *UsageMetadata) {
 	u.TotalTokens += total
 }
 
-// Generate sends a generateContent request with retries on transient errors.
+type errClass int
+
+const (
+	errFatal errClass = iota
+	errRateLimit
+	errTimeout
+	errTransient
+)
+
+// Generate sends a streaming generateContent request (with automatic fallback
+// to plain JSON responses) and retries transient errors with separate budgets
+// for rate limits (429/503), timeouts/idle stalls, and other transient faults.
 func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []Content, tools []Tool) (*GenerateResponse, error) {
 	temp := c.temp
 	genCfg := &GenerationConfig{
@@ -226,10 +279,20 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		MaxOutputTokens: c.cfg.MaxOutputTokens,
 	}
 	if lvl := strings.ToUpper(strings.TrimSpace(c.cfg.ThinkingLevel)); lvl != "" {
-		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingLevel: lvl}
+		genCfg.ThinkingConfig = &ThinkingConfig{
+			ThinkingLevel:   lvl,
+			IncludeThoughts: !c.cfg.DisableStreaming && lvl != "MINIMAL",
+		}
 	} else if c.cfg.ThinkingBudget != nil {
 		b := *c.cfg.ThinkingBudget
-		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingBudget: &b}
+		genCfg.ThinkingConfig = &ThinkingConfig{
+			ThinkingBudget:  &b,
+			IncludeThoughts: !c.cfg.DisableStreaming && b != 0,
+		}
+	} else if !c.cfg.DisableStreaming {
+		genCfg.ThinkingConfig = &ThinkingConfig{
+			IncludeThoughts: true,
+		}
 	}
 	reqBody := GenerateRequest{
 		Contents:         contents,
@@ -247,116 +310,421 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.cfg.BaseURL, url.PathEscape(c.cfg.Model))
-	delay := c.cfg.RetryBaseDelay
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", c.cfg.BaseURL, url.PathEscape(c.cfg.Model))
+	if c.cfg.DisableStreaming {
+		endpoint = fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.cfg.BaseURL, url.PathEscape(c.cfg.Model))
+	}
 
 	var (
-		lastErr        error
-		timeoutRetries int
+		rateLimitRetries int
+		timeoutRetries   int
+		transientRetries int
+		transientDelay   = c.cfg.RetryBaseDelay
+		rateLimitDelay   = c.cfg.RateLimitBaseDelay
 	)
-	for attempt := 0; attempt <= c.cfg.MaxRetries; attempt++ {
+	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		resp, retryAfter, retryable, err := c.doOnce(ctx, endpoint, payload)
+		resp, retryAfter, cls, err := c.doOnce(ctx, endpoint, payload)
 		if err == nil {
 			return resp, nil
 		}
-		lastErr = err
-		if errors.Is(err, context.DeadlineExceeded) {
-			timeoutRetries++
-			if timeoutRetries > 1 {
+
+		var wait time.Duration
+		switch cls {
+		case errFatal:
+			return nil, err
+		case errRateLimit:
+			if rateLimitRetries >= c.cfg.MaxRateLimitRetries {
 				return nil, err
 			}
-		}
-		if !retryable || attempt == c.cfg.MaxRetries {
+			rateLimitRetries++
+			wait = computeRetryWait(rateLimitDelay, retryAfter, maxRateLimitDelay)
+			rateLimitDelay = min(rateLimitDelay*2, maxRateLimitDelay)
+		case errTimeout:
+			if timeoutRetries >= c.maxTimeoutRetries {
+				return nil, err
+			}
+			timeoutRetries++
+			wait = computeRetryWait(transientDelay, retryAfter, maxRetryDelay)
+			transientDelay = min(transientDelay*2, maxRetryDelay)
+		case errTransient:
+			if transientRetries >= c.cfg.MaxRetries {
+				return nil, err
+			}
+			transientRetries++
+			wait = computeRetryWait(transientDelay, retryAfter, maxRetryDelay)
+			transientDelay = min(transientDelay*2, maxRetryDelay)
+		default:
 			return nil, err
-		}
-		wait := delay
-		if retryAfter > 0 {
-			wait = retryAfter
-		} else {
-			// Add small jitter (0.75x - 1.25x) to avoid thundering herd across workers.
-			wait = time.Duration(float64(wait) * (0.75 + 0.5*rand.Float64()))
-		}
-		if wait > maxRetryDelay {
-			wait = maxRetryDelay
 		}
 		if err := sleepCtx(ctx, wait); err != nil {
 			return nil, err
 		}
-		delay = min(delay*2, maxRetryDelay)
 	}
-	return nil, lastErr
 }
 
-func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*GenerateResponse, time.Duration, bool, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-	defer cancel()
+type idleResetReader struct {
+	r       io.Reader
+	onBytes func()
+}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+func (ir *idleResetReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 && ir.onBytes != nil {
+		ir.onBytes()
+	}
+	return n, err
+}
+
+func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*GenerateResponse, time.Duration, errClass, error) {
+	reqStart := time.Now()
+	reqCtx, reqCancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer reqCancel()
+
+	streamCtx, cancelStream := context.WithCancelCause(reqCtx)
+	defer cancelStream(nil)
+
+	var (
+		timerMu   sync.Mutex
+		idleTimer *time.Timer
+		stopped   bool
+	)
+	resetIdle := func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if !stopped && idleTimer != nil {
+			idleTimer.Reset(c.cfg.ChunkTimeout)
+		}
+	}
+	stopIdle := func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		stopped = true
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+	}
+	if c.cfg.ChunkTimeout > 0 {
+		idleTimer = time.AfterFunc(c.cfg.ChunkTimeout, func() {
+			cancelStream(errChunkIdleTimeout)
+		})
+		defer stopIdle()
+	}
+
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("build request: %w", err)
+		return nil, 0, errFatal, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if !c.cfg.DisableStreaming {
+		req.Header.Set("Accept", "text/event-stream, application/json")
+	}
 	if c.cfg.APIKey != "" {
 		req.Header.Set("x-goog-api-key", c.cfg.APIKey)
 	}
 
+	classifyIOErr := func(prefix string, ioErr error) (errClass, error) {
+		stopIdle()
+		if ctx.Err() != nil {
+			return errFatal, ctx.Err()
+		}
+		if errors.Is(context.Cause(streamCtx), errChunkIdleTimeout) {
+			return errTimeout, fmt.Errorf("%s: idle timeout after %s: %w", prefix, c.cfg.ChunkTimeout, errChunkIdleTimeout)
+		}
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) || errors.Is(ioErr, context.DeadlineExceeded) {
+			return errTimeout, fmt.Errorf("%s: request timeout after %s: %w", prefix, c.cfg.Timeout, context.DeadlineExceeded)
+		}
+		return errTransient, fmt.Errorf("%s: %w", prefix, ioErr)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, 0, false, ctx.Err()
-		}
-		// Retry transient network errors and per-request timeouts.
-		return nil, 0, true, fmt.Errorf("gemini http request: %w", err)
+		cls, wrapped := classifyIOErr("gemini http request", err)
+		return nil, 0, cls, wrapped
 	}
 	defer resp.Body.Close()
+	resetIdle()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, 0, false, ctx.Err()
-		}
-		return nil, 0, true, fmt.Errorf("read gemini response: %w", err)
-	}
+	bodyReader := &idleResetReader{r: resp.Body, onBytes: resetIdle}
 
 	if resp.StatusCode != http.StatusOK {
+		body, rerr := io.ReadAll(io.LimitReader(bodyReader, maxErrorBodyBytes+1))
+		stopIdle()
+		if rerr != nil {
+			cls, wrapped := classifyIOErr("read gemini error response", rerr)
+			return nil, 0, cls, wrapped
+		}
 		msg := strings.TrimSpace(string(body))
 		if len(msg) > maxErrorBodyBytes {
 			msg = msg[:maxErrorBodyBytes] + "...[truncated]"
 		}
 		httpErr := fmt.Errorf("gemini API status %d: %s", resp.StatusCode, msg)
-		if isRetryableStatus(resp.StatusCode) {
-			return nil, parseRetryAfter(resp.Header.Get("Retry-After")), true, httpErr
+		cls := classifyHTTPStatus(resp.StatusCode)
+		if cls != errFatal {
+			return nil, parseRetryAfter(resp.Header.Get("Retry-After")), cls, httpErr
 		}
-		return nil, 0, false, httpErr
+		return nil, 0, errFatal, httpErr
+	}
+
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/event-stream") {
+		out, streamCls, serr := parseSSEResponse(bodyReader, reqStart)
+		stopIdle()
+		if serr != nil {
+			if streamCls != errFatal {
+				return nil, 0, streamCls, serr
+			}
+			// Check whether an underlying read/context cancellation caused the scan failure.
+			if ctx.Err() != nil || errors.Is(context.Cause(streamCtx), errChunkIdleTimeout) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) || errors.Is(serr, errStreamRead) {
+				cls, wrapped := classifyIOErr("read gemini sse stream", serr)
+				return nil, 0, cls, wrapped
+			}
+			return nil, 0, errFatal, serr
+		}
+		return out, 0, errFatal, nil
+	}
+
+	// Automatic fallback for non-streaming JSON responses (application/json mocks or proxies).
+	body, err := io.ReadAll(bodyReader)
+	stopIdle()
+	if err != nil {
+		cls, wrapped := classifyIOErr("read gemini response", err)
+		return nil, 0, cls, wrapped
+	}
+	out, cls, perr := parseJSONResponse(body, time.Since(reqStart))
+	if perr != nil {
+		return nil, 0, cls, perr
+	}
+	return out, 0, errFatal, nil
+}
+
+var errStreamRead = errors.New("sse stream read error")
+
+type sseChunk struct {
+	Candidates    []Candidate    `json:"candidates"`
+	UsageMetadata *UsageMetadata `json:"usageMetadata,omitempty"`
+	FinishReason  string         `json:"finishReason,omitempty"`
+	Error         *apiErrorBody  `json:"error,omitempty"`
+}
+
+type apiErrorBody struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Status  string `json:"status"`
+}
+
+type responseAccumulator struct {
+	role         string
+	parts        []Part
+	usage        *UsageMetadata
+	finishReason string
+	sawCandidate bool
+	ttft         time.Duration
+	gotFirst     bool
+}
+
+func (acc *responseAccumulator) addChunk(chunk sseChunk, elapsed time.Duration) (errClass, error) {
+	if chunk.Error != nil {
+		code := chunk.Error.Code
+		msg := strings.TrimSpace(chunk.Error.Message)
+		if chunk.Error.Status != "" {
+			msg = chunk.Error.Status + ": " + msg
+		}
+		return classifyHTTPStatus(code), fmt.Errorf("gemini API stream error %d: %s", code, msg)
+	}
+	if !acc.gotFirst && (len(chunk.Candidates) > 0 || chunk.UsageMetadata != nil) {
+		acc.ttft = elapsed
+		acc.gotFirst = true
+	}
+	if chunk.UsageMetadata != nil {
+		acc.usage = chunk.UsageMetadata
+	}
+	if chunk.FinishReason != "" {
+		acc.finishReason = chunk.FinishReason
+	}
+	if len(chunk.Candidates) > 0 {
+		acc.sawCandidate = true
+		cand := chunk.Candidates[0]
+		if cand.Content.Role != "" && acc.role == "" {
+			acc.role = cand.Content.Role
+		}
+		if cand.FinishReason != "" {
+			acc.finishReason = cand.FinishReason
+		}
+		for _, p := range cand.Content.Parts {
+			acc.parts = appendMergedPart(acc.parts, p)
+		}
+	}
+	return errFatal, nil
+}
+
+func (acc *responseAccumulator) build() (*GenerateResponse, error) {
+	if !acc.sawCandidate {
+		return nil, errors.New("gemini API returned no candidates")
+	}
+	role := acc.role
+	if role == "" {
+		role = "model"
+	}
+	return &GenerateResponse{
+		Candidates: []Candidate{{
+			Content: Content{
+				Role:  role,
+				Parts: acc.parts,
+			},
+			FinishReason: acc.finishReason,
+		}},
+		UsageMetadata: acc.usage,
+		FinishReason:  acc.finishReason,
+		TTFT:          acc.ttft,
+	}, nil
+}
+
+func appendMergedPart(parts []Part, p Part) []Part {
+	if p.FunctionCall != nil || p.FunctionResponse != nil {
+		return append(parts, p)
+	}
+	if p.Text == "" && p.ThoughtSignature == "" {
+		return parts
+	}
+	if len(parts) > 0 {
+		prev := &parts[len(parts)-1]
+		if prev.FunctionCall == nil && prev.FunctionResponse == nil &&
+			prev.Thought == p.Thought && prev.ThoughtSignature == "" {
+			prev.Text += p.Text
+			if p.ThoughtSignature != "" {
+				prev.ThoughtSignature = p.ThoughtSignature
+			}
+			return parts
+		}
+	}
+	return append(parts, p)
+}
+
+func parseSSEResponse(r io.Reader, reqStart time.Time) (*GenerateResponse, errClass, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), maxSSETokenBytes)
+
+	var (
+		acc       responseAccumulator
+		eventData strings.Builder
+	)
+	flush := func() (errClass, error) {
+		raw := strings.TrimSpace(eventData.String())
+		eventData.Reset()
+		if raw == "" || raw == "[DONE]" {
+			return errFatal, nil
+		}
+		var chunk sseChunk
+		if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
+			return errFatal, fmt.Errorf("decode gemini sse chunk: %w", err)
+		}
+		return acc.addChunk(chunk, time.Since(reqStart))
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if eventData.Len() > 0 {
+				if cls, err := flush(); err != nil {
+					return nil, cls, err
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "data:"); ok {
+			payload := strings.TrimPrefix(after, " ")
+			if eventData.Len() > 0 {
+				// Handle proxies that omit blank lines between compact JSON data events.
+				if json.Valid([]byte(eventData.String())) {
+					if cls, err := flush(); err != nil {
+						return nil, cls, err
+					}
+				} else {
+					eventData.WriteByte('\n')
+				}
+			}
+			eventData.WriteString(payload)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, errFatal, fmt.Errorf("%w: %w", errStreamRead, err)
+	}
+	if eventData.Len() > 0 {
+		if cls, err := flush(); err != nil {
+			return nil, cls, err
+		}
+	}
+	out, err := acc.build()
+	if err != nil {
+		return nil, errFatal, err
+	}
+	return out, errFatal, nil
+}
+
+func parseJSONResponse(body []byte, elapsed time.Duration) (*GenerateResponse, errClass, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var chunks []sseChunk
+		if err := json.Unmarshal(trimmed, &chunks); err != nil {
+			return nil, errFatal, fmt.Errorf("decode gemini response array: %w", err)
+		}
+		var acc responseAccumulator
+		for _, ch := range chunks {
+			if cls, err := acc.addChunk(ch, elapsed); err != nil {
+				return nil, cls, err
+			}
+		}
+		out, err := acc.build()
+		if err != nil {
+			return nil, errFatal, err
+		}
+		return out, errFatal, nil
 	}
 
 	var out GenerateResponse
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, 0, false, fmt.Errorf("decode gemini response: %w", err)
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, errFatal, fmt.Errorf("decode gemini response: %w", err)
 	}
 	if len(out.Candidates) == 0 {
-		return nil, 0, false, errors.New("gemini API returned no candidates")
+		return nil, errFatal, errors.New("gemini API returned no candidates")
 	}
 	if out.Candidates[0].FinishReason != "" {
 		out.FinishReason = out.Candidates[0].FinishReason
 	}
-	return &out, 0, false, nil
+	out.TTFT = elapsed
+	return &out, errFatal, nil
 }
 
-func isRetryableStatus(code int) bool {
+func classifyHTTPStatus(code int) errClass {
 	switch code {
-	case http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return errRateLimit
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return errTransient
 	default:
-		return false
+		return errFatal
 	}
+}
+
+func computeRetryWait(baseDelay, retryAfter, maxDelay time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > maxRetryAfterDelay {
+			return maxRetryAfterDelay
+		}
+		return retryAfter
+	}
+	// Add jitter (0.75x - 1.25x) to avoid thundering herd across workers.
+	wait := time.Duration(float64(baseDelay) * (0.75 + 0.5*rand.Float64()))
+	if wait > maxDelay {
+		wait = maxDelay
+	}
+	return wait
 }
 
 func parseRetryAfter(val string) time.Duration {
