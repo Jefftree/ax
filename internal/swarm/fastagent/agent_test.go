@@ -512,14 +512,49 @@ func TestThinkingLevelOverridesBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	tc := gotReq.GenerationConfig.ThinkingConfig
-	if tc == nil || tc.ThinkingLevel != "LOW" || tc.ThinkingBudget != nil {
-		t.Fatalf("got ThinkingConfig=%+v, want ThinkingLevel=LOW ThinkingBudget=nil", tc)
+	if tc == nil || tc.ThinkingLevel != "LOW" || tc.ThinkingBudget != nil || !tc.IncludeThoughts {
+		t.Fatalf("got ThinkingConfig=%+v, want ThinkingLevel=LOW ThinkingBudget=nil IncludeThoughts=true", tc)
 	}
 	if DefaultRequestTimeout != 240*time.Second {
 		t.Fatalf("DefaultRequestTimeout=%s, want 240s", DefaultRequestTimeout)
 	}
 	if DefaultChunkTimeout != 45*time.Second {
 		t.Fatalf("DefaultChunkTimeout=%s, want 45s", DefaultChunkTimeout)
+	}
+
+	// Streaming with no explicit level/budget still requests includeThoughts so
+	// thinking models emit periodic SSE chunks instead of stalling before headers.
+	gotReq = GenerateRequest{}
+	defClient, err := NewClient(ClientConfig{
+		BaseURL: srv.URL,
+		Model:   "gemini-4-neon",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defClient.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tc := gotReq.GenerationConfig.ThinkingConfig; tc == nil || !tc.IncludeThoughts || tc.ThinkingLevel != "" || tc.ThinkingBudget != nil {
+		t.Fatalf("default streaming ThinkingConfig=%+v, want IncludeThoughts=true only", tc)
+	}
+
+	// ThinkingBudget=0 must not set IncludeThoughts.
+	gotReq = GenerateRequest{}
+	zero := 0
+	noThinkClient, err := NewClient(ClientConfig{
+		BaseURL:        srv.URL,
+		Model:          "gemini-2.5-flash",
+		ThinkingBudget: &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := noThinkClient.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tc := gotReq.GenerationConfig.ThinkingConfig; tc == nil || tc.IncludeThoughts || tc.ThinkingBudget == nil || *tc.ThinkingBudget != 0 {
+		t.Fatalf("zero-budget ThinkingConfig=%+v, want ThinkingBudget=0 IncludeThoughts=false", tc)
 	}
 }
 
