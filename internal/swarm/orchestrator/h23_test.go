@@ -148,7 +148,7 @@ func Compute(filter string) int {
 }
 
 func TestSpecAuditFrontierAuditorAndAuditEscalation(t *testing.T) {
-	t.Run("ModelAuditor gemini-4-carbon skips Gemini-3 thinkingLevel and gets generous auditorTimeout", func(t *testing.T) {
+	t.Run("ModelAuditor gemini-4-carbon receives capped LOW thinkingLevel and generous auditorTimeout", func(t *testing.T) {
 		repo := initTournamentGoRepo(t)
 		var (
 			gotModel   string
@@ -206,8 +206,8 @@ func TestSpecAuditFrontierAuditorAndAuditEscalation(t *testing.T) {
 		if gotModel != "gemini-4-carbon" {
 			t.Fatalf("w-review model = %q, want gemini-4-carbon", gotModel)
 		}
-		if gotTL != "" {
-			t.Fatalf("w-review thinkingLevel = %q, want empty for non-Gemini-3 ModelAuditor", gotTL)
+		if gotTL != "LOW" {
+			t.Fatalf("w-review thinkingLevel = %q, want LOW for gemini-4-carbon ModelAuditor", gotTL)
 		}
 		if !hasDL || gotTimeout < 30*time.Second || gotTimeout > 91*time.Second {
 			t.Fatalf("w-review auditorTimeout = (%v, %v), want [30s, 90s]", hasDL, gotTimeout)

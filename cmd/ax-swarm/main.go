@@ -176,9 +176,11 @@ func runSwarm(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	taskDir := fs.String("task-dir", defaultEnv("WORKDIR", "."), "target repository or Tier 2 task directory")
 	promptPath := fs.String("prompt", os.Getenv("PROMPT"), "path to PROMPT.md (defaults to <task-dir>/PROMPT.md)")
-	strategy := fs.String("strategy", string(orchestrator.StrategyAuto), "strategy: auto, collab, speculative, tournament")
-	mode := fs.String("mode", "", "execution mode: auto, collab, speculative, tournament, single (overrides --strategy)")
+	strategy := fs.String("strategy", string(orchestrator.StrategyAuto), "strategy: auto, smart, collab, speculative, tournament")
+	mode := fs.String("mode", "", "execution mode: auto, smart, collab, speculative, tournament, single (overrides --strategy)")
 	preferTournament := fs.Bool("prefer-tournament", false, "when --mode=auto, route non-single tasks to tournament instead of collab/speculative")
+	preferFast := fs.Bool("prefer-fast", false, "when --mode=smart, route small single-package tasks to single instead of lightweight tournament")
+	multiPkgCollab := fs.Bool("multipkg-collab", true, "when --mode=smart, route repos with 3+ decoupled sibling Go packages to package-scoped collab")
 	workers := fs.Int("workers", 3, "number of parallel workers (defaults to 2 in tournament mode unless explicitly set)")
 	maxRetries := fs.Int("max-retries", 1, "max retries per worker on gate rejection")
 	backendKind := fs.String("backend", "subprocess", "worker backend: subprocess or ax")
@@ -238,27 +240,23 @@ func runSwarm(ctx context.Context, args []string) error {
 		effectiveMode = strings.ToLower(strings.TrimSpace(*strategy))
 	}
 	switch effectiveMode {
-	case "auto", "collab", "speculative", "tournament", "single":
+	case "auto", "smart", "collab", "speculative", "tournament", "single":
 	default:
-		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, tournament, or single)", effectiveMode)
+		return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, or single)", effectiveMode)
 	}
 
-	workersSet := false
-	dualOracleSet := false
-	liveOracleStreamSet := false
+	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "workers":
-			workersSet = true
-		case "dual-test-oracle":
-			dualOracleSet = true
-		case "live-oracle-stream":
-			liveOracleStreamSet = true
-		}
+		visited[f.Name] = true
 	})
 	numWorkers := *workers
-	if !workersSet && (effectiveMode == "tournament" || (effectiveMode == "auto" && *preferTournament)) {
-		numWorkers = 2
+	if !visited["workers"] {
+		switch {
+		case effectiveMode == "smart":
+			numWorkers = 0
+		case effectiveMode == "tournament" || (effectiveMode == "auto" && *preferTournament):
+			numWorkers = 2
+		}
 	}
 
 	absDir, err := filepath.Abs(*taskDir)
@@ -333,6 +331,24 @@ func runSwarm(ctx context.Context, args []string) error {
 	if effectiveMode == "auto" && *autoSingleThreshold > 0 {
 		if orchestrator.SelectStrategyWithThreshold(string(promptBytes), absDir, orchestrator.StrategyAuto, *autoSingleThreshold) == orchestrator.StrategySingle {
 			effectiveMode = "single"
+		}
+	}
+	var multiPkgCollabPtr *bool
+	if visited["multipkg-collab"] {
+		v := *multiPkgCollab
+		multiPkgCollabPtr = &v
+	}
+	if effectiveMode == "smart" {
+		plan := orchestrator.ClassifyRepoWithOptions(absDir, string(promptBytes), orchestrator.ClassifyOptions{
+			PreferFast:     *preferFast,
+			MultiPkgCollab: multiPkgCollabPtr,
+			Model:          coordModel,
+		})
+		if plan.Strategy == orchestrator.StrategySingle {
+			effectiveMode = "single"
+			if strings.TrimSpace(*thinkingLevel) == "" && plan.ThinkingLevel != "" {
+				*thinkingLevel = plan.ThinkingLevel
+			}
 		}
 	}
 
@@ -441,23 +457,41 @@ func runSwarm(ctx context.Context, args []string) error {
 	defer cleanupGit()
 
 	stopFirst := *stopOnFirstPass
-	withTW := *withTestWriter
+	var withTWPtr *bool
+	if visited["with-test-writer"] || effectiveMode != "smart" {
+		v := *withTestWriter
+		withTWPtr = &v
+	}
 	var withDualOracle *bool
-	if dualOracleSet {
+	if visited["dual-test-oracle"] {
 		v := *withDualTestOracle
 		withDualOracle = &v
 	}
 	var withLiveOracleStreamPtr *bool
-	if liveOracleStreamSet {
+	if visited["live-oracle-stream"] {
 		v := *withLiveOracleStream
 		withLiveOracleStreamPtr = &v
 	}
-	withSA := *withSpecAuditor
+	var withSAPtr *bool
+	if visited["with-spec-auditor"] || effectiveMode != "smart" {
+		v := *withSpecAuditor
+		withSAPtr = &v
+	}
+	roundsVal := *rounds
+	if effectiveMode == "smart" && !visited["rounds"] {
+		roundsVal = 0
+	}
+	stragglerGraceVal := max(*stragglerGrace, 0)
+	if effectiveMode == "smart" && !visited["straggler-grace"] {
+		stragglerGraceVal = 0
+	}
 	orch, err := orchestrator.New(orchestrator.Config{
 		RepoDir:              absDir,
 		Prompt:               string(promptBytes),
 		Strategy:             orchestrator.Strategy(effectiveMode),
 		PreferTournament:     *preferTournament,
+		PreferFast:           *preferFast,
+		MultiPkgCollab:       multiPkgCollabPtr,
 		Workers:              numWorkers,
 		MaxRetries:           *maxRetries,
 		FastCheck:            shellArgv(*fastCheck),
@@ -467,13 +501,13 @@ func runSwarm(ctx context.Context, args []string) error {
 		MaxCostUSD:           *budgetUSD,
 		MaxWallClock:         *timeout,
 		WallBudget:           *wallBudget,
-		StragglerGrace:       max(*stragglerGrace, 0),
-		WithTestWriter:       &withTW,
+		StragglerGrace:       stragglerGraceVal,
+		WithTestWriter:       withTWPtr,
 		WithDualTestOracle:   withDualOracle,
 		WithLiveOracleStream: withLiveOracleStreamPtr,
-		WithSpecAuditor:      &withSA,
+		WithSpecAuditor:      withSAPtr,
 		StopOnFirstPass:      &stopFirst,
-		Rounds:               *rounds,
+		Rounds:               roundsVal,
 		AutoSingleThreshold:  *autoSingleThreshold,
 		MaxTurns:             *maxTurns,
 		AgentCoordinator:     coordAgent,

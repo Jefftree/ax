@@ -51,6 +51,7 @@ type Strategy string
 
 const (
 	StrategyAuto        Strategy = "auto"
+	StrategySmart       Strategy = "smart"
 	StrategyCollab      Strategy = "collab"
 	StrategySpeculative Strategy = "speculative"
 	StrategyTournament  Strategy = "tournament"
@@ -71,6 +72,8 @@ const (
 const InPlaceEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing."
 
 const parallelWaveEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Sibling files are being implemented in parallel; do NOT edit files outside your assigned scope or run full-repo tests before the wave merges."
+
+const parallelPackageEditRule = "Edit ONLY the files in your assigned Go package(s) under /workspace. NEVER create a nested go.mod or modify shared contract packages or files outside your assigned scope. Run package-local go test on your assigned package before finishing; sibling packages are being implemented in parallel."
 
 const optimizationBenchmarkHint = "Write and run a quick benchmark matching the exact scale/GOMAXPROCS target in PROMPT.md inside run_cmd to measure your real wall-clock latency before calling done."
 
@@ -438,6 +441,8 @@ type Config struct {
 	WithSpecAuditor      *bool
 	StopOnFirstPass      *bool
 	PreferTournament     bool
+	PreferFast           bool
+	MultiPkgCollab       *bool
 	Rounds               int
 	AutoSingleThreshold  int
 	MaxTurns             int
@@ -506,7 +511,7 @@ func New(cfg Config) (*Orchestrator, error) {
 	if cfg.Backend == nil {
 		return nil, fmt.Errorf("worker backend is required")
 	}
-	if cfg.Workers <= 0 {
+	if cfg.Workers <= 0 && cfg.Strategy != StrategySmart {
 		if cfg.Strategy == StrategyTournament {
 			cfg.Workers = 2
 		} else {
@@ -718,20 +723,71 @@ func (o *Orchestrator) maxTurnsForRole(role string) int {
 // Run executes the configured swarm strategy and returns the final RunResult.
 func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	start := time.Now()
-	strat := SelectStrategyWithThreshold(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy, o.cfg.AutoSingleThreshold)
-	if strat != StrategySingle && o.cfg.Strategy == StrategyAuto && o.cfg.PreferTournament {
-		strat = StrategyTournament
+	eff := o
+	var (
+		strat     Strategy
+		smartPlan *RepoPlan
+	)
+	if o.cfg.Strategy == StrategySmart {
+		plan := ClassifyRepoWithOptions(o.cfg.RepoDir, o.cfg.Prompt, ClassifyOptions{
+			PreferFast:     o.cfg.PreferFast,
+			MultiPkgCollab: o.cfg.MultiPkgCollab,
+			Model:          o.primaryModel(),
+		})
+		smartPlan = &plan
+		effCopy := *o
+		eff = &effCopy
+		strat = plan.Strategy
+		if eff.cfg.Workers <= 0 {
+			eff.cfg.Workers = plan.Workers
+			if eff.cfg.Workers <= 0 {
+				eff.cfg.Workers = 2
+			}
+		}
+		if eff.cfg.Rounds <= 0 && plan.Rounds > 0 {
+			eff.cfg.Rounds = plan.Rounds
+		}
+		if eff.cfg.WithTestWriter == nil {
+			v := plan.WithTestWriter
+			eff.cfg.WithTestWriter = &v
+		}
+		if eff.cfg.WithDualTestOracle == nil {
+			v := plan.DualOracle
+			eff.cfg.WithDualTestOracle = &v
+		}
+		if eff.cfg.WithLiveOracleStream == nil {
+			v := plan.LiveOracleStream
+			eff.cfg.WithLiveOracleStream = &v
+		}
+		if eff.cfg.WithSpecAuditor == nil {
+			v := plan.WithSpecAuditor
+			eff.cfg.WithSpecAuditor = &v
+		}
+		if strings.TrimSpace(eff.cfg.ThinkingLevel) == "" && plan.ThinkingLevel != "" {
+			eff.cfg.ThinkingLevel = plan.ThinkingLevel
+		}
+		if eff.cfg.StragglerGrace == 0 && plan.StragglerGrace > 0 {
+			eff.cfg.StragglerGrace = plan.StragglerGrace
+		}
+		if plan.PackageScoped && len(eff.cfg.Subtasks) == 0 {
+			eff.cfg.Subtasks = PlanPackageSubtasks(plan, eff.cfg.Prompt)
+		}
+	} else {
+		strat = SelectStrategyWithThreshold(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy, o.cfg.AutoSingleThreshold)
+		if strat != StrategySingle && o.cfg.Strategy == StrategyAuto && o.cfg.PreferTournament {
+			strat = StrategyTournament
+		}
 	}
 	res := RunResult{Strategy: strat}
 
-	if o.cfg.MaxWallClock > 0 {
+	if eff.cfg.MaxWallClock > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, o.cfg.MaxWallClock)
+		ctx, cancel = context.WithTimeout(ctx, eff.cfg.MaxWallClock)
 		defer cancel()
 	}
-	pb := newPhaseBudget(ctx, o.cfg.WallBudget, start)
+	pb := newPhaseBudget(ctx, eff.cfg.WallBudget, start)
 
-	origBoard := o.cfg.Board
+	origBoard := eff.cfg.Board
 	ownsBoard := false
 	if origBoard == nil {
 		origBoard = board.NewMemoryStore()
@@ -750,9 +806,9 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	b := origBoard
 	var liveWorkerBoardURL string
-	liveBase := strings.TrimRight(strings.TrimSpace(o.cfg.LiveBoardURL), "/")
-	if o.cfg.BoardRouter != nil && strat != StrategySingle {
-		swarmID := strings.TrimSpace(o.cfg.SwarmID)
+	liveBase := strings.TrimRight(strings.TrimSpace(eff.cfg.LiveBoardURL), "/")
+	if eff.cfg.BoardRouter != nil && strat != StrategySingle {
+		swarmID := strings.TrimSpace(eff.cfg.SwarmID)
 		if swarmID == "" {
 			var idErr error
 			swarmID, idErr = randomSwarmID()
@@ -762,31 +818,31 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 				return res
 			}
 		}
-		if rerr := o.cfg.BoardRouter.RegisterSwarm(ctx, swarmID, token); rerr != nil {
+		if rerr := eff.cfg.BoardRouter.RegisterSwarm(ctx, swarmID, token); rerr != nil {
 			res.Error = fmt.Sprintf("register in-process live board: %v", rerr)
 			res.Duration = time.Since(start)
 			return res
 		}
-		if o.cfg.RetainBoard {
+		if eff.cfg.RetainBoard {
 			res.BoardPersisted = true
 		}
 		defer func() {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if o.cfg.RetainBoard {
-				_ = o.cfg.BoardRouter.ArchiveSwarm(cleanCtx, swarmID)
+			if eff.cfg.RetainBoard {
+				_ = eff.cfg.BoardRouter.ArchiveSwarm(cleanCtx, swarmID)
 			} else {
-				_ = o.cfg.BoardRouter.DeleteSwarm(cleanCtx, swarmID)
+				_ = eff.cfg.BoardRouter.DeleteSwarm(cleanCtx, swarmID)
 			}
 		}()
-		if routerStore, ok := o.cfg.BoardRouter.Store(swarmID); ok {
+		if routerStore, ok := eff.cfg.BoardRouter.Store(swarmID); ok {
 			b = newInProcMirrorBoardStore(origBoard, routerStore)
 		}
 		if liveBase != "" {
 			liveWorkerBoardURL = liveBase + "/swarms/" + swarmID
 		}
 	} else if liveBase != "" && strat != StrategySingle {
-		swarmID := strings.TrimSpace(o.cfg.SwarmID)
+		swarmID := strings.TrimSpace(eff.cfg.SwarmID)
 		if swarmID == "" {
 			var idErr error
 			swarmID, idErr = randomSwarmID()
@@ -796,11 +852,11 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 				return res
 			}
 		}
-		adminBase := strings.TrimRight(strings.TrimSpace(o.cfg.BoardAdminURL), "/")
+		adminBase := strings.TrimRight(strings.TrimSpace(eff.cfg.BoardAdminURL), "/")
 		if adminBase == "" {
 			adminBase = liveBase
 		}
-		adminClient := mcp.NewSwarmAdminClient(adminBase, o.cfg.BoardAdminToken)
+		adminClient := mcp.NewSwarmAdminClient(adminBase, eff.cfg.BoardAdminToken)
 		if rerr := adminClient.CreateSwarm(ctx, swarmID, token); rerr != nil {
 			res.Error = fmt.Sprintf("register live board: %v", rerr)
 			res.Duration = time.Since(start)
@@ -815,23 +871,30 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		liveWorkerBoardURL = liveBase + "/swarms/" + swarmID
 	}
 
+	if smartPlan != nil {
+		postBoardFinding(ctx, b, fmt.Sprintf(
+			"smart router selected profile=%s strategy=%s workers=%d rounds=%d est_usd=$%.2f: %s",
+			smartPlan.Profile, smartPlan.Strategy, eff.cfg.Workers, eff.cfg.Rounds, smartPlan.EstimatedUSD, smartPlan.Reason,
+		))
+	}
+
 	gateMode := gate.ModeCollaborative
 	rankBySpeed := false
-	isTournamentOpt := strat == StrategyTournament && isOptimizationPrompt(o.cfg.Prompt) && hasNonStubGoFiles(o.cfg.RepoDir)
+	isTournamentOpt := strat == StrategyTournament && isOptimizationPrompt(eff.cfg.Prompt) && hasNonStubGoFiles(eff.cfg.RepoDir)
 	if strat == StrategySpeculative || isTournamentOpt {
 		gateMode = gate.ModeSpeculative
-		rankBySpeed = isOptimizationPrompt(o.cfg.Prompt)
+		rankBySpeed = isOptimizationPrompt(eff.cfg.Prompt)
 	}
 	g, err := gate.New(ctx, gate.Config{
-		RepoDir:       o.cfg.RepoDir,
+		RepoDir:       eff.cfg.RepoDir,
 		Mode:          gateMode,
 		RankBySpeed:   rankBySpeed,
-		FastCheck:     o.cfg.FastCheck,
-		VerifyCmd:     o.cfg.VerifyCmd,
-		VerifyTimeout: o.cfg.VerifyTimeout,
-		VerifyRunner:  o.cfg.VerifyRunner,
+		FastCheck:     eff.cfg.FastCheck,
+		VerifyCmd:     eff.cfg.VerifyCmd,
+		VerifyTimeout: eff.cfg.VerifyTimeout,
+		VerifyRunner:  eff.cfg.VerifyRunner,
 		Board:         b,
-		Env:           o.cfg.Env,
+		Env:           eff.cfg.Env,
 	})
 	if err != nil {
 		res.Error = fmt.Sprintf("init gate: %v", err)
@@ -839,8 +902,8 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		return res
 	}
 
-	budget := NewBudgetTrackerWithCost(o.cfg.MaxTokens, o.cfg.MaxWallClock, o.cfg.MaxCostUSD)
-	stall := NewStallDetector(o.cfg.StallTimeout, o.cfg.StallMaxRepeats)
+	budget := NewBudgetTrackerWithCost(eff.cfg.MaxTokens, eff.cfg.MaxWallClock, eff.cfg.MaxCostUSD)
+	stall := NewStallDetector(eff.cfg.StallTimeout, eff.cfg.StallMaxRepeats)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -859,17 +922,17 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	switch strat {
 	case StrategySpeculative:
-		o.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+		eff.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
 	case StrategyTournament:
 		if isTournamentOpt {
-			o.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+			eff.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
 		} else {
-			o.runTournament(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+			eff.runTournament(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
 		}
 	case StrategySingle:
-		o.runCollab(ctx, pb, b, g, budget, stall, boardURL, "", token, &res, true)
+		eff.runCollab(ctx, pb, b, g, budget, stall, boardURL, "", token, &res, true)
 	default:
-		o.runCollab(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res, false)
+		eff.runCollab(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res, false)
 	}
 
 	// Unconditionally strip any newly-created *_test.go files (preserving
@@ -2033,7 +2096,11 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback st
 		sb.WriteString(rootPrompt)
 	}
 	if deferVerify {
-		fmt.Fprintf(&sb, "\n\n%s", parallelWaveEditRule)
+		if hasSubdirOwnedPath(spec.OwnedPaths) {
+			fmt.Fprintf(&sb, "\n\n%s", parallelPackageEditRule)
+		} else {
+			fmt.Fprintf(&sb, "\n\n%s", parallelWaveEditRule)
+		}
 	} else {
 		fmt.Fprintf(&sb, "\n\n%s", InPlaceEditRule)
 	}
@@ -2050,6 +2117,15 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback st
 		fmt.Fprintf(&sb, "\n\nPrevious submission was rejected with:\n%s\nPlease rebase mentally on the latest tree and fix.", feedback)
 	}
 	return sb.String()
+}
+
+func hasSubdirOwnedPath(paths []string) bool {
+	for _, p := range paths {
+		if strings.Contains(filepath.ToSlash(p), "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasMissingOwnedFiles(items []incompleteSubtask) bool {

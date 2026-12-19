@@ -40,6 +40,7 @@ const (
 	SwarmService_GetSwarmDiff_FullMethodName      = "/ax.v1alpha1.SwarmService/GetSwarmDiff"
 	SwarmService_StreamSwarmEvents_FullMethodName = "/ax.v1alpha1.SwarmService/StreamSwarmEvents"
 	SwarmService_GetSwarmBoard_FullMethodName     = "/ax.v1alpha1.SwarmService/GetSwarmBoard"
+	SwarmService_ContinueSwarm_FullMethodName     = "/ax.v1alpha1.SwarmService/ContinueSwarm"
 )
 
 // SwarmServiceClient is the client API for SwarmService service.
@@ -67,6 +68,10 @@ type SwarmServiceClient interface {
 	// Returns a swarm's coordination board entries and active file-scope claims,
 	// including post-mortem board history after completion.
 	GetSwarmBoard(ctx context.Context, in *GetSwarmBoardRequest, opts ...grpc.CallOption) (*GetSwarmBoardResponse, error)
+	// Continues a completed, failed, or cancelled swarm by launching a child
+	// swarm seeded from the parent's starter files, persisted diff, and board
+	// findings.
+	ContinueSwarm(ctx context.Context, in *ContinueSwarmRequest, opts ...grpc.CallOption) (*Swarm, error)
 }
 
 type swarmServiceClient struct {
@@ -156,6 +161,16 @@ func (c *swarmServiceClient) GetSwarmBoard(ctx context.Context, in *GetSwarmBoar
 	return out, nil
 }
 
+func (c *swarmServiceClient) ContinueSwarm(ctx context.Context, in *ContinueSwarmRequest, opts ...grpc.CallOption) (*Swarm, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Swarm)
+	err := c.cc.Invoke(ctx, SwarmService_ContinueSwarm_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SwarmServiceServer is the server API for SwarmService service.
 // All implementations must embed UnimplementedSwarmServiceServer
 // for forward compatibility.
@@ -181,6 +196,10 @@ type SwarmServiceServer interface {
 	// Returns a swarm's coordination board entries and active file-scope claims,
 	// including post-mortem board history after completion.
 	GetSwarmBoard(context.Context, *GetSwarmBoardRequest) (*GetSwarmBoardResponse, error)
+	// Continues a completed, failed, or cancelled swarm by launching a child
+	// swarm seeded from the parent's starter files, persisted diff, and board
+	// findings.
+	ContinueSwarm(context.Context, *ContinueSwarmRequest) (*Swarm, error)
 	mustEmbedUnimplementedSwarmServiceServer()
 }
 
@@ -211,6 +230,9 @@ func (UnimplementedSwarmServiceServer) StreamSwarmEvents(*StreamSwarmEventsReque
 }
 func (UnimplementedSwarmServiceServer) GetSwarmBoard(context.Context, *GetSwarmBoardRequest) (*GetSwarmBoardResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSwarmBoard not implemented")
+}
+func (UnimplementedSwarmServiceServer) ContinueSwarm(context.Context, *ContinueSwarmRequest) (*Swarm, error) {
+	return nil, status.Error(codes.Unimplemented, "method ContinueSwarm not implemented")
 }
 func (UnimplementedSwarmServiceServer) mustEmbedUnimplementedSwarmServiceServer() {}
 func (UnimplementedSwarmServiceServer) testEmbeddedByValue()                      {}
@@ -352,6 +374,24 @@ func _SwarmService_GetSwarmBoard_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SwarmService_ContinueSwarm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ContinueSwarmRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SwarmServiceServer).ContinueSwarm(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SwarmService_ContinueSwarm_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SwarmServiceServer).ContinueSwarm(ctx, req.(*ContinueSwarmRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SwarmService_ServiceDesc is the grpc.ServiceDesc for SwarmService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -382,6 +422,10 @@ var SwarmService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSwarmBoard",
 			Handler:    _SwarmService_GetSwarmBoard_Handler,
+		},
+		{
+			MethodName: "ContinueSwarm",
+			Handler:    _SwarmService_ContinueSwarm_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

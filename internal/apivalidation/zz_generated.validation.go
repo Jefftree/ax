@@ -772,6 +772,8 @@ func Validate_CreateSwarmRequest(
 	// field v1alpha1.CreateSwarmRequest.GitRef has no validation
 	// field v1alpha1.CreateSwarmRequest.GitSubdir has no validation
 	// field v1alpha1.CreateSwarmRequest.WithLiveOracleStream has no validation
+	// field v1alpha1.CreateSwarmRequest.PreferFast has no validation
+	// field v1alpha1.CreateSwarmRequest.MultipkgCollab has no validation
 	return errs
 }
 

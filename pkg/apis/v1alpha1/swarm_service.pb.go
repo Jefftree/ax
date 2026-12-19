@@ -104,7 +104,7 @@ type Swarm struct {
 	Atespace string `protobuf:"bytes,2,opt,name=atespace,proto3" json:"atespace,omitempty"`
 	// Current lifecycle state.
 	State SwarmState `protobuf:"varint,3,opt,name=state,proto3,enum=ax.v1alpha1.SwarmState" json:"state,omitempty"`
-	// Requested execution mode (auto, collab, speculative, tournament, single).
+	// Requested execution mode (auto, smart, collab, speculative, tournament, single).
 	Mode string `protobuf:"bytes,4,opt,name=mode,proto3" json:"mode,omitempty"`
 	// Concrete strategy chosen by the orchestrator.
 	ResolvedStrategy string `protobuf:"bytes,5,opt,name=resolved_strategy,json=resolvedStrategy,proto3" json:"resolved_strategy,omitempty"`
@@ -154,7 +154,9 @@ type Swarm struct {
 	// Optional git branch, tag, or commit ref checked out for git_repo.
 	GitRef string `protobuf:"bytes,34,opt,name=git_ref,json=gitRef,proto3" json:"git_ref,omitempty"`
 	// Optional repository subdirectory targeted inside git_repo.
-	GitSubdir     string `protobuf:"bytes,35,opt,name=git_subdir,json=gitSubdir,proto3" json:"git_subdir,omitempty"`
+	GitSubdir string `protobuf:"bytes,35,opt,name=git_subdir,json=gitSubdir,proto3" json:"git_subdir,omitempty"`
+	// Optional ID of the parent swarm this swarm was continued from.
+	ParentSwarmId string `protobuf:"bytes,36,opt,name=parent_swarm_id,json=parentSwarmId,proto3" json:"parent_swarm_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -434,6 +436,13 @@ func (x *Swarm) GetGitSubdir() string {
 	return ""
 }
 
+func (x *Swarm) GetParentSwarmId() string {
+	if x != nil {
+		return x.ParentSwarmId
+	}
+	return ""
+}
+
 // SwarmEvent is a single ordered progress or lifecycle event for a swarm.
 type SwarmEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -541,7 +550,7 @@ type CreateSwarmRequest struct {
 	Id string `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
 	// Task prompt for the swarm. Required.
 	Prompt string `protobuf:"bytes,3,opt,name=prompt,proto3" json:"prompt,omitempty"`
-	// Execution mode: auto, collab, speculative, tournament, or single.
+	// Execution mode: auto, smart, collab, speculative, tournament, or single.
 	// Defaults to "auto".
 	Mode string `protobuf:"bytes,4,opt,name=mode,proto3" json:"mode,omitempty"`
 	// Parallel worker count. 0 uses mode defaults (2 for tournament, 3 otherwise).
@@ -640,8 +649,15 @@ type CreateSwarmRequest struct {
 	// Phase 1 on the first clean 100%-passing builder (>= 6 oracle tests,
 	// 0 API drift, 0 data races). Defaults to true in tournament mode when unset.
 	WithLiveOracleStream *bool `protobuf:"varint,49,opt,name=with_live_oracle_stream,json=withLiveOracleStream,proto3,oneof" json:"with_live_oracle_stream,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// When mode is "smart", route small single-package tasks to single mode
+	// instead of lightweight tournament.
+	PreferFast bool `protobuf:"varint,50,opt,name=prefer_fast,json=preferFast,proto3" json:"prefer_fast,omitempty"`
+	// When mode is "smart", route repos with 3+ decoupled sibling Go packages
+	// sharing an interface contract to package-scoped collab mode (defaults to
+	// true when unset).
+	MultipkgCollab *bool `protobuf:"varint,51,opt,name=multipkg_collab,json=multipkgCollab,proto3,oneof" json:"multipkg_collab,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -1017,6 +1033,202 @@ func (x *CreateSwarmRequest) GetWithLiveOracleStream() bool {
 	return false
 }
 
+func (x *CreateSwarmRequest) GetPreferFast() bool {
+	if x != nil {
+		return x.PreferFast
+	}
+	return false
+}
+
+func (x *CreateSwarmRequest) GetMultipkgCollab() bool {
+	if x != nil && x.MultipkgCollab != nil {
+		return *x.MultipkgCollab
+	}
+	return false
+}
+
+type ContinueSwarmRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Atespace of the parent and child swarms. Defaults to "default".
+	Atespace string `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// ID of the terminal parent swarm to continue from. Required.
+	ParentSwarmId string `protobuf:"bytes,2,opt,name=parent_swarm_id,json=parentSwarmId,proto3" json:"parent_swarm_id,omitempty"`
+	// Optional client-chosen ID for the new child swarm. Empty generates a UUID.
+	Id string `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	// Optional follow-up guidance appended to the parent task context
+	// (e.g. "Fix remaining failing tests...").
+	Prompt string `protobuf:"bytes,4,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	// Optional execution mode override (auto, smart, collab, speculative, tournament, single).
+	// Empty inherits the parent's mode.
+	Mode string `protobuf:"bytes,5,opt,name=mode,proto3" json:"mode,omitempty"`
+	// Optional parallel worker count override (0 inherits parent or mode default).
+	Workers int32 `protobuf:"varint,6,opt,name=workers,proto3" json:"workers,omitempty"`
+	// Optional default model override.
+	Model string `protobuf:"bytes,7,opt,name=model,proto3" json:"model,omitempty"`
+	// Optional adversarial spec auditor model override.
+	ModelAuditor string `protobuf:"bytes,8,opt,name=model_auditor,json=modelAuditor,proto3" json:"model_auditor,omitempty"`
+	// Optional heavyweight escalation model override (also accepts "<agent>/<model>").
+	EscalationModel string `protobuf:"bytes,9,opt,name=escalation_model,json=escalationModel,proto3" json:"escalation_model,omitempty"`
+	// Optional escalation agent harness override (fast, agy, claude, codex).
+	EscalationAgent string `protobuf:"bytes,10,opt,name=escalation_agent,json=escalationAgent,proto3" json:"escalation_agent,omitempty"`
+	// Optional hard cumulative token budget override (0 inherits parent).
+	BudgetTokens int64 `protobuf:"varint,11,opt,name=budget_tokens,json=budgetTokens,proto3" json:"budget_tokens,omitempty"`
+	// Optional hard cumulative USD cost cap override (0 inherits parent).
+	BudgetUsd float64 `protobuf:"fixed64,12,opt,name=budget_usd,json=budgetUsd,proto3" json:"budget_usd,omitempty"`
+	// Optional wall-clock budget override in seconds (0 inherits parent).
+	WallBudgetSeconds int32 `protobuf:"varint,13,opt,name=wall_budget_seconds,json=wallBudgetSeconds,proto3" json:"wall_budget_seconds,omitempty"`
+	// Optional hard wall-clock timeout override in seconds (0 uses wall_budget_seconds or parent).
+	TimeoutSeconds int32 `protobuf:"varint,14,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
+	// Optional multi-round synthesis count override (0 inherits parent).
+	Rounds int32 `protobuf:"varint,15,opt,name=rounds,proto3" json:"rounds,omitempty"`
+	// Optional verification command override (empty inherits parent).
+	VerifyCmd     string `protobuf:"bytes,16,opt,name=verify_cmd,json=verifyCmd,proto3" json:"verify_cmd,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ContinueSwarmRequest) Reset() {
+	*x = ContinueSwarmRequest{}
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ContinueSwarmRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ContinueSwarmRequest) ProtoMessage() {}
+
+func (x *ContinueSwarmRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ContinueSwarmRequest.ProtoReflect.Descriptor instead.
+func (*ContinueSwarmRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ContinueSwarmRequest) GetAtespace() string {
+	if x != nil {
+		return x.Atespace
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetParentSwarmId() string {
+	if x != nil {
+		return x.ParentSwarmId
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetPrompt() string {
+	if x != nil {
+		return x.Prompt
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetWorkers() int32 {
+	if x != nil {
+		return x.Workers
+	}
+	return 0
+}
+
+func (x *ContinueSwarmRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetModelAuditor() string {
+	if x != nil {
+		return x.ModelAuditor
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetEscalationModel() string {
+	if x != nil {
+		return x.EscalationModel
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetEscalationAgent() string {
+	if x != nil {
+		return x.EscalationAgent
+	}
+	return ""
+}
+
+func (x *ContinueSwarmRequest) GetBudgetTokens() int64 {
+	if x != nil {
+		return x.BudgetTokens
+	}
+	return 0
+}
+
+func (x *ContinueSwarmRequest) GetBudgetUsd() float64 {
+	if x != nil {
+		return x.BudgetUsd
+	}
+	return 0
+}
+
+func (x *ContinueSwarmRequest) GetWallBudgetSeconds() int32 {
+	if x != nil {
+		return x.WallBudgetSeconds
+	}
+	return 0
+}
+
+func (x *ContinueSwarmRequest) GetTimeoutSeconds() int32 {
+	if x != nil {
+		return x.TimeoutSeconds
+	}
+	return 0
+}
+
+func (x *ContinueSwarmRequest) GetRounds() int32 {
+	if x != nil {
+		return x.Rounds
+	}
+	return 0
+}
+
+func (x *ContinueSwarmRequest) GetVerifyCmd() string {
+	if x != nil {
+		return x.VerifyCmd
+	}
+	return ""
+}
+
 type GetSwarmRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
@@ -1027,7 +1239,7 @@ type GetSwarmRequest struct {
 
 func (x *GetSwarmRequest) Reset() {
 	*x = GetSwarmRequest{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[3]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1039,7 +1251,7 @@ func (x *GetSwarmRequest) String() string {
 func (*GetSwarmRequest) ProtoMessage() {}
 
 func (x *GetSwarmRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[3]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1052,7 +1264,7 @@ func (x *GetSwarmRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSwarmRequest.ProtoReflect.Descriptor instead.
 func (*GetSwarmRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{3}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *GetSwarmRequest) GetAtespace() string {
@@ -1084,7 +1296,7 @@ type ListSwarmsRequest struct {
 
 func (x *ListSwarmsRequest) Reset() {
 	*x = ListSwarmsRequest{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[4]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1096,7 +1308,7 @@ func (x *ListSwarmsRequest) String() string {
 func (*ListSwarmsRequest) ProtoMessage() {}
 
 func (x *ListSwarmsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[4]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1109,7 +1321,7 @@ func (x *ListSwarmsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSwarmsRequest.ProtoReflect.Descriptor instead.
 func (*ListSwarmsRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{4}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ListSwarmsRequest) GetAtespace() string {
@@ -1150,7 +1362,7 @@ type ListSwarmsResponse struct {
 
 func (x *ListSwarmsResponse) Reset() {
 	*x = ListSwarmsResponse{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[5]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1162,7 +1374,7 @@ func (x *ListSwarmsResponse) String() string {
 func (*ListSwarmsResponse) ProtoMessage() {}
 
 func (x *ListSwarmsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[5]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1175,7 +1387,7 @@ func (x *ListSwarmsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSwarmsResponse.ProtoReflect.Descriptor instead.
 func (*ListSwarmsResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{5}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ListSwarmsResponse) GetSwarms() []*Swarm {
@@ -1202,7 +1414,7 @@ type CancelSwarmRequest struct {
 
 func (x *CancelSwarmRequest) Reset() {
 	*x = CancelSwarmRequest{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[6]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1214,7 +1426,7 @@ func (x *CancelSwarmRequest) String() string {
 func (*CancelSwarmRequest) ProtoMessage() {}
 
 func (x *CancelSwarmRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[6]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1227,7 +1439,7 @@ func (x *CancelSwarmRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelSwarmRequest.ProtoReflect.Descriptor instead.
 func (*CancelSwarmRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{6}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CancelSwarmRequest) GetAtespace() string {
@@ -1254,7 +1466,7 @@ type GetSwarmDiffRequest struct {
 
 func (x *GetSwarmDiffRequest) Reset() {
 	*x = GetSwarmDiffRequest{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[7]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1266,7 +1478,7 @@ func (x *GetSwarmDiffRequest) String() string {
 func (*GetSwarmDiffRequest) ProtoMessage() {}
 
 func (x *GetSwarmDiffRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[7]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1279,7 +1491,7 @@ func (x *GetSwarmDiffRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSwarmDiffRequest.ProtoReflect.Descriptor instead.
 func (*GetSwarmDiffRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{7}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *GetSwarmDiffRequest) GetAtespace() string {
@@ -1325,7 +1537,7 @@ type GetSwarmDiffResponse struct {
 
 func (x *GetSwarmDiffResponse) Reset() {
 	*x = GetSwarmDiffResponse{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[8]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1337,7 +1549,7 @@ func (x *GetSwarmDiffResponse) String() string {
 func (*GetSwarmDiffResponse) ProtoMessage() {}
 
 func (x *GetSwarmDiffResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[8]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1350,7 +1562,7 @@ func (x *GetSwarmDiffResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSwarmDiffResponse.ProtoReflect.Descriptor instead.
 func (*GetSwarmDiffResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{8}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetSwarmDiffResponse) GetDiff() string {
@@ -1484,7 +1696,7 @@ type StreamSwarmEventsRequest struct {
 
 func (x *StreamSwarmEventsRequest) Reset() {
 	*x = StreamSwarmEventsRequest{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[9]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1496,7 +1708,7 @@ func (x *StreamSwarmEventsRequest) String() string {
 func (*StreamSwarmEventsRequest) ProtoMessage() {}
 
 func (x *StreamSwarmEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[9]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1509,7 +1721,7 @@ func (x *StreamSwarmEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamSwarmEventsRequest.ProtoReflect.Descriptor instead.
 func (*StreamSwarmEventsRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{9}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *StreamSwarmEventsRequest) GetAtespace() string {
@@ -1554,7 +1766,7 @@ type SwarmBoardEntry struct {
 
 func (x *SwarmBoardEntry) Reset() {
 	*x = SwarmBoardEntry{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[10]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1566,7 +1778,7 @@ func (x *SwarmBoardEntry) String() string {
 func (*SwarmBoardEntry) ProtoMessage() {}
 
 func (x *SwarmBoardEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[10]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1579,7 +1791,7 @@ func (x *SwarmBoardEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwarmBoardEntry.ProtoReflect.Descriptor instead.
 func (*SwarmBoardEntry) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{10}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SwarmBoardEntry) GetSeq() int64 {
@@ -1646,7 +1858,7 @@ type SwarmBoardClaim struct {
 
 func (x *SwarmBoardClaim) Reset() {
 	*x = SwarmBoardClaim{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[11]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1658,7 +1870,7 @@ func (x *SwarmBoardClaim) String() string {
 func (*SwarmBoardClaim) ProtoMessage() {}
 
 func (x *SwarmBoardClaim) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[11]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1671,7 +1883,7 @@ func (x *SwarmBoardClaim) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwarmBoardClaim.ProtoReflect.Descriptor instead.
 func (*SwarmBoardClaim) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{11}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SwarmBoardClaim) GetWorker() string {
@@ -1709,7 +1921,7 @@ type GetSwarmBoardRequest struct {
 
 func (x *GetSwarmBoardRequest) Reset() {
 	*x = GetSwarmBoardRequest{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[12]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1721,7 +1933,7 @@ func (x *GetSwarmBoardRequest) String() string {
 func (*GetSwarmBoardRequest) ProtoMessage() {}
 
 func (x *GetSwarmBoardRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[12]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1734,7 +1946,7 @@ func (x *GetSwarmBoardRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSwarmBoardRequest.ProtoReflect.Descriptor instead.
 func (*GetSwarmBoardRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{12}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetSwarmBoardRequest) GetAtespace() string {
@@ -1777,7 +1989,7 @@ type GetSwarmBoardResponse struct {
 
 func (x *GetSwarmBoardResponse) Reset() {
 	*x = GetSwarmBoardResponse{}
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[13]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1789,7 +2001,7 @@ func (x *GetSwarmBoardResponse) String() string {
 func (*GetSwarmBoardResponse) ProtoMessage() {}
 
 func (x *GetSwarmBoardResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[13]
+	mi := &file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1802,7 +2014,7 @@ func (x *GetSwarmBoardResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSwarmBoardResponse.ProtoReflect.Descriptor instead.
 func (*GetSwarmBoardResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{13}
+	return file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetSwarmBoardResponse) GetSwarmId() string {
@@ -1837,7 +2049,7 @@ var File_pkg_apis_v1alpha1_swarm_service_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\n" +
-	"%pkg/apis/v1alpha1/swarm_service.proto\x12\vax.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\x85\n" +
+	"%pkg/apis/v1alpha1/swarm_service.proto\x12\vax.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\xad\n" +
 	"\n" +
 	"\x05Swarm\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
@@ -1883,7 +2095,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\bgit_repo\x18! \x01(\tR\agitRepo\x12\x17\n" +
 	"\agit_ref\x18\" \x01(\tR\x06gitRef\x12\x1d\n" +
 	"\n" +
-	"git_subdir\x18# \x01(\tR\tgitSubdir\"\xf3\x01\n" +
+	"git_subdir\x18# \x01(\tR\tgitSubdir\x12&\n" +
+	"\x0fparent_swarm_id\x18$ \x01(\tR\rparentSwarmId\"\xf3\x01\n" +
 	"\n" +
 	"SwarmEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x128\n" +
@@ -1893,7 +2106,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\xfa\x0f\n" +
+	"tokensUsed\"\xdd\x10\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1949,7 +2162,11 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\agit_ref\x18/ \x01(\tR\x06gitRef\x12\x1d\n" +
 	"\n" +
 	"git_subdir\x180 \x01(\tR\tgitSubdir\x12:\n" +
-	"\x17with_live_oracle_stream\x181 \x01(\bH\tR\x14withLiveOracleStream\x88\x01\x01B\x13\n" +
+	"\x17with_live_oracle_stream\x181 \x01(\bH\tR\x14withLiveOracleStream\x88\x01\x01\x12\x1f\n" +
+	"\vprefer_fast\x182 \x01(\bR\n" +
+	"preferFast\x12,\n" +
+	"\x0fmultipkg_collab\x183 \x01(\bH\n" +
+	"R\x0emultipkgCollab\x88\x01\x01B\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
@@ -1959,7 +2176,28 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x10_thinking_budgetB\x1a\n" +
 	"\x18_straggler_grace_secondsB\x18\n" +
 	"\x16_with_dual_test_oracleB\x1a\n" +
-	"\x18_with_live_oracle_stream\"=\n" +
+	"\x18_with_live_oracle_streamB\x12\n" +
+	"\x10_multipkg_collab\"\x95\x04\n" +
+	"\x14ContinueSwarmRequest\x12\x1a\n" +
+	"\batespace\x18\x01 \x01(\tR\batespace\x12&\n" +
+	"\x0fparent_swarm_id\x18\x02 \x01(\tR\rparentSwarmId\x12\x0e\n" +
+	"\x02id\x18\x03 \x01(\tR\x02id\x12\x16\n" +
+	"\x06prompt\x18\x04 \x01(\tR\x06prompt\x12\x12\n" +
+	"\x04mode\x18\x05 \x01(\tR\x04mode\x12\x18\n" +
+	"\aworkers\x18\x06 \x01(\x05R\aworkers\x12\x14\n" +
+	"\x05model\x18\a \x01(\tR\x05model\x12#\n" +
+	"\rmodel_auditor\x18\b \x01(\tR\fmodelAuditor\x12)\n" +
+	"\x10escalation_model\x18\t \x01(\tR\x0fescalationModel\x12)\n" +
+	"\x10escalation_agent\x18\n" +
+	" \x01(\tR\x0fescalationAgent\x12#\n" +
+	"\rbudget_tokens\x18\v \x01(\x03R\fbudgetTokens\x12\x1d\n" +
+	"\n" +
+	"budget_usd\x18\f \x01(\x01R\tbudgetUsd\x12.\n" +
+	"\x13wall_budget_seconds\x18\r \x01(\x05R\x11wallBudgetSeconds\x12'\n" +
+	"\x0ftimeout_seconds\x18\x0e \x01(\x05R\x0etimeoutSeconds\x12\x16\n" +
+	"\x06rounds\x18\x0f \x01(\x05R\x06rounds\x12\x1d\n" +
+	"\n" +
+	"verify_cmd\x18\x10 \x01(\tR\tverifyCmd\"=\n" +
 	"\x0fGetSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\"\x9a\x01\n" +
@@ -2037,7 +2275,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x13SWARM_STATE_RUNNING\x10\x02\x12\x19\n" +
 	"\x15SWARM_STATE_SUCCEEDED\x10\x03\x12\x16\n" +
 	"\x12SWARM_STATE_FAILED\x10\x04\x12\x19\n" +
-	"\x15SWARM_STATE_CANCELLED\x10\x052\xa7\x04\n" +
+	"\x15SWARM_STATE_CANCELLED\x10\x052\xef\x04\n" +
 	"\fSwarmService\x12B\n" +
 	"\vCreateSwarm\x12\x1f.ax.v1alpha1.CreateSwarmRequest\x1a\x12.ax.v1alpha1.Swarm\x12<\n" +
 	"\bGetSwarm\x12\x1c.ax.v1alpha1.GetSwarmRequest\x1a\x12.ax.v1alpha1.Swarm\x12M\n" +
@@ -2046,7 +2284,8 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\vCancelSwarm\x12\x1f.ax.v1alpha1.CancelSwarmRequest\x1a\x12.ax.v1alpha1.Swarm\x12S\n" +
 	"\fGetSwarmDiff\x12 .ax.v1alpha1.GetSwarmDiffRequest\x1a!.ax.v1alpha1.GetSwarmDiffResponse\x12U\n" +
 	"\x11StreamSwarmEvents\x12%.ax.v1alpha1.StreamSwarmEventsRequest\x1a\x17.ax.v1alpha1.SwarmEvent0\x01\x12V\n" +
-	"\rGetSwarmBoard\x12!.ax.v1alpha1.GetSwarmBoardRequest\x1a\".ax.v1alpha1.GetSwarmBoardResponseB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\rGetSwarmBoard\x12!.ax.v1alpha1.GetSwarmBoardRequest\x1a\".ax.v1alpha1.GetSwarmBoardResponse\x12F\n" +
+	"\rContinueSwarm\x12!.ax.v1alpha1.ContinueSwarmRequest\x1a\x12.ax.v1alpha1.SwarmB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_swarm_service_proto_rawDescOnce sync.Once
@@ -2061,61 +2300,64 @@ func file_pkg_apis_v1alpha1_swarm_service_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_apis_v1alpha1_swarm_service_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_pkg_apis_v1alpha1_swarm_service_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_pkg_apis_v1alpha1_swarm_service_proto_goTypes = []any{
 	(SwarmState)(0),                  // 0: ax.v1alpha1.SwarmState
 	(*Swarm)(nil),                    // 1: ax.v1alpha1.Swarm
 	(*SwarmEvent)(nil),               // 2: ax.v1alpha1.SwarmEvent
 	(*CreateSwarmRequest)(nil),       // 3: ax.v1alpha1.CreateSwarmRequest
-	(*GetSwarmRequest)(nil),          // 4: ax.v1alpha1.GetSwarmRequest
-	(*ListSwarmsRequest)(nil),        // 5: ax.v1alpha1.ListSwarmsRequest
-	(*ListSwarmsResponse)(nil),       // 6: ax.v1alpha1.ListSwarmsResponse
-	(*CancelSwarmRequest)(nil),       // 7: ax.v1alpha1.CancelSwarmRequest
-	(*GetSwarmDiffRequest)(nil),      // 8: ax.v1alpha1.GetSwarmDiffRequest
-	(*GetSwarmDiffResponse)(nil),     // 9: ax.v1alpha1.GetSwarmDiffResponse
-	(*StreamSwarmEventsRequest)(nil), // 10: ax.v1alpha1.StreamSwarmEventsRequest
-	(*SwarmBoardEntry)(nil),          // 11: ax.v1alpha1.SwarmBoardEntry
-	(*SwarmBoardClaim)(nil),          // 12: ax.v1alpha1.SwarmBoardClaim
-	(*GetSwarmBoardRequest)(nil),     // 13: ax.v1alpha1.GetSwarmBoardRequest
-	(*GetSwarmBoardResponse)(nil),    // 14: ax.v1alpha1.GetSwarmBoardResponse
-	nil,                              // 15: ax.v1alpha1.SwarmBoardEntry.MetadataEntry
-	(*timestamppb.Timestamp)(nil),    // 16: google.protobuf.Timestamp
-	(*File)(nil),                     // 17: ax.v1alpha1.File
+	(*ContinueSwarmRequest)(nil),     // 4: ax.v1alpha1.ContinueSwarmRequest
+	(*GetSwarmRequest)(nil),          // 5: ax.v1alpha1.GetSwarmRequest
+	(*ListSwarmsRequest)(nil),        // 6: ax.v1alpha1.ListSwarmsRequest
+	(*ListSwarmsResponse)(nil),       // 7: ax.v1alpha1.ListSwarmsResponse
+	(*CancelSwarmRequest)(nil),       // 8: ax.v1alpha1.CancelSwarmRequest
+	(*GetSwarmDiffRequest)(nil),      // 9: ax.v1alpha1.GetSwarmDiffRequest
+	(*GetSwarmDiffResponse)(nil),     // 10: ax.v1alpha1.GetSwarmDiffResponse
+	(*StreamSwarmEventsRequest)(nil), // 11: ax.v1alpha1.StreamSwarmEventsRequest
+	(*SwarmBoardEntry)(nil),          // 12: ax.v1alpha1.SwarmBoardEntry
+	(*SwarmBoardClaim)(nil),          // 13: ax.v1alpha1.SwarmBoardClaim
+	(*GetSwarmBoardRequest)(nil),     // 14: ax.v1alpha1.GetSwarmBoardRequest
+	(*GetSwarmBoardResponse)(nil),    // 15: ax.v1alpha1.GetSwarmBoardResponse
+	nil,                              // 16: ax.v1alpha1.SwarmBoardEntry.MetadataEntry
+	(*timestamppb.Timestamp)(nil),    // 17: google.protobuf.Timestamp
+	(*File)(nil),                     // 18: ax.v1alpha1.File
 }
 var file_pkg_apis_v1alpha1_swarm_service_proto_depIdxs = []int32{
 	0,  // 0: ax.v1alpha1.Swarm.state:type_name -> ax.v1alpha1.SwarmState
-	16, // 1: ax.v1alpha1.Swarm.create_time:type_name -> google.protobuf.Timestamp
-	16, // 2: ax.v1alpha1.Swarm.start_time:type_name -> google.protobuf.Timestamp
-	16, // 3: ax.v1alpha1.Swarm.finish_time:type_name -> google.protobuf.Timestamp
-	16, // 4: ax.v1alpha1.Swarm.update_time:type_name -> google.protobuf.Timestamp
-	16, // 5: ax.v1alpha1.SwarmEvent.timestamp:type_name -> google.protobuf.Timestamp
+	17, // 1: ax.v1alpha1.Swarm.create_time:type_name -> google.protobuf.Timestamp
+	17, // 2: ax.v1alpha1.Swarm.start_time:type_name -> google.protobuf.Timestamp
+	17, // 3: ax.v1alpha1.Swarm.finish_time:type_name -> google.protobuf.Timestamp
+	17, // 4: ax.v1alpha1.Swarm.update_time:type_name -> google.protobuf.Timestamp
+	17, // 5: ax.v1alpha1.SwarmEvent.timestamp:type_name -> google.protobuf.Timestamp
 	0,  // 6: ax.v1alpha1.SwarmEvent.state:type_name -> ax.v1alpha1.SwarmState
-	17, // 7: ax.v1alpha1.CreateSwarmRequest.files:type_name -> ax.v1alpha1.File
+	18, // 7: ax.v1alpha1.CreateSwarmRequest.files:type_name -> ax.v1alpha1.File
 	0,  // 8: ax.v1alpha1.ListSwarmsRequest.state:type_name -> ax.v1alpha1.SwarmState
 	1,  // 9: ax.v1alpha1.ListSwarmsResponse.swarms:type_name -> ax.v1alpha1.Swarm
 	0,  // 10: ax.v1alpha1.GetSwarmDiffResponse.state:type_name -> ax.v1alpha1.SwarmState
-	15, // 11: ax.v1alpha1.SwarmBoardEntry.metadata:type_name -> ax.v1alpha1.SwarmBoardEntry.MetadataEntry
-	16, // 12: ax.v1alpha1.SwarmBoardEntry.created_at:type_name -> google.protobuf.Timestamp
-	16, // 13: ax.v1alpha1.SwarmBoardClaim.expires_at:type_name -> google.protobuf.Timestamp
+	16, // 11: ax.v1alpha1.SwarmBoardEntry.metadata:type_name -> ax.v1alpha1.SwarmBoardEntry.MetadataEntry
+	17, // 12: ax.v1alpha1.SwarmBoardEntry.created_at:type_name -> google.protobuf.Timestamp
+	17, // 13: ax.v1alpha1.SwarmBoardClaim.expires_at:type_name -> google.protobuf.Timestamp
 	0,  // 14: ax.v1alpha1.GetSwarmBoardResponse.state:type_name -> ax.v1alpha1.SwarmState
-	11, // 15: ax.v1alpha1.GetSwarmBoardResponse.entries:type_name -> ax.v1alpha1.SwarmBoardEntry
-	12, // 16: ax.v1alpha1.GetSwarmBoardResponse.claims:type_name -> ax.v1alpha1.SwarmBoardClaim
+	12, // 15: ax.v1alpha1.GetSwarmBoardResponse.entries:type_name -> ax.v1alpha1.SwarmBoardEntry
+	13, // 16: ax.v1alpha1.GetSwarmBoardResponse.claims:type_name -> ax.v1alpha1.SwarmBoardClaim
 	3,  // 17: ax.v1alpha1.SwarmService.CreateSwarm:input_type -> ax.v1alpha1.CreateSwarmRequest
-	4,  // 18: ax.v1alpha1.SwarmService.GetSwarm:input_type -> ax.v1alpha1.GetSwarmRequest
-	5,  // 19: ax.v1alpha1.SwarmService.ListSwarms:input_type -> ax.v1alpha1.ListSwarmsRequest
-	7,  // 20: ax.v1alpha1.SwarmService.CancelSwarm:input_type -> ax.v1alpha1.CancelSwarmRequest
-	8,  // 21: ax.v1alpha1.SwarmService.GetSwarmDiff:input_type -> ax.v1alpha1.GetSwarmDiffRequest
-	10, // 22: ax.v1alpha1.SwarmService.StreamSwarmEvents:input_type -> ax.v1alpha1.StreamSwarmEventsRequest
-	13, // 23: ax.v1alpha1.SwarmService.GetSwarmBoard:input_type -> ax.v1alpha1.GetSwarmBoardRequest
-	1,  // 24: ax.v1alpha1.SwarmService.CreateSwarm:output_type -> ax.v1alpha1.Swarm
-	1,  // 25: ax.v1alpha1.SwarmService.GetSwarm:output_type -> ax.v1alpha1.Swarm
-	6,  // 26: ax.v1alpha1.SwarmService.ListSwarms:output_type -> ax.v1alpha1.ListSwarmsResponse
-	1,  // 27: ax.v1alpha1.SwarmService.CancelSwarm:output_type -> ax.v1alpha1.Swarm
-	9,  // 28: ax.v1alpha1.SwarmService.GetSwarmDiff:output_type -> ax.v1alpha1.GetSwarmDiffResponse
-	2,  // 29: ax.v1alpha1.SwarmService.StreamSwarmEvents:output_type -> ax.v1alpha1.SwarmEvent
-	14, // 30: ax.v1alpha1.SwarmService.GetSwarmBoard:output_type -> ax.v1alpha1.GetSwarmBoardResponse
-	24, // [24:31] is the sub-list for method output_type
-	17, // [17:24] is the sub-list for method input_type
+	5,  // 18: ax.v1alpha1.SwarmService.GetSwarm:input_type -> ax.v1alpha1.GetSwarmRequest
+	6,  // 19: ax.v1alpha1.SwarmService.ListSwarms:input_type -> ax.v1alpha1.ListSwarmsRequest
+	8,  // 20: ax.v1alpha1.SwarmService.CancelSwarm:input_type -> ax.v1alpha1.CancelSwarmRequest
+	9,  // 21: ax.v1alpha1.SwarmService.GetSwarmDiff:input_type -> ax.v1alpha1.GetSwarmDiffRequest
+	11, // 22: ax.v1alpha1.SwarmService.StreamSwarmEvents:input_type -> ax.v1alpha1.StreamSwarmEventsRequest
+	14, // 23: ax.v1alpha1.SwarmService.GetSwarmBoard:input_type -> ax.v1alpha1.GetSwarmBoardRequest
+	4,  // 24: ax.v1alpha1.SwarmService.ContinueSwarm:input_type -> ax.v1alpha1.ContinueSwarmRequest
+	1,  // 25: ax.v1alpha1.SwarmService.CreateSwarm:output_type -> ax.v1alpha1.Swarm
+	1,  // 26: ax.v1alpha1.SwarmService.GetSwarm:output_type -> ax.v1alpha1.Swarm
+	7,  // 27: ax.v1alpha1.SwarmService.ListSwarms:output_type -> ax.v1alpha1.ListSwarmsResponse
+	1,  // 28: ax.v1alpha1.SwarmService.CancelSwarm:output_type -> ax.v1alpha1.Swarm
+	10, // 29: ax.v1alpha1.SwarmService.GetSwarmDiff:output_type -> ax.v1alpha1.GetSwarmDiffResponse
+	2,  // 30: ax.v1alpha1.SwarmService.StreamSwarmEvents:output_type -> ax.v1alpha1.SwarmEvent
+	15, // 31: ax.v1alpha1.SwarmService.GetSwarmBoard:output_type -> ax.v1alpha1.GetSwarmBoardResponse
+	1,  // 32: ax.v1alpha1.SwarmService.ContinueSwarm:output_type -> ax.v1alpha1.Swarm
+	25, // [25:33] is the sub-list for method output_type
+	17, // [17:25] is the sub-list for method input_type
 	17, // [17:17] is the sub-list for extension type_name
 	17, // [17:17] is the sub-list for extension extendee
 	0,  // [0:17] is the sub-list for field type_name
@@ -2134,7 +2376,7 @@ func file_pkg_apis_v1alpha1_swarm_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc), len(file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   15,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

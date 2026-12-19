@@ -224,7 +224,54 @@ func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 	if s.backendFactory == nil {
 		return nil, status.Error(codes.FailedPrecondition, "swarm worker backend is not configured")
 	}
+	return s.launchSwarm(ctx, req, "", "")
+}
 
+// ContinueSwarm creates and launches a child swarm seeded from a terminal
+// parent swarm's original starter files/repo, persisted winning diff, and
+// archived coordination board findings.
+func (s *Service) ContinueSwarm(ctx context.Context, req *v1alpha1.ContinueSwarmRequest) (*v1alpha1.Swarm, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	if err := validateContinueSwarmRequest(req); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if s.backendFactory == nil {
+		return nil, status.Error(codes.FailedPrecondition, "swarm worker backend is not configured")
+	}
+
+	space := defaultAtespace(req.GetAtespace())
+	parentID := strings.TrimSpace(req.GetParentSwarmId())
+	parentRec, err := s.store.GetSwarm(ctx, space, parentID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "parent swarm %q not found", parentID)
+		}
+		return nil, status.Errorf(codes.Internal, "getting parent swarm: %v", err)
+	}
+	if !isTerminalState(parentRec.Swarm.GetState()) {
+		stName := strings.ToLower(strings.TrimPrefix(parentRec.Swarm.GetState().String(), "SWARM_STATE_"))
+		return nil, status.Errorf(codes.FailedPrecondition, "parent swarm %q is still %s; wait for completion or cancel before continuing", parentID, stName)
+	}
+
+	parentReq, err := s.store.GetSwarmRequest(ctx, space, parentID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, status.Errorf(codes.Internal, "getting parent swarm request: %v", err)
+	}
+	boardEntries, _, berr := s.readSwarmBoard(ctx, swarmKey{atespace: space, id: parentID}, 0, board.Filter{})
+	if berr != nil {
+		slog.Warn("reading parent swarm board for continuation", "parent_swarm_id", parentID, "error", berr)
+	}
+
+	childReq := buildContinuationRequest(space, parentRec.Swarm, parentReq, parentRec.Diff, boardEntries, req)
+	if err := validateCreateSwarmRequest(childReq); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid continuation request: %v", err)
+	}
+	return s.launchSwarm(ctx, childReq, parentID, parentRec.Diff)
+}
+
+func (s *Service) launchSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequest, parentID, parentDiff string) (*v1alpha1.Swarm, error) {
 	atespace := defaultAtespace(req.GetAtespace())
 	id := strings.TrimSpace(req.GetId())
 	if id == "" {
@@ -232,7 +279,7 @@ func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 	}
 	mode := normalizeMode(req.GetMode())
 	workers := req.GetWorkers()
-	if workers == 0 {
+	if workers == 0 && mode != "smart" {
 		if mode == "tournament" || (mode == "auto" && req.GetPreferTournament()) {
 			workers = 2
 		} else {
@@ -256,9 +303,16 @@ func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 		GitRepo:           strings.TrimSpace(req.GetGitRepo()),
 		GitRef:            strings.TrimSpace(req.GetGitRef()),
 		GitSubdir:         strings.TrimSpace(req.GetGitSubdir()),
+		ParentSwarmId:     parentID,
 		CreateTime:        now,
 		UpdateTime:        now,
 	}
+
+	reqCopy := proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
+	reqCopy.Atespace = atespace
+	reqCopy.Id = id
+	reqCopy.Mode = mode
+	reqCopy.Workers = workers
 
 	key := swarmKey{atespace: atespace, id: id}
 	s.runMu.Lock()
@@ -273,10 +327,17 @@ func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 		}
 		return nil, status.Errorf(codes.Internal, "creating swarm: %v", err)
 	}
+	if err := s.store.SaveSwarmRequest(ctx, atespace, id, reqCopy); err != nil {
+		slog.Warn("persisting swarm request snapshot", "swarm_id", id, "error", err)
+	}
+	createMsg := fmt.Sprintf("swarm created (mode=%s workers=%d)", mode, workers)
+	if parentID != "" {
+		createMsg = fmt.Sprintf("swarm created (mode=%s workers=%d parent=%s)", mode, workers, parentID)
+	}
 	ev, err := s.publishEvent(ctx, atespace, id, &v1alpha1.SwarmEvent{
 		Kind:     "state",
 		WorkerId: "orchestrator",
-		Message:  fmt.Sprintf("swarm created (mode=%s workers=%d)", mode, workers),
+		Message:  createMsg,
 		State:    v1alpha1.SwarmState_SWARM_STATE_PENDING,
 	})
 	if err == nil && ev != nil {
@@ -293,13 +354,7 @@ func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 	s.wg.Add(1)
 	s.runMu.Unlock()
 
-	reqCopy := proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
-	reqCopy.Atespace = atespace
-	reqCopy.Id = id
-	reqCopy.Mode = mode
-	reqCopy.Workers = workers
-
-	go s.executeSwarm(runCtx, key, run, reqCopy, proto.Clone(sw).(*v1alpha1.Swarm))
+	go s.executeSwarm(runCtx, key, run, reqCopy, proto.Clone(sw).(*v1alpha1.Swarm), parentID, parentDiff)
 	return sw, nil
 }
 
@@ -682,6 +737,8 @@ func (s *Service) executeSwarm(
 	run *activeRun,
 	req *v1alpha1.CreateSwarmRequest,
 	sw *v1alpha1.Swarm,
+	parentID string,
+	parentDiff string,
 ) {
 	defer func() {
 		s.runMu.Lock()
@@ -846,8 +903,35 @@ func (s *Service) executeSwarm(
 		}
 	}
 
-	// Build worker backend and optional sandbox verify runner.
-	rawBackend, closeBackend, err := s.backendFactory(execCtx, key.id, req)
+	headSHA := origSHA
+	if strings.TrimSpace(parentDiff) != "" {
+		appliedSHA, aerr := applyParentDiffCommit(execCtx, repoDir, parentID, parentDiff)
+		if aerr != nil {
+			if run.cancelled.Load() {
+				persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+				return
+			}
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("apply parent swarm %s diff: %v", parentID, aerr))
+			return
+		}
+		headSHA = appliedSHA
+		_, _ = s.publishEvent(execCtx, key.atespace, key.id, &v1alpha1.SwarmEvent{
+			Kind:     "phase",
+			WorkerId: "orchestrator",
+			Message:  fmt.Sprintf("applied parent swarm %s diff (%d bytes, base=%s)", parentID, len(parentDiff), shortSHA(headSHA)),
+			State:    v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+		})
+	}
+
+	// Build worker backend and optional sandbox verify runner. When continuing
+	// from a parent diff on a WorkspaceName-backed swarm, clear WorkspaceName
+	// for the backend so workers materialize from the updated staging repoDir.
+	backendReq := req
+	if strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(req.GetWorkspaceName()) != "" {
+		backendReq = proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
+		backendReq.WorkspaceName = ""
+	}
+	rawBackend, closeBackend, err := s.backendFactory(execCtx, key.id, backendReq)
 	if err != nil {
 		if run.cancelled.Load() {
 			persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
@@ -866,7 +950,7 @@ func (s *Service) executeSwarm(
 
 	var verifyRunner gate.VerifyRunner
 	if s.verifyFactory != nil {
-		vr, closeVR, verr := s.verifyFactory(execCtx, key.id, req)
+		vr, closeVR, verr := s.verifyFactory(execCtx, key.id, backendReq)
 		if verr != nil {
 			persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init verify runner: %v", verr))
 			return
@@ -946,6 +1030,9 @@ func (s *Service) executeSwarm(
 
 	wallBudget := time.Duration(req.GetWallBudgetSeconds()) * time.Second
 	stragglerGrace := orchestrator.DefaultStragglerGrace
+	if req.GetMode() == "smart" && req.StragglerGraceSeconds == nil {
+		stragglerGrace = 0
+	}
 	if req.StragglerGraceSeconds != nil {
 		stragglerGrace = time.Duration(req.GetStragglerGraceSeconds()) * time.Second
 	}
@@ -962,9 +1049,10 @@ func (s *Service) executeSwarm(
 	if req.MaxRetries != nil {
 		maxRetries = int(req.GetMaxRetries())
 	}
-	withTW := true
+	var withTWPtr *bool
 	if req.WithTestWriter != nil {
-		withTW = req.GetWithTestWriter()
+		v := req.GetWithTestWriter()
+		withTWPtr = &v
 	}
 	var withDualOracle *bool
 	if req.WithDualTestOracle != nil {
@@ -976,9 +1064,15 @@ func (s *Service) executeSwarm(
 		v := req.GetWithLiveOracleStream()
 		withLiveOracleStream = &v
 	}
-	withSA := true
+	var withSAPtr *bool
 	if req.WithSpecAuditor != nil {
-		withSA = req.GetWithSpecAuditor()
+		v := req.GetWithSpecAuditor()
+		withSAPtr = &v
+	}
+	var multiPkgCollabPtr *bool
+	if req.MultipkgCollab != nil {
+		v := req.GetMultipkgCollab()
+		multiPkgCollabPtr = &v
 	}
 	stopFirst := true
 	if req.StopOnFirstPass != nil {
@@ -1020,6 +1114,8 @@ func (s *Service) executeSwarm(
 		Prompt:               req.GetPrompt(),
 		Strategy:             orchestrator.Strategy(req.GetMode()),
 		PreferTournament:     req.GetPreferTournament(),
+		PreferFast:           req.GetPreferFast(),
+		MultiPkgCollab:       multiPkgCollabPtr,
 		Workers:              int(req.GetWorkers()),
 		MaxRetries:           maxRetries,
 		FastCheck:            shellArgv(req.GetFastCheck()),
@@ -1031,10 +1127,10 @@ func (s *Service) executeSwarm(
 		MaxWallClock:         maxWall,
 		WallBudget:           wallBudget,
 		StragglerGrace:       stragglerGrace,
-		WithTestWriter:       &withTW,
+		WithTestWriter:       withTWPtr,
 		WithDualTestOracle:   withDualOracle,
 		WithLiveOracleStream: withLiveOracleStream,
-		WithSpecAuditor:      &withSA,
+		WithSpecAuditor:      withSAPtr,
 		StopOnFirstPass:      &stopFirst,
 		Rounds:               int(req.GetRounds()),
 		AutoSingleThreshold:  int(req.GetAutoSingleThreshold()),
@@ -1069,10 +1165,15 @@ func (s *Service) executeSwarm(
 	res = orch.Run(execCtx)
 	flushLocalBoard()
 
-	// Capture final unified diff relative to baseline commit.
+	// Capture final unified diff relative to original starter baseline commit
+	// (for continued swarms, this yields the cumulative diff: orig -> child).
 	diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	if res.BaseSHA != "" && res.BaseSHA != origSHA {
-		if d, derr := gitDiffRange(diffCtx, repoDir, origSHA, res.BaseSHA); derr == nil {
+	targetSHA := res.BaseSHA
+	if targetSHA == "" {
+		targetSHA = headSHA
+	}
+	if targetSHA != "" && targetSHA != origSHA {
+		if d, derr := gitDiffRange(diffCtx, repoDir, origSHA, targetSHA); derr == nil {
 			finalDiff = d
 		}
 	}
@@ -1443,6 +1544,296 @@ func (m *eventMirrorBoard) Close() error {
 	return m.local.Close()
 }
 
+const (
+	continuationMarker          = "\n\n<!-- AX_SWARM_CONTINUATION -->\n"
+	maxContinuationFindings     = 10
+	maxContinuationFindingChars = 300
+	maxContinuationBoardBytes   = 3072
+)
+
+func validateContinueSwarmRequest(req *v1alpha1.ContinueSwarmRequest) error {
+	if strings.TrimSpace(req.GetParentSwarmId()) == "" {
+		return errors.New("parent_swarm_id is required")
+	}
+	if id := strings.TrimSpace(req.GetId()); id != "" && !validSwarmIDRe.MatchString(id) {
+		return fmt.Errorf("invalid id %q", id)
+	}
+	if rawMode := strings.TrimSpace(req.GetMode()); rawMode != "" {
+		switch normalizeMode(rawMode) {
+		case "auto", "smart", "collab", "speculative", "tournament", "single":
+		default:
+			return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, or single)", req.GetMode())
+		}
+	}
+	if ea := strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())); ea != "" {
+		switch ea {
+		case "fast", "agy", "claude", "codex":
+		default:
+			return fmt.Errorf("unsupported escalation_agent %q (want fast, agy, claude, or codex)", req.GetEscalationAgent())
+		}
+	}
+	if req.GetWorkers() < 0 {
+		return errors.New("workers must be non-negative")
+	}
+	if req.GetRounds() < 0 {
+		return errors.New("rounds must be non-negative")
+	}
+	if req.GetBudgetTokens() < 0 {
+		return errors.New("budget_tokens must be non-negative")
+	}
+	if bUSD := req.GetBudgetUsd(); math.IsNaN(bUSD) || math.IsInf(bUSD, 0) || bUSD < 0 {
+		return errors.New("budget_usd must be a finite non-negative number")
+	}
+	if req.GetWallBudgetSeconds() < 0 {
+		return errors.New("wall_budget_seconds must be non-negative")
+	}
+	if req.GetTimeoutSeconds() < 0 {
+		return errors.New("timeout_seconds must be non-negative")
+	}
+	return nil
+}
+
+func buildContinuationRequest(
+	atespace string,
+	parent *v1alpha1.Swarm,
+	parentReq *v1alpha1.CreateSwarmRequest,
+	parentDiff string,
+	boardEntries []board.Entry,
+	contReq *v1alpha1.ContinueSwarmRequest,
+) *v1alpha1.CreateSwarmRequest {
+	var child *v1alpha1.CreateSwarmRequest
+	if parentReq != nil {
+		child = proto.Clone(parentReq).(*v1alpha1.CreateSwarmRequest)
+	} else {
+		child = &v1alpha1.CreateSwarmRequest{
+			Prompt:            parent.GetPrompt(),
+			Mode:              parent.GetMode(),
+			Workers:           parent.GetWorkers(),
+			Gateway:           parent.GetGateway(),
+			WorkspaceName:     parent.GetWorkspaceName(),
+			BudgetTokens:      parent.GetBudgetTokens(),
+			BudgetUsd:         parent.GetBudgetUsd(),
+			WallBudgetSeconds: parent.GetWallBudgetSeconds(),
+			GitRepo:           parent.GetGitRepo(),
+			GitRef:            parent.GetGitRef(),
+			GitSubdir:         parent.GetGitSubdir(),
+		}
+	}
+
+	child.Atespace = atespace
+	child.Id = strings.TrimSpace(contReq.GetId())
+
+	if rawMode := strings.TrimSpace(contReq.GetMode()); rawMode != "" {
+		newMode := normalizeMode(rawMode)
+		if newMode != normalizeMode(child.GetMode()) && contReq.GetWorkers() == 0 {
+			child.Workers = 0
+		}
+		child.Mode = newMode
+	}
+	if contReq.GetWorkers() > 0 {
+		child.Workers = contReq.GetWorkers()
+	}
+	if contReq.GetRounds() > 0 {
+		child.Rounds = contReq.GetRounds()
+	}
+	if m := strings.TrimSpace(contReq.GetModel()); m != "" {
+		child.Model = m
+		child.ModelCoordinator = ""
+		child.ModelWorker = ""
+		child.ModelIntegrator = ""
+	}
+	if ma := strings.TrimSpace(contReq.GetModelAuditor()); ma != "" {
+		child.ModelAuditor = ma
+	}
+	if em := strings.TrimSpace(contReq.GetEscalationModel()); em != "" {
+		child.EscalationModel = em
+	}
+	if ea := strings.TrimSpace(contReq.GetEscalationAgent()); ea != "" {
+		child.EscalationAgent = ea
+	}
+	if contReq.GetBudgetTokens() > 0 {
+		child.BudgetTokens = contReq.GetBudgetTokens()
+	}
+	if contReq.GetBudgetUsd() > 0 {
+		child.BudgetUsd = contReq.GetBudgetUsd()
+	}
+	if contReq.GetWallBudgetSeconds() > 0 {
+		child.WallBudgetSeconds = contReq.GetWallBudgetSeconds()
+	}
+	if contReq.GetTimeoutSeconds() > 0 {
+		child.TimeoutSeconds = contReq.GetTimeoutSeconds()
+	}
+	if vc := strings.TrimSpace(contReq.GetVerifyCmd()); vc != "" {
+		child.VerifyCmd = vc
+	}
+
+	basePrompt := child.GetPrompt()
+	if strings.TrimSpace(basePrompt) == "" {
+		basePrompt = parent.GetPrompt()
+	}
+	child.Prompt = buildContinuationPrompt(basePrompt, parent, parentDiff, boardEntries, contReq.GetPrompt())
+	return child
+}
+
+func stripPriorContinuation(prompt string) string {
+	if idx := strings.Index(prompt, continuationMarker); idx != -1 {
+		return strings.TrimSpace(prompt[:idx])
+	}
+	return strings.TrimSpace(prompt)
+}
+
+func buildContinuationPrompt(parentPrompt string, parent *v1alpha1.Swarm, parentDiff string, entries []board.Entry, followUp string) string {
+	var sb strings.Builder
+	base := stripPriorContinuation(parentPrompt)
+	if base != "" {
+		sb.WriteString(base)
+	}
+	sb.WriteString(continuationMarker)
+	fmt.Fprintf(&sb, "## Continuation Context (from parent swarm %s)\n", parent.GetId())
+
+	stateStr := strings.ToLower(strings.TrimPrefix(parent.GetState().String(), "SWARM_STATE_"))
+	strat := parent.GetResolvedStrategy()
+	if strat == "" {
+		strat = parent.GetMode()
+	}
+	fmt.Fprintf(&sb, "- Parent status: state=%s strategy=%s best_score=%.4f", stateStr, strat, parent.GetBestScore())
+	if bw := strings.TrimSpace(parent.GetBestWorker()); bw != "" {
+		fmt.Fprintf(&sb, " best_worker=%s", bw)
+	}
+	sb.WriteByte('\n')
+	if errMsg := strings.TrimSpace(parent.GetError()); errMsg != "" {
+		if len(errMsg) > 500 {
+			errMsg = errMsg[:500] + "..."
+		}
+		fmt.Fprintf(&sb, "- Parent error: %s\n", errMsg)
+	}
+	if strings.TrimSpace(parentDiff) != "" {
+		changed := extractDiffFiles(parentDiff)
+		if len(changed) > 0 {
+			fmt.Fprintf(&sb, "- Applied parent diff (%d bytes) already committed in /workspace modifying: %s. Build directly on top of these changes rather than starting from scratch.\n", len(parentDiff), strings.Join(changed, ", "))
+		} else {
+			fmt.Fprintf(&sb, "- Applied parent diff (%d bytes) already committed in /workspace. Build directly on top of these changes rather than starting from scratch.\n", len(parentDiff))
+		}
+	} else {
+		sb.WriteString("- Parent produced no committed diff; /workspace starts from the original baseline.\n")
+	}
+
+	if findings := formatParentBoardFindings(entries); findings != "" {
+		sb.WriteString("\n### Key Findings From Parent Board\n")
+		sb.WriteString(findings)
+		sb.WriteByte('\n')
+	}
+
+	sb.WriteString("\n### Follow-up Instructions\n")
+	if fu := strings.TrimSpace(followUp); fu != "" {
+		sb.WriteString(fu)
+	} else {
+		sb.WriteString("Continue from the parent swarm's applied changes in /workspace. Resolve any remaining test failures, edge cases, or spec gaps noted above and verify all tests pass.")
+	}
+	return sb.String()
+}
+
+func formatParentBoardFindings(entries []board.Entry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	type item struct {
+		from string
+		body string
+	}
+	var filtered []item
+	seen := make(map[string]bool)
+	for _, e := range entries {
+		if e.Kind == board.KindArtifact && e.Metadata != nil && strings.TrimSpace(e.Metadata["oracle_file"]) != "" {
+			continue
+		}
+		body := strings.TrimSpace(e.Body)
+		if body == "" {
+			continue
+		}
+		// Collapse multiline bodies to single concise bullet lines.
+		body = strings.Join(strings.Fields(body), " ")
+		if len(body) > maxContinuationFindingChars {
+			body = body[:maxContinuationFindingChars] + "..."
+		}
+		key := e.From + "|" + body
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		filtered = append(filtered, item{from: e.From, body: body})
+	}
+	if len(filtered) == 0 {
+		return ""
+	}
+	if len(filtered) > maxContinuationFindings {
+		filtered = filtered[len(filtered)-maxContinuationFindings:]
+	}
+	var sb strings.Builder
+	for _, it := range filtered {
+		from := strings.TrimSpace(it.from)
+		if from == "" {
+			from = "board"
+		}
+		line := fmt.Sprintf("- [%s] %s\n", from, it.body)
+		if sb.Len()+len(line) > maxContinuationBoardBytes {
+			break
+		}
+		sb.WriteString(line)
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+func extractDiffFiles(diff string) []string {
+	seen := make(map[string]bool)
+	var files []string
+	for _, line := range strings.Split(diff, "\n") {
+		rest, ok := strings.CutPrefix(line, "diff --git ")
+		if !ok {
+			continue
+		}
+		parts := strings.Fields(rest)
+		if len(parts) < 2 {
+			continue
+		}
+		p := strings.TrimPrefix(parts[1], "b/")
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		files = append(files, p)
+	}
+	sort.Strings(files)
+	return files
+}
+
+func applyParentDiffCommit(ctx context.Context, repoDir, parentID, diff string) (string, error) {
+	if !strings.HasSuffix(diff, "\n") {
+		diff += "\n"
+	}
+	applyCmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
+	applyCmd.Dir = repoDir
+	applyCmd.Stdin = strings.NewReader(diff)
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git apply: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	for _, args := range [][]string{
+		{"add", "-A"},
+		{"commit", "--allow-empty", "-m", fmt.Sprintf("swarm(continue): baseline from parent %s", parentID)},
+	} {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git %v: %v (%s)", args, err, strings.TrimSpace(string(out)))
+		}
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 	if strings.TrimSpace(req.GetPrompt()) == "" {
 		return errors.New("prompt is required")
@@ -1452,9 +1843,9 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 	}
 	mode := normalizeMode(req.GetMode())
 	switch mode {
-	case "auto", "collab", "speculative", "tournament", "single":
+	case "auto", "smart", "collab", "speculative", "tournament", "single":
 	default:
-		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, tournament, or single)", req.GetMode())
+		return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, or single)", req.GetMode())
 	}
 	for name, val := range map[string]string{
 		"agent":             req.GetAgent(),

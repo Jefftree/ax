@@ -155,8 +155,26 @@ func (g *Gate) OrigTestFiles() map[string]struct{} {
 // OrigBaseSHA) from both the staging branch and working tree of RepoDir while
 // preserving all starter *_test.go files.
 func (g *Gate) StripNewTestFiles(ctx context.Context) ([]string, error) {
+	return g.StripNewTestFilesKeeping(ctx)
+}
+
+// StripNewTestFilesKeeping removes all newly-created *_test.go files (not
+// present at OrigBaseSHA and not listed in keepExtra) from both the staging
+// branch and working tree of RepoDir while preserving starter *_test.go files
+// and any explicitly kept paths.
+func (g *Gate) StripNewTestFilesKeeping(ctx context.Context, keepExtra ...string) ([]string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	keep := make(map[string]struct{}, len(g.origTestFiles)+len(keepExtra))
+	for p := range g.origTestFiles {
+		keep[p] = struct{}{}
+	}
+	for _, p := range keepExtra {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			keep[filepath.ToSlash(filepath.Clean(trimmed))] = struct{}{}
+		}
+	}
 
 	removedSet := make(map[string]struct{})
 	var trackedToRemove []string
@@ -171,7 +189,7 @@ func (g *Gate) StripNewTestFiles(ctx context.Context) ([]string, error) {
 			if isIgnoredTestPath(norm) || !strings.HasSuffix(norm, "_test.go") {
 				continue
 			}
-			if _, ok := g.origTestFiles[norm]; ok {
+			if _, ok := keep[norm]; ok {
 				continue
 			}
 			trackedToRemove = append(trackedToRemove, norm)
@@ -197,7 +215,7 @@ func (g *Gate) StripNewTestFiles(ctx context.Context) ([]string, error) {
 		}
 	}
 
-	untrackedRemoved, err := StripNewTestFilesFromDir(g.cfg.RepoDir, g.origTestFiles)
+	untrackedRemoved, err := StripNewTestFilesFromDir(g.cfg.RepoDir, g.origTestFiles, keepExtra...)
 	if err != nil {
 		return sortedKeys(removedSet), err
 	}
