@@ -543,7 +543,7 @@ func hashAndCollectFiles(root string) (string, []*v1alpha1.File, error) {
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !d.Type().IsRegular() || d.Name() == ".git" {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)
