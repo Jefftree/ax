@@ -80,6 +80,7 @@ type Submission struct {
 	Summary    string            `json:"summary,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
 	SkipVerify bool              `json:"skip_verify,omitempty"`
+	Priority   int               `json:"priority,omitempty"`
 }
 
 // Result describes the outcome of verifying and (if collaborative) merging a
@@ -102,6 +103,7 @@ type LeaderEntry struct {
 	Worker         string    `json:"worker"`
 	Summary        string    `json:"summary,omitempty"`
 	Score          float64   `json:"score"`
+	Priority       int       `json:"priority,omitempty"`
 	ProfileSummary string    `json:"profile_summary,omitempty"`
 	Patch          string    `json:"-"`
 	BaseSHA        string    `json:"base_sha"`
@@ -437,23 +439,29 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		Worker:         sub.Worker,
 		Summary:        sub.Summary,
 		Score:          res.Score,
+		Priority:       sub.Priority,
 		ProfileSummary: res.ProfileSummary,
 		Patch:          effectivePatch,
 		BaseSHA:        targetSHA,
 		SubmittedAt:    start,
 	}
 	prevBest := -1e308
+	prevBestPriority := 0
 	if len(g.leaderboard) > 0 {
 		prevBest = g.leaderboard[0].Score
+		prevBestPriority = g.leaderboard[0].Priority
 	}
 	g.leaderboard = append(g.leaderboard, entry)
 	sort.Slice(g.leaderboard, func(i, j int) bool {
 		if g.leaderboard[i].Score != g.leaderboard[j].Score {
 			return g.leaderboard[i].Score > g.leaderboard[j].Score
 		}
+		if g.leaderboard[i].Priority != g.leaderboard[j].Priority {
+			return g.leaderboard[i].Priority > g.leaderboard[j].Priority
+		}
 		return g.leaderboard[i].SubmittedAt.Before(g.leaderboard[j].SubmittedAt)
 	})
-	isNewLeader := len(g.leaderboard) == 1 || entry.Score > prevBest
+	isNewLeader := len(g.leaderboard) == 1 || entry.Score > prevBest || (entry.Score == prevBest && entry.Priority > prevBestPriority)
 
 	res.Accepted = true
 	res.Duration = time.Since(start)

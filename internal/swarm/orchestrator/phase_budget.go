@@ -28,7 +28,8 @@ const (
 	waveBudgetCap                 = 210 * time.Second
 	specRound1BudgetPercent       = 55
 	tournamentPhase1BudgetPercent = 55
-	auditorBudgetCap              = 60 * time.Second
+	auditorBudgetFloor            = 30 * time.Second
+	auditorBudgetCap              = 90 * time.Second
 	minBudgetForHardPhaseMin      = 120 * time.Second
 )
 
@@ -177,7 +178,8 @@ func (p phaseBudget) hasSpecAuditorBudget(now time.Time) bool {
 	return rem > 0 && rem*4 >= p.total
 }
 
-// auditorTimeout bounds w-review itself so it cannot starve integrator-audit.
+// auditorTimeout bounds w-review itself so it cannot starve integrator-audit,
+// granting min(rem/2, 90s) with a 30s floor on real (>=120s) budgets.
 func (p phaseBudget) auditorTimeout(now time.Time) time.Duration {
 	if !p.enabled {
 		return 0
@@ -186,9 +188,12 @@ func (p phaseBudget) auditorTimeout(now time.Time) time.Duration {
 	if rem <= 0 {
 		return 0
 	}
-	d := min(rem/3, auditorBudgetCap)
-	if d <= 0 {
-		return rem
+	d := min(rem/2, auditorBudgetCap)
+	if p.total >= minBudgetForHardPhaseMin && d < auditorBudgetFloor {
+		d = auditorBudgetFloor
+	}
+	if d > rem {
+		d = rem
 	}
 	return d
 }

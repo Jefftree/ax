@@ -584,6 +584,94 @@ func TestSpeculativeStopOnFirstPass(t *testing.T) {
 	}
 }
 
+func TestSpeculativeTestFreeSkipsStopOnFirstPassAndSynthesizes(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod":    "module example.com/heisen\n\ngo 1.22\n",
+		"broker.go": "package heisen\n\nfunc DeadlockFix() bool { return false }\nfunc RaceFix() bool { return false }\n",
+	})
+	var (
+		mu          sync.Mutex
+		seenWorkers = make(map[string]bool)
+		synthPrompt string
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		seenWorkers[task.WorkerID] = true
+		mu.Unlock()
+		switch task.WorkerID {
+		case "spec-1":
+			src := "package heisen\n\nfunc DeadlockFix() bool { return true }\nfunc RaceFix() bool { return false }\n"
+			return WorkerResult{Summary: "fixed deadlock", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(src), 0o644)
+		case "spec-2":
+			time.Sleep(40 * time.Millisecond)
+			src := "package heisen\n\nfunc DeadlockFix() bool { return false }\nfunc RaceFix() bool { return true }\n"
+			return WorkerResult{Summary: "fixed race", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(src), 0o644)
+		case "spec-3":
+			time.Sleep(60 * time.Millisecond)
+			src := "package heisen\n\nfunc DeadlockFix() bool { return false }\nfunc RaceFix() bool { return false }\n// reproducer audited\n"
+			return WorkerResult{Summary: "audited repro", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(src), 0o644)
+		case "spec-synth-r2":
+			mu.Lock()
+			synthPrompt = task.Prompt
+			mu.Unlock()
+			src := "package heisen\n\nfunc DeadlockFix() bool { return true }\nfunc RaceFix() bool { return true }\n"
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(src), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			// Temporary test written by synthesis must be stripped after Run.
+			testSrc := "package heisen\n\nimport \"testing\"\n\nfunc TestUnion(t *testing.T) {\n\tif !DeadlockFix() || !RaceFix() {\n\t\tt.Fatal(\"missing fix\")\n\t}\n}\n"
+			return WorkerResult{Summary: "synthesized union", Tokens: 15}, os.WriteFile(filepath.Join(task.WorkDir, "repro_test.go"), []byte(testSrc), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+	stopFirst := true
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Fix data race and deadlock bugs in broker",
+		Strategy:        StrategySpeculative,
+		Workers:         3,
+		Rounds:          2,
+		StopOnFirstPass: &stopFirst,
+		VerifyCmd:       []string{"go", "test", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.CancelledSiblings != 0 {
+		t.Fatalf("CancelledSiblings = %d, want 0 on test-free repo", res.CancelledSiblings)
+	}
+	for _, id := range []string{"spec-1", "spec-2", "spec-3", "spec-synth-r2"} {
+		if !seenWorkers[id] {
+			t.Fatalf("expected worker %s to run, seen=%v", id, seenWorkers)
+		}
+	}
+	if res.BestWorker != "spec-synth-r2" {
+		t.Fatalf("BestWorker = %q, want spec-synth-r2", res.BestWorker)
+	}
+	for _, want := range []string{"spec-1", "spec-2", "spec-3", "test-free debug"} {
+		if !strings.Contains(synthPrompt, want) {
+			t.Fatalf("synthesis prompt missing %q:\n%s", want, synthPrompt)
+		}
+	}
+	finalBroker, err := os.ReadFile(filepath.Join(repo, "broker.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(finalBroker), "DeadlockFix() bool { return true }") || !strings.Contains(string(finalBroker), "RaceFix() bool { return true }") {
+		t.Fatalf("expected union of fixes in broker.go, got:\n%s", string(finalBroker))
+	}
+	if _, err := os.Stat(filepath.Join(repo, "repro_test.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected temporary repro_test.go to be stripped, stat err=%v", err)
+	}
+}
+
 func TestSpeculativeMultiRoundSynthesis(t *testing.T) {
 	repo := initGoRepo(t, map[string]string{"score.txt": "0.0\n"})
 	var synthPrompt string
@@ -1914,6 +2002,19 @@ func TestPhaseBudgetPartitioning(t *testing.T) {
 		if pb460.hasSpecAuditorBudget(now.Add(360 * time.Second)) {
 			t.Fatal("expected hasSpecAuditorBudget=false with 100s (21.7%) left")
 		}
+		// auditorTimeout: min(rem/2, 90s) with 30s floor (clamped to rem).
+		if got := pb460.auditorTimeout(now.Add(328 * time.Second)); got != 66*time.Second {
+			t.Fatalf("auditorTimeout(rem=132s) = %s, want 66s", got)
+		}
+		if got := pb460.auditorTimeout(now.Add(240 * time.Second)); got != 90*time.Second {
+			t.Fatalf("auditorTimeout(rem=220s) = %s, want 90s cap", got)
+		}
+		if got := pb460.auditorTimeout(now.Add(410 * time.Second)); got != 30*time.Second {
+			t.Fatalf("auditorTimeout(rem=50s) = %s, want 30s floor", got)
+		}
+		if got := pb460.auditorTimeout(now.Add(440 * time.Second)); got != 20*time.Second {
+			t.Fatalf("auditorTimeout(rem=20s) = %s, want 20s clamp", got)
+		}
 
 		// 900s budget: coordinator capped at 60s, wave capped at 210s.
 		pb900 := newPhaseBudget(context.Background(), 900*time.Second, now)
@@ -1978,7 +2079,7 @@ func TestPhaseBudgetPartitioning(t *testing.T) {
 			Strategy:       StrategyCollab,
 			Workers:        2,
 			MaxRetries:     0,
-			WallBudget:     1200 * time.Millisecond,
+			WallBudget:     3 * time.Second,
 			ContractFirst:  &noContract,
 			WithTestWriter: &noTW,
 			VerifyCmd:      []string{"go", "build", "./..."},
