@@ -192,6 +192,9 @@ func SafeDiv(a, b int) (int, error) {
 	if !integratorAuditOK {
 		t.Fatal("expected integrator-audit to run")
 	}
+	if DefaultAuditIntegratorMaxTurns != 22 {
+		t.Fatalf("DefaultAuditIntegratorMaxTurns = %d, want 22", DefaultAuditIntegratorMaxTurns)
+	}
 	if gotAuditMaxTurns != DefaultAuditIntegratorMaxTurns {
 		t.Fatalf("integrator-audit MaxTurns = %d, want %d", gotAuditMaxTurns, DefaultAuditIntegratorMaxTurns)
 	}

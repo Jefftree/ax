@@ -109,6 +109,94 @@ func TestRenderServer(t *testing.T) {
 		}
 		assertValidMultiDocYAML(t, out)
 	})
+
+	t.Run("renders swarm-board service, env defaults, and scoped atenet-egress NetworkPolicy", func(t *testing.T) {
+		const fastImg = "localhost:5001/ax-fast@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		out, err := RenderServer(ServerConfig{
+			Namespace:                   "ax-system",
+			ServerImage:                 srvImg,
+			RunnerVolumeImage:           runnerImg,
+			FastAgentImage:              fastImg,
+			SwarmDefaultAgent:           "fast",
+			SwarmDefaultModel:           "gemini-3-flash-preview",
+			SwarmDefaultAuditorModel:    "gemini-pro-latest",
+			SwarmDefaultEscalationModel: "gemini-4-carbon",
+			SwarmDefaultGateway:         "gemini-gw",
+		})
+		if err != nil {
+			t.Fatalf("RenderServer: %v", err)
+		}
+		s := string(out)
+		for _, want := range []string{
+			"containerPort: 8090",
+			"name: swarm-board",
+			"name: ax-swarm-board",
+			"http://ax-swarm-board.$(POD_NAMESPACE).svc.cluster.local:8090",
+			"name: AX_FAST_AGENT_IMAGE\n              value: \"" + fastImg + "\"",
+			"name: AX_SWARM_DEFAULT_AGENT\n              value: \"fast\"",
+			"name: AX_SWARM_DEFAULT_MODEL\n              value: \"gemini-3-flash-preview\"",
+			"name: AX_SWARM_DEFAULT_AUDITOR_MODEL\n              value: \"gemini-pro-latest\"",
+			"name: AX_SWARM_DEFAULT_ESCALATION_MODEL\n              value: \"gemini-4-carbon\"",
+			"name: AX_SWARM_DEFAULT_GATEWAY\n              value: \"gemini-gw\"",
+			"kubernetes.io/metadata.name: ate-system",
+			"app: atenet-egress",
+			"port: 8090",
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("missing %q in rendered server manifest:\n%s", want, s)
+			}
+		}
+		for _, bad := range []string{"${AX_FAST_AGENT_IMAGE}", "${AX_SWARM_DEFAULT_AGENT}", "${AX_SWARM_DEFAULT_MODEL}"} {
+			if strings.Contains(s, bad) {
+				t.Fatalf("unexpanded placeholder %q in rendered server manifest:\n%s", bad, s)
+			}
+		}
+
+		// Parse the NetworkPolicy document and confirm rule 2 scopes atenet-egress ONLY to TCP 8090 (leaving 8080 isolated).
+		dec := yaml.NewDecoder(bytes.NewReader(out))
+		foundNP := false
+		for {
+			var doc map[string]any
+			err := dec.Decode(&doc)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("decode YAML: %v", err)
+			}
+			if doc["kind"] != "NetworkPolicy" {
+				continue
+			}
+			foundNP = true
+			spec := doc["spec"].(map[string]any)
+			ingress := spec["ingress"].([]any)
+			if len(ingress) != 2 {
+				t.Fatalf("expected 2 NetworkPolicy ingress rules, got %d", len(ingress))
+			}
+			egressRule := ingress[1].(map[string]any)
+			ports := egressRule["ports"].([]any)
+			if len(ports) != 1 {
+				t.Fatalf("expected atenet-egress ingress rule to allow only 1 port (8090), got %v", ports)
+			}
+			p0 := ports[0].(map[string]any)
+			if p0["port"] != 8090 || p0["protocol"] != "TCP" {
+				t.Fatalf("expected TCP 8090 on atenet-egress rule, got %v", p0)
+			}
+		}
+		if !foundNP {
+			t.Fatal("NetworkPolicy document not found in rendered manifest")
+		}
+
+		// Reject non-digest FastAgentImage.
+		if _, err := RenderServer(ServerConfig{
+			Namespace:         "ax-system",
+			ServerImage:       srvImg,
+			RunnerVolumeImage: runnerImg,
+			FastAgentImage:    "localhost:5001/ax-fast:latest",
+		}); err == nil {
+			t.Fatal("expected error for non-digest FastAgentImage")
+		}
+	})
 }
 
 func assertValidMultiDocYAML(t *testing.T, data []byte) {

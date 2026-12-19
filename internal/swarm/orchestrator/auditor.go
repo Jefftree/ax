@@ -35,12 +35,11 @@ import (
 
 const (
 	DefaultAuditorMaxTurns            = 4
-	DefaultAuditIntegratorMaxTurns    = 16
+	DefaultAuditIntegratorMaxTurns    = 22
 	maxAuditDiffBytes                 = 40 * 1024
 	maxAuditTestBytes                 = 24 * 1024
 	maxAuditPerDualTestBytes          = 16 * 1024
 	maxAuditGaps                      = 5
-	auditLowThinkingRemainingCap      = 180 * time.Second
 	minAuditDirectEscalationGaps      = 3
 	minAuditDirectEscalationRemaining = 90 * time.Second
 	minAuditRollbackEscalationRem     = 45 * time.Second
@@ -170,6 +169,7 @@ func (o *Orchestrator) runSpecAudit(
 		BoardURL:       boardURL,
 		Token:          token,
 		Model:          auditModel,
+		FallbackModels: o.fallbackModelsFor(auditModel),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  auditThinkingLevel,
@@ -219,7 +219,7 @@ func (o *Orchestrator) runSpecAudit(
 	if directEscalate {
 		postBoardFinding(ctx, b, fmt.Sprintf("spec auditor (w-review) found %d gap(s) (>=%d) with escalation headroom; escalating directly to synth-escalate (agent=%s model=%s)", len(audit.Gaps), minAuditDirectEscalationGaps, escAgent, escModel))
 		culpritFiles := localizeAuditCulpritFiles(o.cfg.RepoDir, "", audit.Gaps)
-		escPrompt := buildAuditEscalationPrompt(o.cfg.Prompt, audit.Gaps, "", "", culpritFiles, FormatStarterFiles(o.cfg.RepoDir), contractFilenames)
+		escPrompt := buildAuditEscalationPrompt(o.cfg.Prompt, audit.Gaps, "", "", culpritFiles, FormatLocalizedFiles(o.cfg.RepoDir, culpritFiles, defaultLocalizedInlineBytes), contractFilenames)
 		outcome.escalated = true
 		escRes := o.runSpecAuditRepairPass(ctx, b, g, budget, boardURL, liveBoardURL, token, merged, len(audit.Gaps), auditRepairSpec{
 			workerID:       "synth-escalate",
@@ -237,17 +237,15 @@ func (o *Orchestrator) runSpecAudit(
 		return outcome
 	}
 
-	auditThinkingLevel = o.thinkingLevelForRole("integrator")
-	if workerTL := o.workerThinkingLevel(); workerTL != "" && hasRem && rem < auditLowThinkingRemainingCap {
-		auditThinkingLevel = workerTL
-	}
+	auditThinkingLevel = o.workerThinkingLevel()
 	var auditTimeout time.Duration
 	if o.hasEscalation() && pb.enabled && hasRem && rem > minAuditDirectEscalationRemaining {
 		auditTimeout = max(min(rem/2, 90*time.Second), minAuditRollbackEscalationRem)
 	}
 	integAgent := o.agentForRole("integrator")
 	integModel := o.modelForIntegrator(o.cfg.ModelWorker)
-	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatStarterFiles(o.cfg.RepoDir), contractFilenames)
+	auditCulpritFiles := localizeAuditCulpritFiles(o.cfg.RepoDir, "", audit.Gaps)
+	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatLocalizedFiles(o.cfg.RepoDir, auditCulpritFiles, defaultLocalizedInlineBytes), contractFilenames)
 	repairRes := o.runSpecAuditRepairPass(ctx, b, g, budget, boardURL, liveBoardURL, token, merged, len(audit.Gaps), auditRepairSpec{
 		workerID:       "integrator-audit",
 		agent:          integAgent,
@@ -279,7 +277,7 @@ func (o *Orchestrator) runSpecAudit(
 	}
 	postBoardFinding(ctx, b, fmt.Sprintf("integrator-audit did not land (%s); escalating to synth-escalate (agent=%s model=%s) for %d spec audit gap(s)", truncateError(repairRes.failReason, 120), escAgent, escModel, len(audit.Gaps)))
 	culpritFiles := localizeAuditCulpritFiles(o.cfg.RepoDir, repairRes.failOutput, audit.Gaps)
-	escPrompt := buildAuditEscalationPrompt(o.cfg.Prompt, audit.Gaps, repairRes.failReason, repairRes.failOutput, culpritFiles, FormatStarterFiles(o.cfg.RepoDir), contractFilenames)
+	escPrompt := buildAuditEscalationPrompt(o.cfg.Prompt, audit.Gaps, repairRes.failReason, repairRes.failOutput, culpritFiles, FormatLocalizedFiles(o.cfg.RepoDir, culpritFiles, defaultLocalizedInlineBytes), contractFilenames)
 	outcome.escalated = true
 	escRes := o.runSpecAuditRepairPass(ctx, b, g, budget, boardURL, liveBoardURL, token, merged, len(audit.Gaps), auditRepairSpec{
 		workerID:       "synth-escalate",
@@ -343,6 +341,7 @@ func (o *Orchestrator) runSpecAuditRepairPass(
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
 		Model:          spec.model,
+		FallbackModels: o.fallbackModelsFor(spec.model),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  spec.thinkingLevel,
@@ -598,12 +597,13 @@ func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection str
 		fmt.Fprintf(&sb, "%d. %s\n", i+1, gap)
 	}
 	sb.WriteString("\nInstructions:\n")
+	sb.WriteString("- Use surgical `patch_file` edits on only the affected functions/lines — NEVER rewrite whole `.go` files with `write_files`.\n")
 	if len(contractFiles) > 0 {
 		filesLabel := strings.Join(contractFiles, ", ")
-		fmt.Fprintf(&sb, "- Fix ONLY the listed gaps with minimal edits, add concise tests to the existing contract test file (%s) without creating extra test files (keep `spec*` / `chaos*` helper prefixes distinct if both files exist), run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n", filesLabel)
+		fmt.Fprintf(&sb, "- Fix ONLY the listed gaps with minimal `patch_file` edits, add concise tests to the existing contract test file (%s) without creating extra test files (keep `spec*` / `chaos*` helper prefixes distinct if both files exist), run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n", filesLabel)
 		fmt.Fprintf(&sb, "- Do NOT create any new `*_test.go` files, do NOT delete %s or weaken existing passing tests, and preserve all starter exported signatures without introducing data races.\n", filesLabel)
 	} else {
-		sb.WriteString("- Fix ONLY the listed gaps with minimal edits, add concise tests without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		sb.WriteString("- Fix ONLY the listed gaps with minimal `patch_file` edits, add concise tests without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
 		sb.WriteString("- Preserve all starter exported signatures without introducing data races.\n")
 	}
 	if starterSection != "" {

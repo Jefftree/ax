@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/gate"
 	"github.com/google/ax/internal/swarm/mcp"
 )
@@ -284,6 +285,7 @@ type WorkerTask struct {
 	LiveBoardURL   string
 	Token          string
 	Model          string
+	FallbackModels []string
 	Temperature    *float64
 	ThinkingBudget *int
 	ThinkingLevel  string
@@ -360,6 +362,12 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	}
 	if task.Model != "" {
 		cmd.Env = append(cmd.Env, "AX_SWARM_MODEL="+task.Model)
+	}
+	if fallbacks := cleanNonEmptyStrings(task.FallbackModels, false); len(fallbacks) > 0 {
+		cmd.Env = append(cmd.Env, "AX_SWARM_FALLBACK_MODELS="+strings.Join(fallbacks, ","))
+	}
+	if task.Role == "test-writer" && task.WorkerID != "w-equiv" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_SYSTEM_PROMPT="+fastagent.TestWriterSystemPrompt)
 	}
 	if task.Temperature != nil {
 		cmd.Env = append(cmd.Env, "AX_SWARM_TEMP="+strconv.FormatFloat(*task.Temperature, 'f', -1, 64))
@@ -476,10 +484,13 @@ type Config struct {
 // RunResult summarizes a completed swarm run.
 type RunResult struct {
 	Strategy           Strategy           `json:"strategy"`
+	Profile            string             `json:"profile,omitempty"`
+	Workers            int                `json:"workers,omitempty"`
 	Success            bool               `json:"success"`
 	BaseSHA            string             `json:"base_sha,omitempty"`
 	BestWorker         string             `json:"best_worker,omitempty"`
 	BestScore          float64            `json:"best_score,omitempty"`
+	BestScoreSet       bool               `json:"-"`
 	TokensUsed         int64              `json:"tokens_used"`
 	PromptTokens       int64              `json:"prompt_tokens,omitempty"`
 	OutputTokens       int64              `json:"output_tokens,omitempty"`
@@ -583,6 +594,15 @@ func (o *Orchestrator) modelForAuditor() string {
 		return m
 	}
 	return o.primaryModel()
+}
+
+func (o *Orchestrator) fallbackModelsFor(model string) []string {
+	m := strings.TrimSpace(model)
+	w := strings.TrimSpace(o.cfg.ModelWorker)
+	if m == "" || w == "" || strings.EqualFold(m, w) {
+		return nil
+	}
+	return []string{w}
 }
 
 func (o *Orchestrator) costModelHint(model, agent string) string {
@@ -778,7 +798,23 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 			strat = StrategyTournament
 		}
 	}
-	res := RunResult{Strategy: strat}
+	resolvedWorkers := eff.cfg.Workers
+	if strat == StrategySingle {
+		resolvedWorkers = 1
+	} else if resolvedWorkers <= 0 {
+		if strat == StrategyTournament {
+			resolvedWorkers = 2
+		} else {
+			resolvedWorkers = 3
+		}
+	}
+	res := RunResult{
+		Strategy: strat,
+		Workers:  resolvedWorkers,
+	}
+	if smartPlan != nil {
+		res.Profile = smartPlan.Profile
+	}
 
 	if eff.cfg.MaxWallClock > 0 {
 		var cancel context.CancelFunc
@@ -1481,6 +1517,7 @@ func (o *Orchestrator) runSpeculative(
 				LiveBoardURL:   liveBoardURL,
 				Token:          token,
 				Model:          modelName,
+				FallbackModels: o.fallbackModelsFor(modelName),
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
@@ -1683,7 +1720,7 @@ func (o *Orchestrator) runSpeculative(
 			}
 		}
 		if isOpt && round == 3 && r2Attempt != nil && r2Attempt.passed {
-			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, starterSection, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
+			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
 			continue
 		}
 		topK := 2
@@ -1699,7 +1736,8 @@ func (o *Orchestrator) runSpeculative(
 		if err != nil {
 			break
 		}
-		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt, testFreeDebug, equivTestContent)
+		synthStarter := FormatLocalizedFiles(wt, nil, defaultLocalizedInlineBytes)
+		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, synthStarter, round, top, isOpt, testFreeDebug, equivTestContent)
 		synthAgent := o.agentForRole("integrator")
 		synthModel := o.modelForIntegrator(o.cfg.ModelWorker)
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
@@ -1713,6 +1751,7 @@ func (o *Orchestrator) runSpeculative(
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
 			Model:          synthModel,
+			FallbackModels: o.fallbackModelsFor(synthModel),
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
@@ -1803,7 +1842,7 @@ func (o *Orchestrator) runSpeculative(
 	// strictly faster than the best candidate so far.
 	if isOpt && rounds == 2 && r2Attempt != nil && r2Attempt.passed && r2Attempt.score < 1.0 && ctx.Err() == nil {
 		if exceeded, _ := budget.Exceeded(); !exceeded && pb.enabled && pb.remaining(time.Now()) >= minOptSynthR3Remaining {
-			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, starterSection, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
+			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
 		}
 	}
 
@@ -1813,6 +1852,7 @@ func (o *Orchestrator) runSpeculative(
 		res.Merged = 1
 		res.BestWorker = best.Worker
 		res.BestScore = best.Score
+		res.BestScoreSet = true
 	} else {
 		res.Error = err.Error()
 	}
@@ -1849,7 +1889,7 @@ func (o *Orchestrator) runOptFocusedRound3(
 	boardURL, liveBoardURL, token string,
 	origSHA string,
 	origTestFiles map[string]struct{},
-	starterSection, equivTestContent string,
+	equivTestContent string,
 	r2 specAttempt,
 	attempts []specAttempt,
 	accepted, rejected *atomic.Int64,
@@ -1877,7 +1917,8 @@ func (o *Orchestrator) runOptFocusedRound3(
 	if err != nil {
 		return
 	}
-	synthPrompt := buildOptRound3Prompt(o.cfg.Prompt, starterSection, r2, bestAttempt, equivTestContent)
+	synthStarter := FormatLocalizedFiles(wt, nil, defaultLocalizedInlineBytes)
+	synthPrompt := buildOptRound3Prompt(o.cfg.Prompt, synthStarter, r2, bestAttempt, equivTestContent)
 	synthAgent := o.agentForRole("integrator")
 	synthModel := o.modelForIntegrator(o.cfg.ModelWorker)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
@@ -1891,6 +1932,7 @@ func (o *Orchestrator) runOptFocusedRound3(
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
 		Model:          synthModel,
+		FallbackModels: o.fallbackModelsFor(synthModel),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
@@ -1995,6 +2037,7 @@ func buildOptRound3Prompt(rootPrompt, starterSection string, r2 specAttempt, bes
 	} else {
 		sb.WriteString("Round 3 will only be adopted if it passes w-equiv AND is strictly faster than Round 2.\n")
 	}
+	sb.WriteString("Use read_files selectively on the target .go files you need, apply surgical patch_file edits (do not rewrite untouched files in full), and run focused profiling/benchmark iterations before calling done.\n")
 	sb.WriteString(optimizationBenchmarkHint + "\n")
 	if strings.TrimSpace(equivTestContent) != "" {
 		fmt.Fprintf(&sb, "\nDifferential equivalence oracle (%s): your candidate MUST pass every edge case (empty filters \"\", empty ranges, half-open boundaries, input slice immutability, concurrent -race, exact reference agreement) under `go test -race -timeout 30s ./...` before it will be scored or accepted:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(equivTestContent, maxEquivSynthSnippetBytes))
@@ -2050,6 +2093,7 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 			fmt.Fprintf(&sb, "\nRound %d synthesis (optimization): previous attempts did not reach SCORE >= 1.0. ", round)
 		}
 		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below, use the benchmark/profile hotspots to eliminate remaining CPU and allocation bottlenecks, and optimize further.\n")
+		sb.WriteString("Use read_files selectively on the target .go files you need, apply surgical patch_file edits (do not rewrite untouched files in full), and run focused profiling/benchmark iterations before calling done.\n")
 		sb.WriteString(optimizationBenchmarkHint + "\n")
 		if strings.TrimSpace(equivTestContent) != "" {
 			fmt.Fprintf(&sb, "\nDifferential equivalence oracle (%s): your candidate MUST pass every edge case (empty filters \"\", empty ranges, half-open boundaries, input slice immutability, concurrent -race, exact reference agreement) under `go test -race -timeout 30s ./...` before it will be scored or accepted:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(equivTestContent, maxEquivSynthSnippetBytes))
@@ -2160,7 +2204,132 @@ func formatIncompleteSubtasks(items []incompleteSubtask) string {
 	return strings.TrimRight(sb.String(), "\n")
 }
 
-const maxInlineStarterBytes = 64 * 1024
+const (
+	maxInlineStarterBytes       = 64 * 1024
+	defaultLocalizedInlineBytes = 16 * 1024
+	maxLocalizedInventoryBytes  = 4 * 1024
+)
+
+// FormatLocalizedFiles returns a compact repository file inventory using the
+// exact "Existing starter files" header (so fastagent does not re-inline the
+// entire repo) and inlines ONLY files matching culpritFiles up to
+// maxInlineBytes (default 16 KB). Test files (*_test.go) are skipped unless
+// explicitly named in culpritFiles. When culpritFiles is empty, only the file
+// list and byte sizes (<4 KB) are emitted so the worker reads selectively.
+func FormatLocalizedFiles(repoDir string, culpritFiles []string, maxInlineBytes int) string {
+	if repoDir == "" {
+		return ""
+	}
+	if maxInlineBytes <= 0 {
+		maxInlineBytes = defaultLocalizedInlineBytes
+	}
+
+	type repoFileInfo struct {
+		rel  string
+		size int64
+	}
+	var files []repoFileInfo
+	byRel := make(map[string]repoFileInfo)
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if p == repoDir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(repoDir, p)
+		if rerr != nil {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		norm := filepath.ToSlash(rel)
+		entry := repoFileInfo{rel: norm, size: info.Size()}
+		files = append(files, entry)
+		byRel[norm] = entry
+		return nil
+	})
+	if len(files) == 0 {
+		return ""
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+
+	var sb strings.Builder
+	sb.WriteString("Existing starter files in /workspace:\n")
+	omittedInventory := 0
+	for i, f := range files {
+		line := fmt.Sprintf("- /workspace/%s (%d bytes)\n", f.rel, f.size)
+		if sb.Len()+len(line)+64 > maxLocalizedInventoryBytes {
+			omittedInventory = len(files) - i
+			break
+		}
+		sb.WriteString(line)
+	}
+	if omittedInventory > 0 {
+		fmt.Fprintf(&sb, "- ... (%d more files; use list_files if needed)\n", omittedInventory)
+	}
+
+	type inlineEntry struct {
+		rel     string
+		content string
+	}
+	var (
+		inlined    []inlineEntry
+		totalBytes int
+		seenCulpr  = make(map[string]struct{}, len(culpritFiles))
+	)
+	for _, raw := range culpritFiles {
+		trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		trimmed = strings.TrimPrefix(trimmed, "/workspace/")
+		norm := normalizeRepoPath(trimmed)
+		if norm == "" || norm == "PROMPT.md" {
+			continue
+		}
+		if _, dup := seenCulpr[norm]; dup {
+			continue
+		}
+		seenCulpr[norm] = struct{}{}
+		if _, exists := byRel[norm]; !exists {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(norm)))
+		if rerr != nil || bytes.IndexByte(data, 0) != -1 {
+			continue
+		}
+		if totalBytes+len(data) > maxInlineBytes {
+			continue
+		}
+		totalBytes += len(data)
+		inlined = append(inlined, inlineEntry{rel: norm, content: string(data)})
+	}
+
+	if len(inlined) > 0 {
+		sb.WriteString("\nLocalized culprit file contents (only culprit files inlined below; use read_files selectively for any other file):\n")
+		for _, e := range inlined {
+			lang := codeFenceLang(e.rel)
+			fmt.Fprintf(&sb, "\n### /workspace/%s\n```%s\n%s", e.rel, lang, e.content)
+			if !strings.HasSuffix(e.content, "\n") {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString("```\n")
+		}
+	} else {
+		sb.WriteString("\n(File contents omitted to keep prompt compact; call read_files selectively on only the file(s) you need to inspect.)\n")
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
 
 // FormatStarterFiles returns a sorted listing of existing starter files under
 // repoDir formatted as /workspace/<rel> paths for inclusion in worker prompts.
@@ -2388,6 +2557,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
 		Model:          integModel,
+		FallbackModels: o.fallbackModelsFor(integModel),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),

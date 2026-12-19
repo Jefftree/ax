@@ -402,8 +402,10 @@ type toolOutcome struct {
 	cmd        string
 	cmdSuccess bool
 	exitCode   int
+	timedOut   bool
 	stderr     string
 	output     string
+	rawOutput  string
 }
 
 // executeParallel runs all non-"done" function calls concurrently and returns
@@ -742,7 +744,7 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 	if strings.TrimSpace(args.Cmd) == "" {
 		return toolOutcome{name: "run_cmd", response: map[string]any{"error": "cmd is required"}}
 	}
-	exitCode, out, stderrOut, timedOut := t.execShellWithStderr(ctx, ensureGoTestTimeout(args.Cmd), t.cmdTimeout)
+	exitCode, out, stderrOut, rawOut, timedOut := t.execShellDetailed(ctx, ensureGoTestTimeout(args.Cmd), t.cmdTimeout)
 	resp := map[string]any{
 		"exit_code": exitCode,
 		"output":    out,
@@ -756,8 +758,10 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 		cmd:        args.Cmd,
 		cmdSuccess: exitCode == 0 && !timedOut,
 		exitCode:   exitCode,
+		timedOut:   timedOut,
 		stderr:     stderrOut,
 		output:     out,
+		rawOutput:  rawOut,
 	}
 }
 
@@ -839,11 +843,11 @@ func (b *lockedBuffer) String() string {
 }
 
 func (t *toolbox) execShell(ctx context.Context, command string, timeout time.Duration) (int, string, bool) {
-	code, out, _, timedOut := t.execShellWithStderr(ctx, command, timeout)
+	code, out, _, _, timedOut := t.execShellDetailed(ctx, command, timeout)
 	return code, out, timedOut
 }
 
-func (t *toolbox) execShellWithStderr(ctx context.Context, command string, timeout time.Duration) (int, string, string, bool) {
+func (t *toolbox) execShellDetailed(ctx context.Context, command string, timeout time.Duration) (int, string, string, string, bool) {
 	if timeout <= 0 {
 		timeout = t.cmdTimeout
 	}
@@ -865,7 +869,8 @@ func (t *toolbox) execShellWithStderr(ctx context.Context, command string, timeo
 	cmd.Stderr = io.MultiWriter(&combined, &stderrBuf)
 	err := cmd.Run()
 
-	rawCombined := combined.String()
+	uncompacted := combined.String()
+	rawCombined := uncompacted
 	rawStderr := stderrBuf.String()
 	isTimeout := errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	if isTimeout || err != nil {
@@ -878,19 +883,19 @@ func (t *toolbox) execShellWithStderr(ctx context.Context, command string, timeo
 	out := truncateHeadTail(rawCombined, maxCmdOutBytes)
 	stderrOut := truncateHeadTail(rawStderr, maxCmdOutBytes)
 	if isTimeout {
-		return 124, out + fmt.Sprintf("\n[command timed out after %s]", timeout), stderrOut, true
+		return 124, out + fmt.Sprintf("\n[command timed out after %s]", timeout), stderrOut, uncompacted, true
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode(), out, stderrOut, false
+			return exitErr.ExitCode(), out, stderrOut, uncompacted, false
 		}
 		if out != "" {
 			out += "\n"
 		}
-		return 1, out + err.Error(), stderrOut, false
+		return 1, out + err.Error(), stderrOut, uncompacted, false
 	}
-	return 0, out, stderrOut, false
+	return 0, out, stderrOut, uncompacted, false
 }
 
 func truncateHeadTail(s string, maxBytes int) string {

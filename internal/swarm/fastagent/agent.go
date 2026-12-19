@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -43,6 +44,8 @@ const (
 	stuckLoopHintThreshold  = 3
 	stuckLoopAbortThreshold = 5
 	stuckLoopMaxStderrChars = 500
+	maxCheckpointBytes      = 512 * 1024
+	checkpointBuildTimeout  = 10 * time.Second
 
 	textOnlyNudgePrompt   = "You returned plain text without calling a tool. Call write_files or patch_file to apply your edits to disk, run_cmd to verify, and then call done."
 	maxTokensNudgePrompt  = "Your response hit MAX_TOKENS before completing or calling a tool. Keep reasoning brief and immediately emit write_files or patch_file calls."
@@ -57,6 +60,17 @@ Minimize turns and token usage:
 2. Plan carefully and write or update all needed files in a single write_files call (or minimal patch_file calls).
 3. Run tests once with run_cmd (e.g. "go test -race ./...") at the repo root and fix any failures.
 4. As soon as the task is complete and verified, call done immediately with a concise summary (or the exact requested output). No fluff.`
+
+	// TestWriterSystemPrompt is tuned for independent adversarial contract
+	// test-writers running in parallel against unimplemented starter stubs.
+	TestWriterSystemPrompt = `You are a fast, adversarial Go contract test writer operating inside an isolated workspace.
+Edit ONLY your assigned contract test file in the repository root (/workspace). NEVER edit implementation files and NEVER create a nested go.mod.
+CRITICAL — COMPILE-CHECK ONLY:
+1. Starter implementation files are unimplemented stubs being edited in parallel by other workers. Compile-check ONLY with ` + "`go test -c -o /dev/null ./...`" + ` — NEVER run ` + "`go test ./...`" + ` against starter stubs (failing tests against stubs are expected!).
+2. Every ` + "`Test*`" + ` function MUST contain real assertions (` + "`t.Error`" + `, ` + "`t.Errorf`" + `, ` + "`t.Fatal`" + `, ` + "`t.Fatalf`" + `). NEVER weaken, skip, or strip assertions to make stubs pass — forbidden stub-dodging guards include ` + "`_ = ...`" + `, ` + "`if val != \"\" && ...`" + `, or ` + "`if err == nil { ... }`" + ` that silently skip checks when stubs return nil, empty, or zero values.
+3. Explicitly test zero-valued/default struct fields, invalid/negative protocol or API inputs, exact error semantics, boundary values, and non-trivial scale (enough operations to exercise flush, compaction, indexing, eviction, or concurrency paths under -race).
+4. If starter file contents are already inlined in the prompt, write your test file immediately with write_files without redundant list_files/read_files.
+5. Run ` + "`go test -c -o /dev/null ./...`" + ` to confirm clean compilation, fix any test compile errors, and call done immediately.`
 
 	liveBoardSystemHint = "\n5. Live swarm board is active: call swarm_share_finding whenever you define an unexported helper/struct field, make an interface decision, or uncover a tricky bug/root cause affecting siblings, and heed any [LIVE SWARM BOARD UPDATES] appended to tool responses."
 )
@@ -168,7 +182,16 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		lastTurnFP           string
 		repeatCount          int
 		lastBoardSeq         int64
+		bestCheckpoint       *goCheckpoint
+		latestTestScore      *goCmdScore
+		bestKnownTotal       int
+		mutatedSinceBuild    bool
+		lastBuildCompiled    = true
+		exitedViaDone        bool
 	)
+	defer func() {
+		a.maybeRestoreBestCheckpoint(ctx, bestCheckpoint, latestTestScore, mutatedSinceBuild, lastBuildCompiled, exitedViaDone)
+	}()
 
 	makeResult := func(summary, errMsg string) Result {
 		return Result{
@@ -322,8 +345,41 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		}
 		if batchMutated {
 			dirty = true
-		} else if batchCoveredPreflight {
-			dirty = false
+			mutatedSinceBuild = true
+			latestTestScore = nil
+		} else {
+			if batchCoveredPreflight {
+				dirty = false
+			}
+			for i, fc := range calls {
+				if fc.Name != "run_cmd" {
+					continue
+				}
+				o := outcomes[i]
+				score, ok := parseGoCmdScore(o.cmd, o.exitCode, o.timedOut, o.rawOutput, bestKnownTotal)
+				if !ok {
+					continue
+				}
+				lastBuildCompiled = score.compiles
+				if score.compiles {
+					mutatedSinceBuild = false
+				}
+				if score.isGoTest && !score.isCompileOnly {
+					sc := score
+					latestTestScore = &sc
+					if tot := score.passCount + score.failCount; tot > bestKnownTotal {
+						bestKnownTotal = tot
+					}
+				}
+				if score.compiles && isBetterGoCheckpoint(bestCheckpoint, score) {
+					if snap, ok := captureGoCheckpoint(a.tools); ok {
+						bestCheckpoint = &goCheckpoint{
+							score: score,
+							files: snap,
+						}
+					}
+				}
+			}
 		}
 
 		respParts := make([]Part, 0, len(calls))
@@ -386,6 +442,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		}
 
 		if finished {
+			exitedViaDone = true
 			return makeResult(finalSummary, ""), nil
 		}
 
@@ -437,6 +494,248 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 
 	err := fmt.Errorf("max turns reached (%d)", a.cfg.MaxTurns)
 	return makeResult("", err.Error()), err
+}
+
+type goCmdScore struct {
+	isGoTest      bool
+	isCompileOnly bool
+	isTargeted    bool
+	compiles      bool
+	passCount     int
+	failCount     int
+	hasRace       bool
+}
+
+type goCheckpoint struct {
+	score goCmdScore
+	files map[string][]byte
+}
+
+var (
+	goBuildOrTestCmdRe  = regexp.MustCompile(`(^|[;&|]\s*|&&\s*|\|\|\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*go\s+(test|build)(\s|$)`)
+	goTestCompileOnlyRe = regexp.MustCompile(`(?:^|\s)-c(?:\s|=|$)`)
+	goTestTargetedRunRe = regexp.MustCompile(`(?:^|\s)-run(?:\s|=)`)
+)
+
+func parseGoCmdScore(cmd string, exitCode int, timedOut bool, rawOut string, bestKnownTotal int) (goCmdScore, bool) {
+	matches := goBuildOrTestCmdRe.FindAllStringSubmatch(cmd, -1)
+	if len(matches) == 0 {
+		return goCmdScore{}, false
+	}
+	isGoTest := false
+	for _, m := range matches {
+		if len(m) > 2 && m[2] == "test" {
+			isGoTest = true
+			break
+		}
+	}
+	sc := goCmdScore{
+		isGoTest:      isGoTest,
+		isCompileOnly: isGoTest && goTestCompileOnlyRe.MatchString(cmd),
+		isTargeted:    isGoTest && goTestTargetedRunRe.MatchString(cmd),
+		hasRace:       strings.Contains(rawOut, "WARNING: DATA RACE") || strings.Contains(rawOut, "race detected"),
+	}
+
+	if isGoTest && !sc.isCompileOnly {
+		passed := make(map[string]bool)
+		failed := make(map[string]bool)
+		started := make(map[string]bool)
+		for _, line := range strings.Split(rawOut, "\n") {
+			if m := goTestTopFailRe.FindStringSubmatch(line); len(m) > 1 {
+				failed[m[1]] = true
+			} else if m := goTestTopPassRe.FindStringSubmatch(line); len(m) > 1 {
+				passed[m[1]] = true
+			} else if m := goTestRunRe.FindStringSubmatch(line); len(m) > 1 {
+				started[topTestName(m[1])] = true
+			}
+		}
+		for name := range failed {
+			delete(passed, name)
+		}
+		if exitCode != 0 || timedOut {
+			for name := range started {
+				if !passed[name] && !failed[name] {
+					failed[name] = true
+				}
+			}
+		}
+		sc.passCount = len(passed)
+		sc.failCount = len(failed)
+	}
+
+	if exitCode == 0 && !timedOut {
+		sc.compiles = true
+		if isGoTest && !sc.isCompileOnly && !sc.isTargeted && !sc.hasRace &&
+			sc.passCount == 0 && sc.failCount == 0 && !strings.Contains(rawOut, "[no test files]") {
+			sc.passCount = max(bestKnownTotal, 1)
+		}
+	} else if isGoTest && !sc.isCompileOnly {
+		if strings.Contains(rawOut, "[build failed]") || strings.Contains(rawOut, "[setup failed]") {
+			sc.compiles = false
+		} else if sc.passCount > 0 || sc.failCount > 0 || sc.hasRace || timedOut ||
+			strings.Contains(rawOut, "=== RUN") || strings.Contains(rawOut, "FAIL\t") || strings.Contains(rawOut, "panic:") {
+			sc.compiles = true
+		} else {
+			sc.compiles = false
+		}
+	} else {
+		sc.compiles = false
+	}
+
+	return sc, true
+}
+
+func isBetterGoCheckpoint(prev *goCheckpoint, next goCmdScore) bool {
+	if !next.compiles {
+		return false
+	}
+	if prev == nil {
+		return true
+	}
+	if next.passCount != prev.score.passCount {
+		return next.passCount > prev.score.passCount
+	}
+	if next.failCount != prev.score.failCount {
+		return next.failCount < prev.score.failCount
+	}
+	if next.hasRace != prev.score.hasRace {
+		return !next.hasRace
+	}
+	return false
+}
+
+func captureGoCheckpoint(tb *toolbox) (map[string][]byte, bool) {
+	files := make(map[string][]byte)
+	total := 0
+	exceeded := false
+	err := filepath.WalkDir(tb.root, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		if p == tb.root {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".go") || !d.Type().IsRegular() {
+			return nil
+		}
+		canonRel := tb.canonicalRel(p)
+		if tb.isReadOnlyFile(canonRel) {
+			return nil
+		}
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		total += len(data)
+		if total > maxCheckpointBytes {
+			exceeded = true
+			return filepath.SkipAll
+		}
+		files[canonRel] = data
+		return nil
+	})
+	if err != nil || exceeded || len(files) == 0 {
+		return nil, false
+	}
+	return files, true
+}
+
+func restoreGoCheckpoint(tb *toolbox, snap map[string][]byte) error {
+	if len(snap) == 0 {
+		return nil
+	}
+	// Remove non-readonly .go files created after the snapshot.
+	_ = filepath.WalkDir(tb.root, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		if p == tb.root {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".go") || !d.Type().IsRegular() {
+			return nil
+		}
+		canonRel := tb.canonicalRel(p)
+		if tb.isReadOnlyFile(canonRel) {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.Mode().Perm()&0o200 == 0 {
+			return nil
+		}
+		if _, ok := snap[canonRel]; !ok {
+			_ = os.Remove(p)
+		}
+		return nil
+	})
+
+	for canonRel, data := range snap {
+		if tb.isReadOnlyFile(canonRel) {
+			continue
+		}
+		full, err := tb.resolvePath(canonRel)
+		if err != nil {
+			return err
+		}
+		if info, ierr := os.Stat(full); ierr == nil && info.Mode().Perm()&0o200 == 0 {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *Agent) maybeRestoreBestCheckpoint(
+	ctx context.Context,
+	best *goCheckpoint,
+	latestTest *goCmdScore,
+	mutatedSinceBuild bool,
+	lastBuildCompiled bool,
+	exitedViaDone bool,
+) {
+	if best == nil {
+		return
+	}
+	if exitedViaDone && !mutatedSinceBuild && lastBuildCompiled {
+		return
+	}
+	buildCtx := context.WithoutCancel(ctx)
+	code, _, timedOut := a.tools.execShell(buildCtx, "go build ./...", checkpointBuildTimeout)
+	needRestore := code != 0 || timedOut
+	if !needRestore && !exitedViaDone && latestTest != nil {
+		fewerPasses := !latestTest.isTargeted && latestTest.passCount < best.score.passCount
+		moreFails := !latestTest.isTargeted && best.score.isGoTest && !best.score.isCompileOnly &&
+			latestTest.passCount == best.score.passCount && latestTest.failCount > best.score.failCount
+		newRace := latestTest.hasRace && !best.score.hasRace
+		if fewerPasses || moreFails || newRace {
+			needRestore = true
+		}
+	}
+	if !needRestore {
+		return
+	}
+	if err := restoreGoCheckpoint(a.tools, best.files); err == nil && a.cfg.Log != nil {
+		_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] restored best compiling checkpoint (pass=%d fail=%d)\n",
+			best.score.passCount, best.score.failCount)
+	}
 }
 
 func (a *Agent) fetchBoardUpdates(ctx context.Context, lastBoardSeq *int64, dirty *bool, preflight string, turn int) string {

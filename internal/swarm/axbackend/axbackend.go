@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
@@ -47,6 +48,7 @@ const (
 	defaultReconnectBaseDelay     = 200 * time.Millisecond
 	maxReconnectDelay             = 5 * time.Second
 	defaultSessionTTLSeconds      = 600
+	sessionTTLBufferSeconds       = 120
 	maxWorkerStderrBytes          = 16 * 1024
 	defaultWorkerFastMaxTurns     = 25
 	defaultBuilderFastMaxTurns    = 32
@@ -100,6 +102,7 @@ type Config struct {
 	SnapshotFidelity    ateapipb.SnapshotFidelity
 	IdleGraceSeconds    int32
 	TTLSeconds          int32
+	MaxWallClock        time.Duration
 	Env                 map[string]string
 	ReconnectBaseDelay  time.Duration
 }
@@ -112,6 +115,39 @@ type workerSession struct {
 	workspaceHasBase bool
 }
 
+type wsFlight struct {
+	done chan struct{}
+	name string
+	err  error
+}
+
+var workspaceReadyPollBackoffs = []time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+}
+
+func workspaceReadyPollDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(workspaceReadyPollBackoffs) {
+		return workspaceReadyPollBackoffs[len(workspaceReadyPollBackoffs)-1]
+	}
+	return workspaceReadyPollBackoffs[attempt]
+}
+
+func isWorkspaceReadyPhase(phase string) bool {
+	return phase == "" || phase == v1alpha1.WorkspacePhaseReady
+}
+
+func workspaceFailedError(wsName, lastErr string) error {
+	if msg := strings.TrimSpace(lastErr); msg != "" {
+		return fmt.Errorf("workspace %s failed setup: %s", wsName, msg)
+	}
+	return fmt.Errorf("workspace %s is in Failed phase", wsName)
+}
+
 // AXBackend executes swarm workers as remote AX AgentService sessions.
 type AXBackend struct {
 	cfg   Config
@@ -119,12 +155,30 @@ type AXBackend struct {
 
 	mu              sync.Mutex
 	origWSName      string                    // workspace rooted at OrigBaseSHA (reused across waves)
-	wsCache         map[string]string         // content hash -> workspace name
+	wsCache         map[string]string         // content hash -> ready workspace name
+	wsInFlight      map[string]*wsFlight      // content hash -> in-flight create/readiness wait
 	baseSessions    map[string]string         // wsName + "\x00" + agent -> warm base session ID
 	sessions        map[string]*workerSession // workerID -> active session state
 	retiredSessions []string                  // previous session IDs replaced on agent switch
 
 	logMu sync.Mutex
+}
+
+// ComputeSessionTTLSeconds returns a session TTL covering maxWall plus a
+// teardown buffer, floored at defaultSessionTTLSeconds (600s).
+func ComputeSessionTTLSeconds(maxWall time.Duration) int32 {
+	if maxWall <= 0 {
+		return defaultSessionTTLSeconds
+	}
+	secs := int64(maxWall.Seconds()) + sessionTTLBufferSeconds
+	if secs < defaultSessionTTLSeconds {
+		return defaultSessionTTLSeconds
+	}
+	const maxInt32 = int64(^uint32(0) >> 1)
+	if secs > maxInt32 {
+		return int32(maxInt32)
+	}
+	return int32(secs)
 }
 
 // New constructs an AXBackend with defaults applied.
@@ -147,13 +201,14 @@ func New(cfg Config) (*AXBackend, error) {
 	if cfg.ReconnectBaseDelay <= 0 {
 		cfg.ReconnectBaseDelay = defaultReconnectBaseDelay
 	}
-	if cfg.TTLSeconds == 0 {
-		cfg.TTLSeconds = defaultSessionTTLSeconds
+	if cfg.TTLSeconds <= 0 {
+		cfg.TTLSeconds = ComputeSessionTTLSeconds(cfg.MaxWallClock)
 	}
 	return &AXBackend{
 		cfg:          cfg,
 		runID:        uuid.NewString()[:8],
 		wsCache:      make(map[string]string),
+		wsInFlight:   make(map[string]*wsFlight),
 		baseSessions: make(map[string]string),
 		sessions:     make(map[string]*workerSession),
 	}, nil
@@ -387,24 +442,75 @@ func (b *AXBackend) ensureWorkspace(ctx context.Context, workDir string) (string
 	if err != nil {
 		return "", err
 	}
-
-	b.mu.Lock()
-	if cached, ok := b.wsCache[hash]; ok {
-		b.mu.Unlock()
-		return cached, nil
-	}
-	b.mu.Unlock()
-
 	wsName := "swarm-ws-" + hash[:16]
+
+	for {
+		b.mu.Lock()
+		if cached, ok := b.wsCache[hash]; ok {
+			b.mu.Unlock()
+			return cached, nil
+		}
+		if b.wsInFlight == nil {
+			b.wsInFlight = make(map[string]*wsFlight)
+		}
+		if flight, ok := b.wsInFlight[hash]; ok {
+			b.mu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					if ctx.Err() == nil && (errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded)) {
+						continue
+					}
+					return "", flight.err
+				}
+				return flight.name, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		flight := &wsFlight{done: make(chan struct{})}
+		b.wsInFlight[hash] = flight
+		b.mu.Unlock()
+
+		readyName, ensureErr := b.ensureWorkspaceReady(ctx, hash, wsName, files)
+
+		b.mu.Lock()
+		if ensureErr == nil {
+			b.wsCache[hash] = readyName
+		}
+		flight.name = readyName
+		flight.err = ensureErr
+		delete(b.wsInFlight, hash)
+		close(flight.done)
+		b.mu.Unlock()
+
+		if ensureErr != nil {
+			return "", ensureErr
+		}
+		return readyName, nil
+	}
+}
+
+func (b *AXBackend) ensureWorkspaceReady(ctx context.Context, hash, wsName string, files []*v1alpha1.File) (string, error) {
 	existing, err := b.cfg.AXClient.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{
 		Atespace: b.cfg.Atespace,
 		Name:     wsName,
 	})
-	if err == nil && existing.GetStatus().GetPhase() != v1alpha1.WorkspacePhaseFailed {
-		b.cacheWorkspace(hash, wsName)
-		return wsName, nil
+	if err == nil {
+		phase := existing.GetStatus().GetPhase()
+		switch {
+		case isWorkspaceReadyPhase(phase):
+			return wsName, nil
+		case phase == v1alpha1.WorkspacePhaseFailed:
+			return "", workspaceFailedError(wsName, existing.GetStatus().GetLastSetupError())
+		default:
+			if werr := b.waitWorkspaceReady(ctx, wsName, true); werr != nil {
+				return "", werr
+			}
+			return wsName, nil
+		}
 	}
-	if err != nil && status.Code(err) != codes.NotFound {
+	if status.Code(err) != codes.NotFound {
 		return "", fmt.Errorf("getting workspace %s: %w", wsName, err)
 	}
 
@@ -431,17 +537,66 @@ func (b *AXBackend) ensureWorkspace(ctx context.Context, workDir string) (string
 			},
 		},
 	}
-	if _, err := b.cfg.AXClient.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: ws}); err != nil && status.Code(err) != codes.AlreadyExists {
-		return "", fmt.Errorf("creating workspace %s: %w", wsName, err)
+	created, err := b.cfg.AXClient.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: ws})
+	if err != nil {
+		if status.Code(err) != codes.AlreadyExists {
+			return "", fmt.Errorf("creating workspace %s: %w", wsName, err)
+		}
+		if werr := b.waitWorkspaceReady(ctx, wsName, false); werr != nil {
+			return "", werr
+		}
+		return wsName, nil
 	}
-	b.cacheWorkspace(hash, wsName)
-	return wsName, nil
+
+	phase := created.GetStatus().GetPhase()
+	switch phase {
+	case v1alpha1.WorkspacePhaseReady:
+		return wsName, nil
+	case v1alpha1.WorkspacePhaseFailed:
+		return "", workspaceFailedError(wsName, created.GetStatus().GetLastSetupError())
+	case "":
+		if werr := b.waitWorkspaceReady(ctx, wsName, false); werr != nil {
+			return "", werr
+		}
+		return wsName, nil
+	default:
+		if werr := b.waitWorkspaceReady(ctx, wsName, true); werr != nil {
+			return "", werr
+		}
+		return wsName, nil
+	}
 }
 
-func (b *AXBackend) cacheWorkspace(hash, wsName string) {
-	b.mu.Lock()
-	b.wsCache[hash] = wsName
-	b.mu.Unlock()
+func (b *AXBackend) waitWorkspaceReady(ctx context.Context, wsName string, waitFirst bool) error {
+	for attempt := 0; ; attempt++ {
+		if waitFirst || attempt > 0 {
+			delayIdx := attempt
+			if !waitFirst {
+				delayIdx = attempt - 1
+			}
+			timer := time.NewTimer(workspaceReadyPollDelay(delayIdx))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("waiting for workspace %s ready: %w", wsName, ctx.Err())
+			case <-timer.C:
+			}
+		}
+		ws, err := b.cfg.AXClient.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{
+			Atespace: b.cfg.Atespace,
+			Name:     wsName,
+		})
+		if err != nil {
+			return fmt.Errorf("polling workspace %s readiness: %w", wsName, err)
+		}
+		phase := ws.GetStatus().GetPhase()
+		switch {
+		case isWorkspaceReadyPhase(phase):
+			return nil
+		case phase == v1alpha1.WorkspacePhaseFailed:
+			return workspaceFailedError(wsName, ws.GetStatus().GetLastSetupError())
+		}
+	}
 }
 
 func baseSessionKey(wsName, agentName, modelName string) string {
@@ -460,7 +615,7 @@ func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName, agentName, mo
 	}
 	b.mu.Unlock()
 
-	req := b.newCreateSessionRequest(wsName, agentName, modelName, map[string]string{
+	req := b.newCreateSessionRequest(ctx, wsName, agentName, modelName, map[string]string{
 		"ax-swarm/role":      "base",
 		"ax-swarm/run":       b.runID,
 		"ax-swarm/workspace": wsName,
@@ -521,7 +676,7 @@ func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, w
 			Labels:          labels,
 		})
 	} else {
-		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(wsName, agentName, modelName, labels))
+		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(ctx, wsName, agentName, modelName, labels))
 	}
 	if err != nil {
 		return nil, err
@@ -564,7 +719,7 @@ func (b *AXBackend) replaceCrashedSession(
 		"ax-swarm/worker": workerID,
 		"ax-swarm/agent":  agentName,
 	}
-	sess, err := b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequestWithEnv(wsName, agentName, modelName, labels, extraEnv))
+	sess, err := b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequestWithEnv(ctx, wsName, agentName, modelName, labels, extraEnv))
 	if err != nil {
 		return nil, err
 	}
@@ -731,8 +886,34 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		"--workdir", v1alpha1.DefaultWorkspacePath,
 		"--prompt-file", "-",
 	}
-	if model := b.resolveModel(task); model != "" {
-		args = append(args, "--model", model)
+	resolvedModel := b.resolveModel(task)
+	if resolvedModel != "" {
+		args = append(args, "--model", resolvedModel)
+	}
+	if len(task.FallbackModels) > 0 {
+		seen := make(map[string]struct{}, len(task.FallbackModels)+1)
+		if resolvedModel != "" {
+			seen[strings.ToLower(strings.TrimSpace(resolvedModel))] = struct{}{}
+		}
+		var fallbacks []string
+		for _, fm := range task.FallbackModels {
+			fm = strings.TrimSpace(fm)
+			if fm == "" {
+				continue
+			}
+			key := strings.ToLower(fm)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			fallbacks = append(fallbacks, fm)
+		}
+		if len(fallbacks) > 0 {
+			args = append(args, "--fallback-models", strings.Join(fallbacks, ","))
+		}
+	}
+	if task.Role == "test-writer" && task.WorkerID != "w-equiv" {
+		args = append(args, "--system-prompt", fastagent.TestWriterSystemPrompt)
 	}
 	temp := task.Temperature
 	if temp == nil {
@@ -909,11 +1090,26 @@ func (b *AXBackend) forwardWorkerStderr(workerID string, stderr []byte) {
 	}
 }
 
-func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
-	return b.newCreateSessionRequestWithEnv(wsName, agentName, modelName, labels, nil)
+func (b *AXBackend) newCreateSessionRequest(ctx context.Context, wsName, agentName, modelName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
+	return b.newCreateSessionRequestWithEnv(ctx, wsName, agentName, modelName, labels, nil)
 }
 
-func (b *AXBackend) newCreateSessionRequestWithEnv(wsName, agentName, modelName string, labels, extraEnv map[string]string) *v1alpha1.CreateSessionRequest {
+func (b *AXBackend) effectiveSessionTTL(ctx context.Context) int32 {
+	ttl := b.cfg.TTLSeconds
+	if ttl <= 0 {
+		ttl = defaultSessionTTLSeconds
+	}
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			if ctxTTL := ComputeSessionTTLSeconds(time.Until(deadline)); ctxTTL > ttl {
+				ttl = ctxTTL
+			}
+		}
+	}
+	return ttl
+}
+
+func (b *AXBackend) newCreateSessionRequestWithEnv(ctx context.Context, wsName, agentName, modelName string, labels, extraEnv map[string]string) *v1alpha1.CreateSessionRequest {
 	idle := b.cfg.IdleGraceSeconds
 	sessionAgent := strings.ToLower(strings.TrimSpace(agentName))
 	if sessionAgent == "" {
@@ -935,8 +1131,8 @@ func (b *AXBackend) newCreateSessionRequestWithEnv(wsName, agentName, modelName 
 		SnapshotFidelity:   b.cfg.SnapshotFidelity,
 		Debug:              true,
 	}
-	if b.cfg.TTLSeconds > 0 {
-		req.TtlSeconds = b.cfg.TTLSeconds
+	if ttl := b.effectiveSessionTTL(ctx); ttl > 0 {
+		req.TtlSeconds = ttl
 	}
 	if b.cfg.Gateway != "" {
 		req.Gateway = &v1alpha1.GatewayRef{Name: b.cfg.Gateway}

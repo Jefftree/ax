@@ -33,8 +33,8 @@ const (
 	tournamentSynthR2EscalationCap          = 130 * time.Second
 	tournamentSynthR2EscalationFloor        = 60 * time.Second
 	auditorMinRemainingPercent              = 15
-	auditorMinRemainingCap                  = 60 * time.Second
-	auditorMinRemainingFloor                = 45 * time.Second
+	auditorMinRemainingCap                  = 45 * time.Second
+	auditorMinRemainingFloor                = 35 * time.Second
 	auditorBudgetFloor                      = 30 * time.Second
 	auditorBudgetCap                        = 90 * time.Second
 	minOptSynthR3Remaining                  = 100 * time.Second
@@ -202,7 +202,8 @@ func (p phaseBudget) tournamentSynthR2EscalationTimeout(now time.Time) time.Dura
 	return d
 }
 
-// to launch w-review: min(60s, 15% of total budget), floored at 45s on real
+// specAuditorMinRemaining returns the minimum remaining wall budget required
+// to launch w-review: min(45s, 15% of total budget), floored at 35s on real
 // (>=120s) budgets.
 func (p phaseBudget) specAuditorMinRemaining() time.Duration {
 	if !p.enabled {

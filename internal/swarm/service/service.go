@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -49,6 +50,13 @@ import (
 )
 
 const (
+	// DefaultSwarmAgent is the opinionated server-side default worker harness
+	// when a CreateSwarmRequest omits agent.
+	DefaultSwarmAgent = "fast"
+	// DefaultSwarmModel is the opinionated server-side default worker model
+	// when a CreateSwarmRequest omits model.
+	DefaultSwarmModel = "gemini-3-flash-preview"
+
 	defaultSwarmTimeout   = 15 * time.Minute
 	gitCloneTimeout       = 2 * time.Minute
 	defaultListPageSize   = 50
@@ -87,6 +95,16 @@ type Options struct {
 	DefaultImage string
 	// DefaultFastImage is the optional slim image fallback for agent="fast".
 	DefaultFastImage string
+	// DefaultAgent is the server fallback agent harness when a request omits agent (defaults to "fast").
+	DefaultAgent string
+	// DefaultModel is the server fallback model when a request omits model (defaults to "gemini-3-flash-preview").
+	DefaultModel string
+	// DefaultAuditorModel is the optional server fallback model for adversarial spec auditor (w-review).
+	DefaultAuditorModel string
+	// DefaultEscalationModel is the optional server fallback escalation model (also accepts "<agent>/<model>").
+	DefaultEscalationModel string
+	// DefaultGateway is the optional server fallback AX egress gateway when a request omits gateway.
+	DefaultGateway string
 	// DefaultFidelity is the fallback SnapshotFidelity when a request omits fidelity.
 	DefaultFidelity ateapipb.SnapshotFidelity
 	// SandboxVerifyMode controls verification execution: "auto" (use local go when
@@ -119,11 +137,12 @@ type Service struct {
 	tempBaseDir    string
 	defaultTimeout time.Duration
 
-	runMu        sync.Mutex
-	runs         map[swarmKey]*activeRun
-	activeBoards map[swarmKey]board.Store
-	closed       bool
-	wg           sync.WaitGroup
+	runMu          sync.Mutex
+	runs           map[swarmKey]*activeRun
+	activeBoards   map[swarmKey]board.Store
+	activeTrackers map[swarmKey]*liveTokenTracker
+	closed         bool
+	wg             sync.WaitGroup
 
 	subMu   sync.Mutex
 	subs    map[swarmKey]map[uint64]*eventSub
@@ -144,30 +163,65 @@ func New(opts Options) *Service {
 	if defTimeout <= 0 {
 		defTimeout = defaultSwarmTimeout
 	}
-	bf := opts.BackendFactory
-	if bf == nil && opts.InProc != nil {
-		bf = NewInProcBackendFactory(opts.InProc, InProcBackendDefaults{
-			Image:            opts.DefaultImage,
-			FastImage:        opts.DefaultFastImage,
-			SnapshotFidelity: opts.DefaultFidelity,
-			IdleGraceSeconds: 60,
-		})
-	}
+	opts.DefaultAgent = firstNonEmpty(strings.ToLower(strings.TrimSpace(opts.DefaultAgent)), DefaultSwarmAgent)
+	opts.DefaultModel = firstNonEmpty(strings.TrimSpace(opts.DefaultModel), DefaultSwarmModel)
+	opts.DefaultAuditorModel = strings.TrimSpace(opts.DefaultAuditorModel)
+	opts.DefaultEscalationModel = strings.TrimSpace(opts.DefaultEscalationModel)
+	opts.DefaultGateway = strings.TrimSpace(opts.DefaultGateway)
+
 	s := &Service{
 		opts:           opts,
 		store:          st,
-		backendFactory: bf,
+		backendFactory: opts.BackendFactory,
 		verifyFactory:  opts.VerifyRunnerFactory,
 		tempBaseDir:    tempBase,
 		defaultTimeout: defTimeout,
 		runs:           make(map[swarmKey]*activeRun),
 		activeBoards:   make(map[swarmKey]board.Store),
+		activeTrackers: make(map[swarmKey]*liveTokenTracker),
 		subs:           make(map[swarmKey]map[uint64]*eventSub),
+	}
+	if s.backendFactory == nil && opts.InProc != nil {
+		s.backendFactory = NewInProcBackendFactory(opts.InProc, InProcBackendDefaults{
+			Image:            opts.DefaultImage,
+			FastImage:        opts.DefaultFastImage,
+			Agent:            opts.DefaultAgent,
+			Model:            opts.DefaultModel,
+			AuditorModel:     opts.DefaultAuditorModel,
+			EscalationModel:  opts.DefaultEscalationModel,
+			Gateway:          opts.DefaultGateway,
+			SnapshotFidelity: opts.DefaultFidelity,
+			IdleGraceSeconds: 60,
+			DefaultTimeout:   defTimeout,
+			LogFactory:       s.newMilestoneLogWriter,
+		})
 	}
 	if s.verifyFactory == nil {
 		s.verifyFactory = s.defaultVerifyRunnerFactory
 	}
 	return s
+}
+
+func (s *Service) newMilestoneLogWriter(atespace, swarmID string) io.Writer {
+	key := swarmKey{atespace: defaultAtespace(atespace), id: swarmID}
+	return newMilestoneLogWriter(maxMilestoneLogEvents, func(workerID, msg string) {
+		var tokens int64
+		s.runMu.Lock()
+		tracker := s.activeTrackers[key]
+		s.runMu.Unlock()
+		if tracker != nil {
+			tokens = tracker.currentTotal()
+		}
+		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer pcancel()
+		_, _ = s.publishEvent(pctx, key.atespace, key.id, &v1alpha1.SwarmEvent{
+			Kind:       "worker",
+			WorkerId:   workerID,
+			Message:    msg,
+			State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+			TokensUsed: tokens,
+		})
+	})
 }
 
 // Recover transitions any orphaned PENDING or RUNNING swarms left over from a
@@ -280,12 +334,16 @@ func (s *Service) launchSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 	mode := normalizeMode(req.GetMode())
 	workers := req.GetWorkers()
 	if workers == 0 && mode != "smart" {
-		if mode == "tournament" || (mode == "auto" && req.GetPreferTournament()) {
+		switch {
+		case mode == "single":
+			workers = 1
+		case mode == "tournament" || (mode == "auto" && req.GetPreferTournament()):
 			workers = 2
-		} else {
+		default:
 			workers = 3
 		}
 	}
+	gateway := firstNonEmpty(strings.TrimSpace(req.GetGateway()), s.opts.DefaultGateway)
 
 	now := timestamppb.Now()
 	sw := &v1alpha1.Swarm{
@@ -295,7 +353,7 @@ func (s *Service) launchSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 		Mode:              mode,
 		Prompt:            req.GetPrompt(),
 		Workers:           workers,
-		Gateway:           strings.TrimSpace(req.GetGateway()),
+		Gateway:           gateway,
 		WorkspaceName:     strings.TrimSpace(req.GetWorkspaceName()),
 		BudgetTokens:      req.GetBudgetTokens(),
 		BudgetUsd:         req.GetBudgetUsd(),
@@ -313,6 +371,7 @@ func (s *Service) launchSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 	reqCopy.Id = id
 	reqCopy.Mode = mode
 	reqCopy.Workers = workers
+	reqCopy.Gateway = gateway
 
 	key := swarmKey{atespace: atespace, id: id}
 	s.runMu.Lock()
@@ -743,6 +802,7 @@ func (s *Service) executeSwarm(
 	defer func() {
 		s.runMu.Lock()
 		delete(s.runs, key)
+		delete(s.activeTrackers, key)
 		s.runMu.Unlock()
 		close(run.done)
 		s.wg.Done()
@@ -769,6 +829,9 @@ func (s *Service) executeSwarm(
 		} else if sw.ResolvedStrategy == "" {
 			sw.ResolvedStrategy = sw.Mode
 		}
+		if res.Workers > 0 {
+			sw.Workers = int32(res.Workers)
+		}
 		sw.TotalTokens = max(sw.TotalTokens, res.TokensUsed)
 		sw.PromptTokens = max(sw.PromptTokens, res.PromptTokens)
 		sw.OutputTokens = max(sw.OutputTokens, res.OutputTokens)
@@ -783,7 +846,7 @@ func (s *Service) executeSwarm(
 		sw.CancelledSiblings = int32(res.CancelledSiblings)
 		sw.BestWorker = res.BestWorker
 		sw.BestScore = res.BestScore
-		if state == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED && sw.BestScore == 0 {
+		if state == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED && !res.BestScoreSet && sw.BestScore == 0 {
 			sw.BestScore = 1.0
 		}
 		sw.Error = errMsg
@@ -923,13 +986,106 @@ func (s *Service) executeSwarm(
 		})
 	}
 
+	var multiPkgCollabPtr *bool
+	if req.MultipkgCollab != nil {
+		v := req.GetMultipkgCollab()
+		multiPkgCollabPtr = &v
+	}
+
+	defaultAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgent())), s.opts.DefaultAgent, DefaultSwarmAgent)
+	defaultModel := firstNonEmpty(strings.TrimSpace(req.GetModel()), s.opts.DefaultModel, DefaultSwarmModel)
+	coordAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentCoordinator())), defaultAgent)
+	workerAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentWorker())), defaultAgent)
+	integAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentIntegrator())), defaultAgent)
+	coordModel := firstNonEmpty(strings.TrimSpace(req.GetModelCoordinator()), defaultModel)
+	workerModel := firstNonEmpty(strings.TrimSpace(req.GetModelWorker()), defaultModel)
+	integratorModel := strings.TrimSpace(req.GetModelIntegrator())
+	auditorModel := firstNonEmpty(strings.TrimSpace(req.GetModelAuditor()), s.opts.DefaultAuditorModel)
+	escalationModel := firstNonEmpty(strings.TrimSpace(req.GetEscalationModel()), s.opts.DefaultEscalationModel)
+	builderModels := cleanStringList(req.GetBuilderModels(), false)
+	builderAgents := cleanStringList(req.GetBuilderAgents(), true)
+
+	// Pre-resolve smart/auto classification on the materialized repo so:
+	// (1) sw.Workers and sw.ResolvedStrategy are persisted immediately while RUNNING,
+	// (2) single-worker smart/auto runs skip ForkSession base-session overhead.
+	var (
+		preResolvedSingle  bool
+		preResolvedWorkers int32
+	)
+	switch req.GetMode() {
+	case "smart":
+		plan := orchestrator.ClassifyRepoWithOptions(repoDir, req.GetPrompt(), orchestrator.ClassifyOptions{
+			PreferFast:     req.GetPreferFast(),
+			MultiPkgCollab: multiPkgCollabPtr,
+			Model:          firstNonEmpty(coordModel, workerModel),
+		})
+		sw.ResolvedStrategy = string(plan.Strategy)
+		if plan.Strategy == orchestrator.StrategySingle {
+			preResolvedSingle = true
+			preResolvedWorkers = 1
+		} else if req.GetWorkers() > 0 {
+			preResolvedWorkers = req.GetWorkers()
+		} else if plan.Workers > 0 {
+			preResolvedWorkers = int32(plan.Workers)
+		} else {
+			preResolvedWorkers = 2
+		}
+		if sw.Workers != preResolvedWorkers {
+			sw.Workers = preResolvedWorkers
+		}
+		if err := s.store.UpdateSwarm(execCtx, sw, nil); err != nil {
+			slog.Warn("persisting initial smart classification", "swarm_id", key.id, "error", err)
+		}
+	case "auto":
+		strat := orchestrator.SelectStrategyWithThreshold(req.GetPrompt(), repoDir, orchestrator.StrategyAuto, int(req.GetAutoSingleThreshold()))
+		if strat == orchestrator.StrategySingle {
+			preResolvedSingle = true
+			preResolvedWorkers = 1
+			sw.ResolvedStrategy = string(strat)
+			sw.Workers = 1
+			if err := s.store.UpdateSwarm(execCtx, sw, nil); err != nil {
+				slog.Warn("persisting initial auto-single classification", "swarm_id", key.id, "error", err)
+			}
+		}
+	}
+
+	// Track live token usage, USD cost, and enforce central budget caps.
+	tracker := &liveTokenTracker{
+		service:      s,
+		key:          key,
+		swarm:        proto.Clone(sw).(*v1alpha1.Swarm),
+		budgetTokens: req.GetBudgetTokens(),
+		budgetUSD:    req.GetBudgetUsd(),
+		cancelBudget: func(reason string) {
+			if budgetHit.CompareAndSwap(false, true) {
+				budgetMsg.Store(reason)
+				cancelExec()
+			}
+		},
+	}
+	s.runMu.Lock()
+	s.activeTrackers[key] = tracker
+	s.runMu.Unlock()
+
 	// Build worker backend and optional sandbox verify runner. When continuing
 	// from a parent diff on a WorkspaceName-backed swarm, clear WorkspaceName
 	// for the backend so workers materialize from the updated staging repoDir.
 	backendReq := req
-	if strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(req.GetWorkspaceName()) != "" {
+	needClone := (strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(req.GetWorkspaceName()) != "") ||
+		(preResolvedSingle && req.Fork == nil) ||
+		(preResolvedWorkers > 0 && req.GetWorkers() == 0)
+	if needClone {
 		backendReq = proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
-		backendReq.WorkspaceName = ""
+		if strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(backendReq.GetWorkspaceName()) != "" {
+			backendReq.WorkspaceName = ""
+		}
+		if preResolvedWorkers > 0 && backendReq.GetWorkers() == 0 {
+			backendReq.Workers = preResolvedWorkers
+		}
+		if preResolvedSingle && backendReq.Fork == nil {
+			noFork := false
+			backendReq.Fork = &noFork
+		}
 	}
 	rawBackend, closeBackend, err := s.backendFactory(execCtx, key.id, backendReq)
 	if err != nil {
@@ -965,20 +1121,6 @@ func (s *Service) executeSwarm(
 		}
 	}
 
-	// Track live token usage, USD cost, and enforce central budget caps.
-	tracker := &liveTokenTracker{
-		service:      s,
-		key:          key,
-		swarm:        proto.Clone(sw).(*v1alpha1.Swarm),
-		budgetTokens: req.GetBudgetTokens(),
-		budgetUSD:    req.GetBudgetUsd(),
-		cancelBudget: func(reason string) {
-			if budgetHit.CompareAndSwap(false, true) {
-				budgetMsg.Store(reason)
-				cancelExec()
-			}
-		},
-	}
 	trackedBackend := &trackingWorkerBackend{
 		inner:   rawBackend,
 		tracker: tracker,
@@ -1036,14 +1178,7 @@ func (s *Service) executeSwarm(
 	if req.StragglerGraceSeconds != nil {
 		stragglerGrace = time.Duration(req.GetStragglerGraceSeconds()) * time.Second
 	}
-	maxWall := time.Duration(req.GetTimeoutSeconds()) * time.Second
-	if maxWall <= 0 {
-		if wallBudget > 0 {
-			maxWall = wallBudget
-		} else {
-			maxWall = s.defaultTimeout
-		}
-	}
+	maxWall := resolveRequestMaxWall(req, s.defaultTimeout)
 
 	maxRetries := 1
 	if req.MaxRetries != nil {
@@ -1069,29 +1204,10 @@ func (s *Service) executeSwarm(
 		v := req.GetWithSpecAuditor()
 		withSAPtr = &v
 	}
-	var multiPkgCollabPtr *bool
-	if req.MultipkgCollab != nil {
-		v := req.GetMultipkgCollab()
-		multiPkgCollabPtr = &v
-	}
 	stopFirst := true
 	if req.StopOnFirstPass != nil {
 		stopFirst = req.GetStopOnFirstPass()
 	}
-
-	defaultAgent := strings.ToLower(strings.TrimSpace(req.GetAgent()))
-	if defaultAgent == "" {
-		defaultAgent = "agy"
-	}
-	coordAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentCoordinator())), defaultAgent)
-	workerAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentWorker())), defaultAgent)
-	integAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentIntegrator())), defaultAgent)
-	coordModel := firstNonEmpty(strings.TrimSpace(req.GetModelCoordinator()), strings.TrimSpace(req.GetModel()))
-	workerModel := firstNonEmpty(strings.TrimSpace(req.GetModelWorker()), strings.TrimSpace(req.GetModel()))
-	integratorModel := strings.TrimSpace(req.GetModelIntegrator())
-	auditorModel := strings.TrimSpace(req.GetModelAuditor())
-	builderModels := cleanStringList(req.GetBuilderModels(), false)
-	builderAgents := cleanStringList(req.GetBuilderAgents(), true)
 
 	var tempPtr *float64
 	if req.Temperature != nil {
@@ -1144,7 +1260,7 @@ func (s *Service) executeSwarm(
 		ModelWorker:          workerModel,
 		ModelIntegrator:      integratorModel,
 		ModelAuditor:         auditorModel,
-		EscalationModel:      strings.TrimSpace(req.GetEscalationModel()),
+		EscalationModel:      escalationModel,
 		BuilderModels:        builderModels,
 		Temperature:          tempPtr,
 		ThinkingBudget:       tbPtr,
@@ -1256,9 +1372,10 @@ func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, 
 		SwarmID:          swarmID,
 		Image:            image,
 		WorkspaceName:    strings.TrimSpace(req.GetWorkspaceName()),
-		Gateway:          strings.TrimSpace(req.GetGateway()),
+		Gateway:          firstNonEmpty(strings.TrimSpace(req.GetGateway()), s.opts.DefaultGateway),
 		Agent:            "fast",
 		SnapshotFidelity: fidelity,
+		TTLSeconds:       axbackend.ComputeSessionTTLSeconds(resolveRequestMaxWall(req, s.defaultTimeout)),
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1641,6 +1758,7 @@ func buildContinuationRequest(
 		child.ModelCoordinator = ""
 		child.ModelWorker = ""
 		child.ModelIntegrator = ""
+		child.BuilderModels = nil
 	}
 	if ma := strings.TrimSpace(contReq.GetModelAuditor()); ma != "" {
 		child.ModelAuditor = ma
@@ -2232,6 +2350,22 @@ func shellArgv(cmd string) []string {
 		return nil
 	}
 	return []string{"bash", "-c", cmd}
+}
+
+func resolveRequestMaxWall(req *v1alpha1.CreateSwarmRequest, fallback time.Duration) time.Duration {
+	if fallback <= 0 {
+		fallback = defaultSwarmTimeout
+	}
+	if req == nil {
+		return fallback
+	}
+	if ts := time.Duration(req.GetTimeoutSeconds()) * time.Second; ts > 0 {
+		return ts
+	}
+	if wb := time.Duration(req.GetWallBudgetSeconds()) * time.Second; wb > 0 {
+		return wb
+	}
+	return fallback
 }
 
 func firstNonEmpty(vals ...string) string {

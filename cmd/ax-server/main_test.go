@@ -51,6 +51,25 @@ func TestValidateRouterURL(t *testing.T) {
 	}
 }
 
+func TestValidateSwarmDefaultAgent(t *testing.T) {
+	for _, tt := range []struct {
+		agent   string
+		wantErr bool
+	}{
+		{agent: ""},
+		{agent: "fast"},
+		{agent: "FAST"},
+		{agent: "agy"},
+		{agent: "claude"},
+		{agent: "codex"},
+		{agent: "bogus", wantErr: true},
+	} {
+		if err := validateSwarmDefaultAgent(tt.agent); (err != nil) != tt.wantErr {
+			t.Errorf("validateSwarmDefaultAgent(%q) = %v, want error: %v", tt.agent, err, tt.wantErr)
+		}
+	}
+}
+
 func TestDescribeStore(t *testing.T) {
 	tests := []struct {
 		name string

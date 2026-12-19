@@ -334,3 +334,152 @@ func TestSwarmBoardDashboardOptionalAdminToken(t *testing.T) {
 		}
 	}
 }
+
+type batchedCountingDashboardProvider struct {
+	stubDashboardProvider
+	getBoardCalls   int
+	countBoardCalls int
+	lastCountIDs    []string
+}
+
+func (p *batchedCountingDashboardProvider) GetSwarmBoard(ctx context.Context, atespace, swarmID string, sinceSeq int64) ([]board.Entry, []board.Claim, error) {
+	p.getBoardCalls++
+	return p.stubDashboardProvider.GetSwarmBoard(ctx, atespace, swarmID, sinceSeq)
+}
+
+func (p *batchedCountingDashboardProvider) CountSwarmBoards(_ context.Context, _ string, swarmIDs []string) (map[string]DashboardBoardCounts, error) {
+	p.countBoardCalls++
+	p.lastCountIDs = append([]string(nil), swarmIDs...)
+	out := make(map[string]DashboardBoardCounts, len(swarmIDs))
+	for _, id := range swarmIDs {
+		entries := p.boards[id]
+		oracles := 0
+		for _, e := range entries {
+			if isOracleBoardEntry(e) {
+				oracles++
+			}
+		}
+		out[id] = DashboardBoardCounts{
+			EntryCount:       len(entries),
+			OracleInjections: oracles,
+			ActiveClaimCount: len(p.claims[id]),
+		}
+	}
+	return out, nil
+}
+
+func TestSwarmBoardDashboardBatchedCountsAndNoDoubleCountOracles(t *testing.T) {
+	provider := &batchedCountingDashboardProvider{
+		stubDashboardProvider: stubDashboardProvider{
+			swarms: []DashboardSwarmSummary{
+				{ID: "sw-1", State: "succeeded", Strategy: "tournament", Workers: 2},
+				{ID: "sw-2", State: "failed", Strategy: "tournament", Workers: 3},
+				{ID: "sw-3", State: "running", Strategy: "collab", Workers: 2},
+			},
+			boards: map[string][]board.Entry{
+				"sw-1": {
+					// Real oracle artifact + accompanying KindFinding announcement must count as 1, NOT 2!
+					{
+						Seq:      1,
+						Kind:     board.KindArtifact,
+						From:     "w-test-spec",
+						Body:     "package p\nfunc TestSpec(t *testing.T) {}",
+						Metadata: map[string]string{"oracle_file": "swarm_contract_spec_test.go"},
+					},
+					{
+						Seq:  2,
+						Kind: board.KindFinding,
+						From: "orchestrator",
+						Body: "live oracle published swarm_contract_spec_test.go (w-test-spec): asserting=4/4",
+					},
+				},
+				"sw-2": {
+					{
+						Seq:  1,
+						Kind: board.KindFinding,
+						From: "orchestrator",
+						Body: "live oracle disabled",
+					},
+				},
+			},
+			claims: map[string][]board.Claim{
+				"sw-3": {{Path: "a.go", Owner: "w1", ExpiresAt: time.Now().Add(time.Minute)}},
+			},
+		},
+	}
+
+	router := NewSwarmBoardRouter(SwarmBoardRouterOptions{DashboardProvider: provider})
+	defer router.Close()
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/v1/ui/swarms")
+	if err != nil {
+		t.Fatalf("GET /v1/ui/swarms: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", resp.StatusCode, string(raw))
+	}
+
+	if provider.countBoardCalls != 1 {
+		t.Fatalf("CountSwarmBoards calls = %d, want 1 batched call", provider.countBoardCalls)
+	}
+	if provider.getBoardCalls != 0 {
+		t.Fatalf("GetSwarmBoard calls = %d, want 0 (no N+1 full-body reads)", provider.getBoardCalls)
+	}
+	if len(provider.lastCountIDs) != 3 {
+		t.Fatalf("batched IDs = %v, want 3 swarm IDs", provider.lastCountIDs)
+	}
+
+	var summary DashboardSummaryResponse
+	if err := json.Unmarshal(raw, &summary); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if summary.TotalOracleInjections != 1 {
+		t.Fatalf("TotalOracleInjections = %d, want 1 (must not double-count KindFinding log entry)", summary.TotalOracleInjections)
+	}
+	byID := make(map[string]DashboardSwarmSummary)
+	for _, s := range summary.Swarms {
+		byID[s.ID] = s
+	}
+	if byID["sw-1"].BoardEntryCount != 2 || byID["sw-1"].OracleInjections != 1 {
+		t.Fatalf("sw-1 counts = %+v, want entries=2 oracles=1", byID["sw-1"])
+	}
+	if byID["sw-2"].BoardEntryCount != 1 || byID["sw-2"].OracleInjections != 0 {
+		t.Fatalf("sw-2 counts = %+v, want entries=1 oracles=0", byID["sw-2"])
+	}
+	if byID["sw-3"].ActiveClaimCount != 1 {
+		t.Fatalf("sw-3 active claims = %d, want 1", byID["sw-3"].ActiveClaimCount)
+	}
+
+	// Verify /v1/ui/swarms/sw-1/board also reports OracleInjections=1 (not 2).
+	bResp, err := http.Get(srv.URL + "/v1/ui/swarms/sw-1/board")
+	if err != nil {
+		t.Fatalf("GET board: %v", err)
+	}
+	bRaw, _ := io.ReadAll(bResp.Body)
+	bResp.Body.Close()
+	var bData DashboardBoardResponse
+	if err := json.Unmarshal(bRaw, &bData); err != nil {
+		t.Fatalf("unmarshal board: %v", err)
+	}
+	if bData.EntryCount != 2 || bData.OracleInjections != 1 {
+		t.Fatalf("board response = %+v, want EntryCount=2 OracleInjections=1", bData)
+	}
+
+	// Verify dashboard HTML includes DOM fingerprint, details state preservation, and terminal poll skip.
+	uiResp, err := http.Get(srv.URL + "/ui")
+	if err != nil {
+		t.Fatalf("GET /ui: %v", err)
+	}
+	uiRaw, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	uiHTML := string(uiRaw)
+	for _, want := range []string{"detailFingerprint", "isTerminalState", "data-entry-key", "lastLoadedBoardTerminal"} {
+		if !strings.Contains(uiHTML, want) {
+			t.Fatalf("dashboard.html missing %q", want)
+		}
+	}
+}

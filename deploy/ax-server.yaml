@@ -104,9 +104,25 @@ spec:
               value: "${AX_RUNNER_VOLUME_IMAGE}"
             - name: AX_UNIHARNESS_IMAGE
               value: "${AX_UNIHARNESS_IMAGE}"
+            - name: AX_FAST_AGENT_IMAGE
+              value: "${AX_FAST_AGENT_IMAGE}"
+            - name: AX_SWARM_BOARD_PUBLIC_URL
+              value: "http://ax-swarm-board.$(POD_NAMESPACE).svc.cluster.local:8090"
+            - name: AX_SWARM_DEFAULT_AGENT
+              value: "${AX_SWARM_DEFAULT_AGENT}"
+            - name: AX_SWARM_DEFAULT_MODEL
+              value: "${AX_SWARM_DEFAULT_MODEL}"
+            - name: AX_SWARM_DEFAULT_AUDITOR_MODEL
+              value: "${AX_SWARM_DEFAULT_AUDITOR_MODEL}"
+            - name: AX_SWARM_DEFAULT_ESCALATION_MODEL
+              value: "${AX_SWARM_DEFAULT_ESCALATION_MODEL}"
+            - name: AX_SWARM_DEFAULT_GATEWAY
+              value: "${AX_SWARM_DEFAULT_GATEWAY}"
           ports:
             - containerPort: 8080
               name: http
+            - containerPort: 8090
+              name: swarm-board
             - containerPort: 9090
               name: metrics
           resources:
@@ -194,10 +210,28 @@ spec:
   selector:
     app.kubernetes.io/name: ax-server
 ---
-# ax-server does not authenticate its callers yet, so code running in a task
-# must not reach it: that rules out the worker pods, which run the sandboxes,
-# and the egress gateway, which connects on their behalf. Other pods may
-# connect, and kubectl port-forward is not affected.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ax-swarm-board
+  namespace: ax-system
+  labels:
+    app.kubernetes.io/name: ax-swarm-board
+    app.kubernetes.io/part-of: ax
+spec:
+  ports:
+    - port: 8090
+      targetPort: 8090
+      protocol: TCP
+      name: swarm-board
+  selector:
+    app.kubernetes.io/name: ax-server
+---
+# ax-server does not authenticate its :8080 gRPC callers yet, so code running
+# in a task must not reach :8080: that rules out worker pods and the egress
+# gateway on :8080/:9090. The egress gateway is permitted ONLY on TCP 8090 for
+# the token-isolated multi-swarm coordination board (ax-swarm-board). Other
+# pods may connect, and kubectl port-forward is not affected.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -219,3 +253,13 @@ spec:
               - key: app
                 operator: NotIn
                 values: ["atenet-egress"]
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
+      ports:
+        - protocol: TCP
+          port: 8090

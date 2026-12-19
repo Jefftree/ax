@@ -1640,6 +1640,9 @@ func TestRateLimit429And503SeparateRetryBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if DefaultModel != "gemini-3-flash-preview" || c.ActiveModel() != "gemini-3-flash-preview" {
+			t.Fatalf("DefaultModel=%q ActiveModel=%q, want gemini-3-flash-preview", DefaultModel, c.ActiveModel())
+		}
 		if c.cfg.MaxRateLimitRetries != 5 || c.cfg.RateLimitBaseDelay != 2*time.Second || c.maxTimeoutRetries != 1 {
 			t.Fatalf("unexpected retry defaults: maxRL=%d rlBase=%s maxTO=%d", c.cfg.MaxRateLimitRetries, c.cfg.RateLimitBaseDelay, c.maxTimeoutRetries)
 		}

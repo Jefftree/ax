@@ -555,7 +555,7 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 				[]byte("package div\n\nfunc X() int { return 3 }\n"), 0o644)
 		case "w-test-spec":
 			return WorkerResult{Summary: "spec tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"),
-				[]byte("package div\n\nimport \"testing\"\n\nfunc TestSpecX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+				[]byte("package div\n\nimport \"testing\"\n\nfunc TestSpecX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\nfunc TestSpecY(t *testing.T) { if X()+1 != 2 { t.Fatal(\"bad\") } }\n"), 0o644)
 		case "w-test-chaos":
 			return WorkerResult{Summary: "chaos tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"),
 				[]byte("package div\n\nimport \"testing\"\n\nfunc TestChaosX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
