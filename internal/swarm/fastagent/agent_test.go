@@ -452,3 +452,37 @@ func TestParallelExecutionActuallyConcurrent(t *testing.T) {
 		t.Errorf("parallel commands took %s, expected <380ms (sequential would be >=450ms)", elapsed)
 	}
 }
+
+func TestEnsureGoTestTimeout(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"go test ./...", "go test -timeout 15s ./..."},
+		{"go test -race ./...", "go test -timeout 15s -race ./..."},
+		{"GOTOOLCHAIN=local go test -v ./...", "GOTOOLCHAIN=local go test -timeout 15s -v ./..."},
+		{"go test -timeout 30s ./...", "go test -timeout 30s ./..."},
+		{"echo ok && go test ./...", "echo ok && go test -timeout 15s ./..."},
+		{"go build ./...", "go build ./..."},
+	}
+	for _, tc := range cases {
+		if got := ensureGoTestTimeout(tc.in); got != tc.want {
+			t.Errorf("ensureGoTestTimeout(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestExecShellKillsProcessGroup(t *testing.T) {
+	tb, err := newToolbox(t.TempDir(), 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	code, _, timedOut := tb.execShell(context.Background(), "sh -c 'sleep 30' & wait", 200*time.Millisecond)
+	elapsed := time.Since(start)
+	if !timedOut || code != 124 {
+		t.Fatalf("got code=%d timedOut=%v, want 124/true", code, timedOut)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("execShell took %s; grandchild likely kept pipe open", elapsed)
+	}
+}

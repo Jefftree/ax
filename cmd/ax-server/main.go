@@ -79,6 +79,7 @@ func main() {
 		routerURL               string
 		runnerVolumeImage       string
 		uniharnessImage         string
+		fastAgentImage          string
 		idleSuspendGrace        time.Duration
 		uniharnessAllowBypass   bool
 		uniharnessAllowExec     bool
@@ -97,6 +98,7 @@ func main() {
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
+	flag.StringVar(&fastAgentImage, "fast-agent-image", "", "Optional digest-pinned slim worker image for AgentService sessions with agent=fast (defaults to --uniharness-image; env: AX_FAST_AGENT_IMAGE)")
 	flag.DurationVar(&idleSuspendGrace, "idle-suspend-grace", 60*time.Second, "Grace period before suspending an idle AgentService session task (0 = immediate, negative = disabled)")
 	flag.BoolVar(&uniharnessAllowBypass, "uniharness-allow-bypass", true, "Pass -allow-bypass when launching uniharness inside session tasks")
 	flag.BoolVar(&uniharnessAllowExec, "uniharness-allow-exec", true, "Allow ExecSession RPC on debug-enabled AgentService sessions")
@@ -118,6 +120,9 @@ func main() {
 	if envImage := os.Getenv("AX_UNIHARNESS_IMAGE"); envImage != "" {
 		uniharnessImage = envImage
 	}
+	if envImage := os.Getenv("AX_FAST_AGENT_IMAGE"); envImage != "" {
+		fastAgentImage = envImage
+	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
@@ -129,6 +134,12 @@ func main() {
 	if uniharnessImage != "" {
 		if err := validateRunnerVolumeImage(uniharnessImage); err != nil {
 			slog.Error("invalid uniharness image", "error", err)
+			os.Exit(1)
+		}
+	}
+	if fastAgentImage != "" {
+		if err := validateRunnerVolumeImage(fastAgentImage); err != nil {
+			slog.Error("invalid fast agent image", "error", err)
 			os.Exit(1)
 		}
 	}
@@ -209,6 +220,7 @@ func main() {
 	agents := defaultagent.NewUniharnessServer(backend, srv, defaultagent.UniharnessOptions{
 		Locker:                  backend,
 		Image:                   uniharnessImage,
+		FastImage:               fastAgentImage,
 		RouterURL:               routerURL,
 		RouterTLS:               controller.RouterTLSConfig(),
 		IdleSuspendGrace:        idleSuspendGrace,

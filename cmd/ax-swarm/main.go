@@ -187,6 +187,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	modelCoordinator := fs.String("model-coordinator", "", "optional model override for coordinator turns")
 	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
 	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
+	thinkingBudget := fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
 	image := fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image for creating cached workspaces (ax backend)")
 	workspaceName := fs.String("workspace", "", "optional pre-created AX Workspace name (ax backend)")
 	useFork := fs.Bool("fork", true, "spawn workers via ForkSession from a shared base session (ax backend)")
@@ -228,6 +229,11 @@ func runSwarm(ctx context.Context, args []string) error {
 		t := *temp
 		tempPtr = &t
 	}
+	var thinkingBudgetPtr *int
+	if *thinkingBudget != -2 {
+		b := *thinkingBudget
+		thinkingBudgetPtr = &b
+	}
 	coordModel := *modelCoordinator
 	if coordModel == "" {
 		coordModel = *modelName
@@ -266,6 +272,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			ModelCoordinator: coordModel,
 			ModelWorker:      workerModel,
 			Temperature:      tempPtr,
+			ThinkingBudget:   thinkingBudgetPtr,
 			Image:            *image,
 			WorkspaceName:    *workspaceName,
 			UseFork:          *useFork && effectiveMode != "single",
@@ -316,14 +323,15 @@ func runSwarm(ctx context.Context, args []string) error {
 			}
 			var wres orchestrator.WorkerResult
 			wres, werr = backend.RunWorker(runCtx, orchestrator.WorkerTask{
-				WorkerID:    "single-1",
-				Role:        "single",
-				Prompt:      prompt,
-				WorkDir:     absDir,
-				Attempt:     attempt,
-				Feedback:    feedback,
-				Model:       workerModel,
-				Temperature: tempPtr,
+				WorkerID:       "single-1",
+				Role:           "single",
+				Prompt:         prompt,
+				WorkDir:        absDir,
+				Attempt:        attempt,
+				Feedback:       feedback,
+				Model:          workerModel,
+				Temperature:    tempPtr,
+				ThinkingBudget: thinkingBudgetPtr,
 			})
 			totalTokens += wres.Tokens
 			promptTokens += wres.PromptTokens
@@ -400,6 +408,7 @@ func runSwarm(ctx context.Context, args []string) error {
 		ModelCoordinator: coordModel,
 		ModelWorker:      workerModel,
 		Temperature:      tempPtr,
+		ThinkingBudget:   thinkingBudgetPtr,
 		Backend:          backend,
 	})
 	if err != nil {
@@ -438,6 +447,7 @@ func emitRunJSON(resp runJSON) {
 	// Emit Tier 2 runner's expected final JSON line: {"tokens": N, "error": "..."}.
 	raw, _ := json.Marshal(resp)
 	fmt.Println(string(raw))
+	_ = os.Stdout.Sync()
 }
 
 func applyPatch(ctx context.Context, dir, patch string) error {

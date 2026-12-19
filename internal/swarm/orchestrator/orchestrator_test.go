@@ -495,3 +495,46 @@ func TestContractFirstDecompositionAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestCollabSurfacesErrorOnZeroMerged(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/demo\n\ngo 1.22\n",
+		"a.go":   "package demo\n",
+	})
+	noContract := false
+	orch, err := New(Config{
+		RepoDir:       repo,
+		Prompt:        "do work",
+		Strategy:      StrategyCollab,
+		Workers:       1,
+		MaxRetries:    0,
+		ContractFirst: &noContract,
+		Backend: funcBackend{fn: func(_ context.Context, _ WorkerTask) (WorkerResult, error) {
+			return WorkerResult{}, errors.New("boom: sync failed")
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if res.Success || res.Merged != 0 {
+		t.Fatalf("unexpected success: %+v", res)
+	}
+	if !strings.Contains(res.Error, "boom: sync failed") {
+		t.Fatalf("expected non-empty worker error, got %q", res.Error)
+	}
+}
+
+func TestFormatStarterFilesInlinesSmallRepo(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package demo\nfunc A() {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "PROMPT.md"), []byte("secret prompt"), 0o644)
+	out := FormatStarterFiles(dir)
+	if !strings.Contains(out, "func A() {}") || !strings.Contains(out, "module demo") {
+		t.Fatalf("expected inlined contents:\n%s", out)
+	}
+	if strings.Contains(out, "secret prompt") {
+		t.Fatalf("PROMPT.md content should not be double-inlined:\n%s", out)
+	}
+}

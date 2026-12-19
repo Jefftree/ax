@@ -70,6 +70,7 @@ type Config struct {
 	ModelCoordinator   string
 	ModelWorker        string
 	Temperature        *float64
+	ThinkingBudget     *int
 	FastAgentBin       string
 	FastPreflight      string
 	Image              string
@@ -83,8 +84,9 @@ type Config struct {
 }
 
 type workerSession struct {
-	id      string
-	lastSeq int64
+	id               string
+	lastSeq          int64
+	workspaceHasBase bool
 }
 
 // AXBackend executes swarm workers as remote AX AgentService sessions.
@@ -93,6 +95,7 @@ type AXBackend struct {
 	runID string
 
 	mu           sync.Mutex
+	origWSName   string                    // workspace rooted at OrigBaseSHA (reused across waves)
 	wsCache      map[string]string         // content hash -> workspace name
 	baseSessions map[string]string         // workspace name -> warm base session ID
 	sessions     map[string]*workerSession // workerID -> active session state
@@ -151,18 +154,24 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 	if task.WorkerID == "" {
 		return orchestrator.WorkerResult{}, errors.New("axbackend: worker ID is required")
 	}
-	wsName, err := b.ensureWorkspace(ctx, task.WorkDir)
+	wsName, wsHasBase, err := b.resolveWorkspace(ctx, task)
 	if err != nil {
 		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring workspace for %s: %w", task.WorkerID, err)
 	}
 
-	ws, err := b.ensureWorkerSession(ctx, task.WorkerID, wsName)
+	ws, err := b.ensureWorkerSession(ctx, task.WorkerID, wsName, wsHasBase)
 	if err != nil {
 		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
 	}
 
-	if task.Attempt > 0 || task.BasePatch != "" {
-		if err := b.syncBasePatch(ctx, ws.id, task.BasePatch); err != nil {
+	needsSync := task.Attempt > 0 || (task.BasePatch != "" && !ws.workspaceHasBase)
+	if needsSync {
+		patchToApply := task.BasePatch
+		if ws.workspaceHasBase {
+			// Workspace root already contains the initial BasePatch; only reset on retry.
+			patchToApply = ""
+		}
+		if err := b.syncBasePatch(ctx, ws.id, patchToApply); err != nil {
 			return orchestrator.WorkerResult{}, fmt.Errorf("syncing base patch for %s: %w", task.WorkerID, err)
 		}
 	}
@@ -257,6 +266,35 @@ func (b *AXBackend) Close(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (b *AXBackend) resolveWorkspace(ctx context.Context, task orchestrator.WorkerTask) (wsName string, hasBase bool, err error) {
+	if b.cfg.WorkspaceName != "" {
+		return b.cfg.WorkspaceName, false, nil
+	}
+	if task.BasePatch != "" {
+		b.mu.Lock()
+		orig := b.origWSName
+		b.mu.Unlock()
+		if orig != "" {
+			return orig, false, nil
+		}
+	}
+	wsName, err = b.ensureWorkspace(ctx, task.WorkDir)
+	if err != nil {
+		return "", false, err
+	}
+	if task.BasePatch == "" {
+		b.mu.Lock()
+		if b.origWSName == "" {
+			b.origWSName = wsName
+		}
+		b.mu.Unlock()
+		return wsName, false, nil
+	}
+	// No prior OrigBaseSHA workspace was cached; wsName was created directly from
+	// task.WorkDir which already includes task.BasePatch.
+	return wsName, true, nil
 }
 
 func (b *AXBackend) ensureWorkspace(ctx context.Context, workDir string) (string, error) {
@@ -361,7 +399,7 @@ func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName string) (strin
 	return sess.GetId(), nil
 }
 
-func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName string) (*workerSession, error) {
+func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName string, wsHasBase bool) (*workerSession, error) {
 	b.mu.Lock()
 	if ws, ok := b.sessions[workerID]; ok {
 		b.mu.Unlock()
@@ -395,7 +433,7 @@ func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName st
 		return nil, err
 	}
 
-	ws := &workerSession{id: sess.GetId(), lastSeq: sess.GetLastSeq()}
+	ws := &workerSession{id: sess.GetId(), lastSeq: sess.GetLastSeq(), workspaceHasBase: wsHasBase}
 	b.mu.Lock()
 	b.sessions[workerID] = ws
 	b.mu.Unlock()
@@ -441,6 +479,23 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	}
 	if temp != nil {
 		args = append(args, "--temp", strconv.FormatFloat(*temp, 'f', -1, 64))
+	}
+	tb := task.ThinkingBudget
+	if tb == nil {
+		tb = b.cfg.ThinkingBudget
+	}
+	if tb != nil {
+		args = append(args, "--thinking-budget", strconv.Itoa(*tb))
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline) - 15*time.Second
+		if rem < 5*time.Second {
+			rem = 5 * time.Second
+		}
+		if rem > 10*time.Minute {
+			rem = 10 * time.Minute
+		}
+		args = append(args, "--timeout", rem.Truncate(time.Second).String())
 	}
 	if b.cfg.FastPreflight != "" && task.Role != "coordinator" {
 		args = append(args, "--preflight", b.cfg.FastPreflight)
@@ -502,11 +557,6 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
 	idle := b.cfg.IdleGraceSeconds
 	sessionAgent := b.cfg.Agent
-	if b.isFastAgent() {
-		// ax-server only accepts agy/claude/codex; agy provisions GEMINI_API_KEY
-		// for gemini-gw while RunWorker bypasses ACP via ExecSession.
-		sessionAgent = "agy"
-	}
 	req := &v1alpha1.CreateSessionRequest{
 		Atespace:           b.cfg.Atespace,
 		Agent:              sessionAgent,
