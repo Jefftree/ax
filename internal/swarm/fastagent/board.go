@@ -23,6 +23,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -36,14 +38,26 @@ const (
 	maxBoardRespBytes           = 1 << 20
 	defaultBoardClaimTTLSeconds = 300
 	liveBoardFooterHeader       = "[LIVE SWARM BOARD UPDATES]"
+	oracleFileMetaKey           = "oracle_file"
+	oracleSHA256MetaKey         = "oracle_sha256"
 )
 
+var validOracleFilenameRe = regexp.MustCompile(`^swarm_contract_(?:[A-Za-z0-9_-]+_)?test\.go$`)
+
 type boardEntry struct {
-	Seq  int64  `json:"seq"`
-	Kind string `json:"kind"`
-	From string `json:"from"`
-	To   string `json:"to,omitempty"`
-	Body string `json:"body"`
+	Seq      int64             `json:"seq"`
+	Kind     string            `json:"kind"`
+	From     string            `json:"from"`
+	To       string            `json:"to,omitempty"`
+	Body     string            `json:"body"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+type liveOracleArtifact struct {
+	Seq      int64
+	Filename string
+	SHA256   string
+	Content  string
 }
 
 type boardClient struct {
@@ -117,7 +131,7 @@ func (c *boardClient) claimFiles(ctx context.Context, paths []string) ([]map[str
 	return out, false, nil
 }
 
-func (c *boardClient) fetchUpdates(ctx context.Context, sinceSeq int64) ([]boardEntry, int64, error) {
+func (c *boardClient) fetchUpdates(ctx context.Context, sinceSeq int64) ([]boardEntry, []liveOracleArtifact, int64, error) {
 	q := url.Values{}
 	q.Set("since_seq", strconv.FormatInt(sinceSeq, 10))
 	q.Set("exclude_from", c.workerID)
@@ -126,11 +140,12 @@ func (c *boardClient) fetchUpdates(ctx context.Context, sinceSeq int64) ([]board
 
 	var raw []boardEntry
 	if _, err := c.doJSON(ctx, http.MethodGet, "/v1/board/entries?"+q.Encode(), nil, &raw); err != nil {
-		return nil, sinceSeq, err
+		return nil, nil, sinceSeq, err
 	}
 
 	nextSeq := sinceSeq
 	filtered := make([]boardEntry, 0, len(raw))
+	var oracles []liveOracleArtifact
 	self := normalizeBoardTarget(c.workerID)
 	for _, e := range raw {
 		if e.Seq > nextSeq {
@@ -139,15 +154,74 @@ func (c *boardClient) fetchUpdates(ctx context.Context, sinceSeq int64) ([]board
 		if self != "" && normalizeBoardTarget(e.From) == self {
 			continue
 		}
-		if e.Kind != "finding" && e.Kind != "message" {
+		if !boardMatchesTarget(e.To, self) {
 			continue
 		}
-		if !boardMatchesTarget(e.To, self) {
+		if e.Kind == "artifact" {
+			if oa, ok := parseOracleArtifact(e); ok {
+				oracles = append(oracles, oa)
+			}
+			continue
+		}
+		if e.Kind != "finding" && e.Kind != "message" {
 			continue
 		}
 		filtered = append(filtered, e)
 	}
-	return filtered, nextSeq, nil
+	return filtered, oracles, nextSeq, nil
+}
+
+func isSafeOracleFilename(name string) bool {
+	if name == "" || name != strings.TrimSpace(name) {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	if filepath.Base(name) != name {
+		return false
+	}
+	return validOracleFilenameRe.MatchString(name)
+}
+
+func parseOracleArtifact(e boardEntry) (liveOracleArtifact, bool) {
+	if e.Kind != "artifact" || len(e.Metadata) == 0 {
+		return liveOracleArtifact{}, false
+	}
+	filename := e.Metadata[oracleFileMetaKey]
+	if !isSafeOracleFilename(filename) {
+		return liveOracleArtifact{}, false
+	}
+	if strings.TrimSpace(e.Body) == "" {
+		return liveOracleArtifact{}, false
+	}
+	wantSHA := strings.TrimSpace(e.Metadata[oracleSHA256MetaKey])
+	gotSHA := sha256Hex([]byte(e.Body))
+	if wantSHA != "" && !strings.EqualFold(wantSHA, gotSHA) {
+		return liveOracleArtifact{}, false
+	}
+	return liveOracleArtifact{
+		Seq:      e.Seq,
+		Filename: filename,
+		SHA256:   gotSHA,
+		Content:  e.Body,
+	}, true
+}
+
+func formatLiveOracleBanner(filename string) string {
+	return fmt.Sprintf("[LIVE ORACLE INJECTED: %s (read-only) written to /workspace. Run \"go test -race -timeout 15s ./...\" against it and fix all failures before calling done.]", filename)
+}
+
+func formatBoardFooterWithOracles(entries []boardEntry, oracleBanners []string) string {
+	updates := formatBoardUpdates(entries)
+	if len(oracleBanners) == 0 {
+		return updates
+	}
+	bannerBlock := strings.Join(oracleBanners, "\n")
+	if updates == "" {
+		return bannerBlock
+	}
+	return updates + "\n" + bannerBlock
 }
 
 func (c *boardClient) doJSON(ctx context.Context, method, path string, in, out any) (int, error) {

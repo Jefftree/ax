@@ -971,6 +971,11 @@ func (s *Service) executeSwarm(
 		v := req.GetWithDualTestOracle()
 		withDualOracle = &v
 	}
+	var withLiveOracleStream *bool
+	if req.WithLiveOracleStream != nil {
+		v := req.GetWithLiveOracleStream()
+		withLiveOracleStream = &v
+	}
 	withSA := true
 	if req.WithSpecAuditor != nil {
 		withSA = req.GetWithSpecAuditor()
@@ -1011,49 +1016,50 @@ func (s *Service) executeSwarm(
 	}
 
 	orch, err := orchestrator.New(orchestrator.Config{
-		RepoDir:             repoDir,
-		Prompt:              req.GetPrompt(),
-		Strategy:            orchestrator.Strategy(req.GetMode()),
-		PreferTournament:    req.GetPreferTournament(),
-		Workers:             int(req.GetWorkers()),
-		MaxRetries:          maxRetries,
-		FastCheck:           shellArgv(req.GetFastCheck()),
-		VerifyCmd:           shellArgv(verifyCmd),
-		VerifyTimeout:       2 * time.Minute,
-		VerifyRunner:        verifyRunner,
-		MaxTokens:           req.GetBudgetTokens(),
-		MaxCostUSD:          req.GetBudgetUsd(),
-		MaxWallClock:        maxWall,
-		WallBudget:          wallBudget,
-		StragglerGrace:      stragglerGrace,
-		WithTestWriter:      &withTW,
-		WithDualTestOracle:  withDualOracle,
-		WithSpecAuditor:     &withSA,
-		StopOnFirstPass:     &stopFirst,
-		Rounds:              int(req.GetRounds()),
-		AutoSingleThreshold: int(req.GetAutoSingleThreshold()),
-		MaxTurns:            int(req.GetMaxTurns()),
-		AgentCoordinator:    coordAgent,
-		AgentWorker:         workerAgent,
-		AgentIntegrator:     integAgent,
-		EscalationAgent:     strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())),
-		BuilderAgents:       builderAgents,
-		ModelCoordinator:    coordModel,
-		ModelWorker:         workerModel,
-		ModelIntegrator:     integratorModel,
-		ModelAuditor:        auditorModel,
-		EscalationModel:     strings.TrimSpace(req.GetEscalationModel()),
-		BuilderModels:       builderModels,
-		Temperature:         tempPtr,
-		ThinkingBudget:      tbPtr,
-		ThinkingLevel:       strings.TrimSpace(req.GetThinkingLevel()),
-		ThinkingLevelWorker: strings.TrimSpace(req.GetThinkingLevelWorker()),
-		Board:               mirroredBoard,
-		SwarmID:             key.id,
-		BoardRouter:         s.opts.BoardRouter,
-		RetainBoard:         true,
-		LiveBoardURL:        liveBoardURL,
-		Backend:             trackedBackend,
+		RepoDir:              repoDir,
+		Prompt:               req.GetPrompt(),
+		Strategy:             orchestrator.Strategy(req.GetMode()),
+		PreferTournament:     req.GetPreferTournament(),
+		Workers:              int(req.GetWorkers()),
+		MaxRetries:           maxRetries,
+		FastCheck:            shellArgv(req.GetFastCheck()),
+		VerifyCmd:            shellArgv(verifyCmd),
+		VerifyTimeout:        2 * time.Minute,
+		VerifyRunner:         verifyRunner,
+		MaxTokens:            req.GetBudgetTokens(),
+		MaxCostUSD:           req.GetBudgetUsd(),
+		MaxWallClock:         maxWall,
+		WallBudget:           wallBudget,
+		StragglerGrace:       stragglerGrace,
+		WithTestWriter:       &withTW,
+		WithDualTestOracle:   withDualOracle,
+		WithLiveOracleStream: withLiveOracleStream,
+		WithSpecAuditor:      &withSA,
+		StopOnFirstPass:      &stopFirst,
+		Rounds:               int(req.GetRounds()),
+		AutoSingleThreshold:  int(req.GetAutoSingleThreshold()),
+		MaxTurns:             int(req.GetMaxTurns()),
+		AgentCoordinator:     coordAgent,
+		AgentWorker:          workerAgent,
+		AgentIntegrator:      integAgent,
+		EscalationAgent:      strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())),
+		BuilderAgents:        builderAgents,
+		ModelCoordinator:     coordModel,
+		ModelWorker:          workerModel,
+		ModelIntegrator:      integratorModel,
+		ModelAuditor:         auditorModel,
+		EscalationModel:      strings.TrimSpace(req.GetEscalationModel()),
+		BuilderModels:        builderModels,
+		Temperature:          tempPtr,
+		ThinkingBudget:       tbPtr,
+		ThinkingLevel:        strings.TrimSpace(req.GetThinkingLevel()),
+		ThinkingLevelWorker:  strings.TrimSpace(req.GetThinkingLevelWorker()),
+		Board:                mirroredBoard,
+		SwarmID:              key.id,
+		BoardRouter:          s.opts.BoardRouter,
+		RetainBoard:          true,
+		LiveBoardURL:         liveBoardURL,
+		Backend:              trackedBackend,
 	})
 	if err != nil {
 		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init orchestrator: %v", err))
@@ -1389,10 +1395,20 @@ func (m *eventMirrorBoard) Post(ctx context.Context, entry board.Entry) (board.E
 	if err != nil {
 		return saved, err
 	}
+	msg := saved.Body
+	if saved.Kind == board.KindArtifact && saved.Metadata != nil {
+		if oracleFile := strings.TrimSpace(saved.Metadata["oracle_file"]); oracleFile != "" {
+			if sha := shortSHA(strings.TrimSpace(saved.Metadata["oracle_sha256"])); sha != "" {
+				msg = fmt.Sprintf("published live oracle %s (%d bytes, sha256=%s)", oracleFile, len(saved.Body), sha)
+			} else {
+				msg = fmt.Sprintf("published live oracle %s (%d bytes)", oracleFile, len(saved.Body))
+			}
+		}
+	}
 	_, _ = m.service.publishEvent(context.WithoutCancel(ctx), m.key.atespace, m.key.id, &v1alpha1.SwarmEvent{
 		Kind:       string(saved.Kind),
 		WorkerId:   saved.From,
-		Message:    saved.Body,
+		Message:    msg,
 		State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
 		TokensUsed: m.tracker.currentTotal(),
 	})

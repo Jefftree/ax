@@ -17,6 +17,8 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -40,8 +42,12 @@ const (
 	minTournamentSynthR3Remaining = 90 * time.Second
 	tournamentEvalCmdTimeout      = 60 * time.Second
 	tournamentVetCmdTimeout       = 20 * time.Second
+	minEarlyPassOracleTests       = 6
+	liveOracleFileMetaKey         = "oracle_file"
+	liveOracleSHA256MetaKey       = "oracle_sha256"
 
 	tournamentIncrementalWriteRule = "Write 1-2 files per tool call (starting with core types and data structures, then remaining modules) and run go build incrementally. NEVER attempt to write the entire 6-file package in a single Turn-1 response."
+	liveOracleBuilderPromptHint    = "Live oracle streaming is active: independent contract tests (swarm_contract_*_test.go) may be hot-injected read-only into /workspace mid-run; as soon as a [LIVE ORACLE INJECTED] banner appears, run `go test -race -timeout 15s ./...`, fix every failing test in your implementation files (never edit injected oracle files), and call done once all tests pass."
 )
 
 var (
@@ -568,17 +574,46 @@ func (o *Orchestrator) runTournament(
 	}
 	twFiles := make([]contractTestFile, len(twJobs))
 	twErrs := make([]string, len(twJobs))
+	liveOracleStream := o.useLiveOracleStream(StrategyTournament) && len(twJobs) > 0
 
 	buildersCtx, cancelBuilders := context.WithCancel(phase1Ctx)
 	defer cancelBuilders()
 	quorum := newStragglerQuorum(o.cfg.StragglerGrace, len(specs), len(twJobs), cancelBuilders)
 	defer quorum.stop()
 
+	evalBaseCtx := ctx
+	if evalBaseCtx.Err() != nil {
+		evalBaseCtx = context.WithoutCancel(ctx)
+	}
+	earlyEvalCtx, cancelEarlyEval := context.WithCancel(evalBaseCtx)
+	defer cancelEarlyEval()
+
+	type earlyEvalResult struct {
+		done   bool
+		valid  bool
+		slot   tournamentEvalSlot
+		errMsg string
+	}
+	var (
+		twWG                sync.WaitGroup
+		oracleReady         = make(chan struct{})
+		phase1ContractTests []contractTestFile
+		earlyEvalWG         sync.WaitGroup
+		earlySlots          = make([]earlyEvalResult, len(specs))
+		earlyWin            atomic.Int32
+	)
+	earlyWin.Store(-1)
+	cancelledByOrchestrator := func() bool {
+		return (quorum.wasTriggered() || earlyWin.Load() >= 0) && phase1Ctx.Err() == nil
+	}
+
 	// Launch independent adversarial test writer(s) in parallel at t=0 (zero added wall time).
 	for i, job := range twJobs {
 		wg.Add(1)
+		twWG.Add(1)
 		go func(idx int, j testWriterJob) {
 			defer wg.Done()
+			defer twWG.Done()
 			defer quorum.markAuxDone()
 			if exceeded, reason := budget.Exceeded(); exceeded {
 				twErrs[idx] = fmt.Sprintf("tournament %s skipped: budget exceeded: %s", j.WorkerID, reason)
@@ -639,8 +674,20 @@ func (o *Orchestrator) runTournament(
 				WorkerID: j.WorkerID,
 				Content:  content,
 			}
+			if liveOracleStream && buildersCtx.Err() == nil {
+				publishLiveOracle(phase1Ctx, b, j.WorkerID, j.Filename, content)
+			}
 		}(i, job)
 	}
+	go func() {
+		twWG.Wait()
+		for i := range twJobs {
+			if strings.TrimSpace(twFiles[i].Content) != "" {
+				phase1ContractTests = append(phase1ContractTests, twFiles[i])
+			}
+		}
+		close(oracleReady)
+	}()
 
 	// Launch N parallel full-package builders at t=0.
 	builderMaxTurns := o.maxTurnsForRole("builder")
@@ -661,7 +708,7 @@ func (o *Orchestrator) runTournament(
 				return
 			}
 			if buildersCtx.Err() != nil {
-				if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+				if cancelledByOrchestrator() {
 					cancelledSiblings.Add(1)
 					return
 				}
@@ -671,7 +718,7 @@ func (o *Orchestrator) runTournament(
 			}
 			wt, err := createWorktree(buildersCtx, o.cfg.RepoDir, origSHA)
 			if err != nil {
-				if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+				if cancelledByOrchestrator() {
 					cancelledSiblings.Add(1)
 					return
 				}
@@ -685,7 +732,7 @@ func (o *Orchestrator) runTournament(
 			defer removeWorktree(o.cfg.RepoDir, wt)
 
 			temp := spec.temp
-			prompt := buildTournamentBuilderPrompt(o.cfg.Prompt, starterSection, spec, liveBoardURL != "")
+			prompt := buildTournamentBuilderPrompt(o.cfg.Prompt, starterSection, spec, liveBoardURL != "", liveOracleStream)
 			wres, werr := o.cfg.Backend.RunWorker(buildersCtx, WorkerTask{
 				WorkerID:       spec.id,
 				Role:           "builder",
@@ -706,7 +753,7 @@ func (o *Orchestrator) runTournament(
 
 			salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
 			if werr != nil && !salvaged {
-				if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+				if cancelledByOrchestrator() {
 					cancelledSiblings.Add(1)
 					return
 				}
@@ -746,7 +793,7 @@ func (o *Orchestrator) runTournament(
 				out.partial = true
 				if werr != nil {
 					out.salvageReason = werr.Error()
-					if quorum.wasTriggered() && phase1Ctx.Err() == nil {
+					if cancelledByOrchestrator() {
 						cancelledSiblings.Add(1)
 					}
 					postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", spec.id, len(patch), truncateError(werr.Error(), 160)))
@@ -754,15 +801,83 @@ func (o *Orchestrator) runTournament(
 			}
 			hasValidPatch = true
 			stall.RecordProgress(spec.id)
+
+			// Round-1 Early-Pass Short-Circuit: evaluate finished builders
+			// immediately against the pristine gate oracle once oracle test
+			// writers complete. On clean 100% pass (>=6 tests, 0 API drift,
+			// 0 data races), immediately cancel remaining Phase-1 builders and
+			// skip synth-r2.
+			if liveOracleStream && earlyWin.Load() < 0 && buildersCtx.Err() == nil {
+				candPatch := out.patch
+				candSummary := out.summary
+				candPartial := out.partial
+				candSalvageReason := out.salvageReason
+				earlyEvalWG.Add(1)
+				go func() {
+					defer earlyEvalWG.Done()
+					select {
+					case <-oracleReady:
+					case <-earlyEvalCtx.Done():
+						return
+					}
+					if len(phase1ContractTests) == 0 || earlyEvalCtx.Err() != nil || earlyWin.Load() >= 0 {
+						return
+					}
+					evalCtx, cancel := context.WithTimeout(earlyEvalCtx, tournamentEvalCmdTimeout*3)
+					ev, ok := o.evaluateTournamentBuilder(evalCtx, origSHA, origTestFiles, origAPI, phase1ContractTests, candPatch)
+					cancel()
+					if earlyEvalCtx.Err() != nil {
+						return
+					}
+					if !ok {
+						earlySlots[idx] = earlyEvalResult{
+							done:   true,
+							valid:  false,
+							errMsg: ev.matrix.errMsg,
+						}
+						return
+					}
+					slot := tournamentEvalSlot{
+						cand: tournamentCandidate{
+							worker:        spec.id,
+							order:         idx,
+							patch:         ev.prodPatch,
+							summary:       candSummary,
+							partial:       candPartial,
+							salvageReason: candSalvageReason,
+							matrix:        ev.matrix,
+						},
+						cleanedTests:  ev.cleanedTests,
+						compiledFiles: ev.compiledFiles,
+						failedCompile: ev.failedCompile,
+						collided:      ev.collided,
+						valid:         true,
+					}
+					earlySlots[idx] = earlyEvalResult{
+						done:  true,
+						valid: true,
+						slot:  slot,
+					}
+					if isEarlyPassWinner(ev, phase1ContractTests) && earlyWin.CompareAndSwap(-1, int32(idx)) {
+						quorum.stop()
+						cancelBuilders()
+						cancelEarlyEval()
+						postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass short-circuit: %s passed %d/%d oracle tests under -race (0 API drift, 0 races); cancelling remaining Phase-1 builders", spec.id, ev.matrix.passCount, ev.matrix.totalCount))
+					}
+				}()
+			}
 		}(i, sp)
 	}
 
 	wg.Wait()
+	<-oracleReady
+	earlyEvalWG.Wait()
 	quorum.stop()
 	cancelBuilders()
+	cancelEarlyEval()
 	cancelPhase1()
 	res.CancelledSiblings = int(cancelledSiblings.Load())
-	if quorum.wasTriggered() {
+	if quorum.wasTriggered() && earlyWin.Load() < 0 {
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament straggler quorum reached (%d/%d builders finished with patches); cancelled straggler(s) after %s grace", quorum.patchCount(), len(specs), o.cfg.StragglerGrace))
 	}
 
@@ -776,16 +891,25 @@ func (o *Orchestrator) runTournament(
 		}
 	}
 
-	// Phase 2: evaluate all builders in parallel against the contract test suite
-	// with graceful compile isolation across dual-lens oracle files.
+	// Phase 2: evaluate remaining builders in parallel against the pristine
+	// contract test suite with graceful compile isolation across dual-lens
+	// oracle files. Reuse completed Phase-1 early evaluations and skip
+	// un-evaluated stragglers when Phase-1 early-pass short-circuit already
+	// proved a clean 100% winner.
 	slots := make([]tournamentEvalSlot, len(rawResults))
+	earlyWinnerIdx := int(earlyWin.Load())
 	var evalWG sync.WaitGroup
-	evalBaseCtx := ctx
-	if evalBaseCtx.Err() != nil {
-		evalBaseCtx = context.WithoutCancel(ctx)
-	}
 	for i, rr := range rawResults {
-		if strings.TrimSpace(rr.patch) == "" {
+		if earlySlots[i].done {
+			if earlySlots[i].valid {
+				slots[i] = earlySlots[i].slot
+			} else if earlyWinnerIdx < 0 && earlySlots[i].errMsg != "" {
+				recordErr(rr.spec.id, earlySlots[i].errMsg)
+				rejected.Add(1)
+			}
+			continue
+		}
+		if earlyWinnerIdx >= 0 || strings.TrimSpace(rr.patch) == "" {
 			continue
 		}
 		evalWG.Add(1)
@@ -1665,7 +1789,35 @@ func collectCrossPollinationHints(best tournamentCandidate, all []tournamentCand
 	return hints
 }
 
-func buildTournamentBuilderPrompt(rootPrompt, starterSection string, spec tournamentBuilderSpec, withLiveBoard bool) string {
+func publishLiveOracle(ctx context.Context, b board.Store, workerID, filename, content string) bool {
+	if b == nil || !parsesGoTestSource(filename, content) {
+		return false
+	}
+	sum := sha256.Sum256([]byte(content))
+	shaHex := hex.EncodeToString(sum[:])
+	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
+	defer cancel()
+	_, err := b.Post(postCtx, board.Entry{
+		Kind: board.KindArtifact,
+		From: workerID,
+		To:   "@all",
+		Body: content,
+		Metadata: map[string]string{
+			liveOracleFileMetaKey:   filename,
+			liveOracleSHA256MetaKey: shaHex,
+		},
+	})
+	return err == nil
+}
+
+func isEarlyPassWinner(ev tournamentEvalResult, contractTests []contractTestFile) bool {
+	return len(contractTests) > 0 &&
+		len(ev.failedCompile) == 0 &&
+		isTournamentAllPass(ev.matrix) &&
+		ev.matrix.passCount >= minEarlyPassOracleTests
+}
+
+func buildTournamentBuilderPrompt(rootPrompt, starterSection string, spec tournamentBuilderSpec, withLiveBoard, withLiveOracle bool) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
@@ -1674,6 +1826,9 @@ func buildTournamentBuilderPrompt(rootPrompt, starterSection string, spec tourna
 	sb.WriteString("Exported API rule: NEVER remove or alter the signature of any starter exported function, method, struct field, interface, type, const, or var (use unexported helpers if extra parameters are needed).\n")
 	if withLiveBoard {
 		fmt.Fprintf(&sb, "\n%s\n", liveBoardWorkerPromptHint)
+		if withLiveOracle {
+			fmt.Fprintf(&sb, "%s\n", liveOracleBuilderPromptHint)
+		}
 	}
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)

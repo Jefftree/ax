@@ -63,23 +63,24 @@ Minimize turns and token usage:
 
 // Config configures a fastagent Agent loop.
 type Config struct {
-	Client           *Client
-	WorkDir          string
-	SystemPrompt     string
-	PreflightCmd     string
-	CmdTimeout       time.Duration
-	PreflightTimeout time.Duration
-	MaxTurns         int
-	MaxTokens        int64
-	MaxContextChars  int
-	KeepRecentTurns  int
-	AllowTextOnly    bool
-	BoardURL         string
-	BoardToken       string
-	WorkerID         string
-	BoardTimeout     time.Duration
-	BoardHTTPClient  *http.Client
-	Log              io.Writer
+	Client            *Client
+	WorkDir           string
+	SystemPrompt      string
+	PreflightCmd      string
+	CmdTimeout        time.Duration
+	PreflightTimeout  time.Duration
+	MaxTurns          int
+	MaxTokens         int64
+	MaxContextChars   int
+	KeepRecentTurns   int
+	AllowTextOnly     bool
+	BoardURL          string
+	BoardToken        string
+	WorkerID          string
+	DisableLiveOracle bool
+	BoardTimeout      time.Duration
+	BoardHTTPClient   *http.Client
+	Log               io.Writer
 }
 
 // Result is the final JSON-serializable summary of an Agent run.
@@ -419,23 +420,10 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		}
 
 		if a.board != nil && len(respParts) > 0 {
-			updates, nextSeq, berr := a.board.fetchUpdates(ctx, lastBoardSeq)
-			if berr != nil {
-				if a.cfg.Log != nil {
-					_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d board_poll_err=%q\n", turn, berr.Error())
-				}
-			} else {
-				if nextSeq > lastBoardSeq {
-					lastBoardSeq = nextSeq
-				}
-				if footer := formatBoardUpdates(updates); footer != "" {
-					if lastFR := respParts[len(respParts)-1].FunctionResponse; lastFR != nil {
-						if m, ok := lastFR.Response.(map[string]any); ok {
-							m["swarm_board_updates"] = footer
-						}
-					}
-					if a.cfg.Log != nil {
-						_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d board_updates=%d last_seq=%d\n", turn, len(updates), lastBoardSeq)
+			if footer := a.fetchBoardUpdates(ctx, &lastBoardSeq, &dirty, preflight, turn); footer != "" {
+				if lastFR := respParts[len(respParts)-1].FunctionResponse; lastFR != nil {
+					if m, ok := lastFR.Response.(map[string]any); ok {
+						m["swarm_board_updates"] = footer
 					}
 				}
 			}
@@ -449,6 +437,47 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 
 	err := fmt.Errorf("max turns reached (%d)", a.cfg.MaxTurns)
 	return makeResult("", err.Error()), err
+}
+
+func (a *Agent) fetchBoardUpdates(ctx context.Context, lastBoardSeq *int64, dirty *bool, preflight string, turn int) string {
+	updates, oracles, nextSeq, berr := a.board.fetchUpdates(ctx, *lastBoardSeq)
+	if berr != nil {
+		if a.cfg.Log != nil {
+			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d board_poll_err=%q\n", turn, berr.Error())
+		}
+		return ""
+	}
+	if nextSeq > *lastBoardSeq {
+		*lastBoardSeq = nextSeq
+	}
+
+	var oracleBanners []string
+	if !a.cfg.DisableLiveOracle {
+		for _, oa := range oracles {
+			installed, oerr := a.tools.installReadOnlyOracle(oa.Filename, oa.Content)
+			if oerr != nil {
+				if a.cfg.Log != nil {
+					_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d oracle_inject_err file=%s err=%q\n", turn, oa.Filename, oerr.Error())
+				}
+				continue
+			}
+			if installed {
+				if preflight != "" {
+					*dirty = true
+				}
+				oracleBanners = append(oracleBanners, formatLiveOracleBanner(oa.Filename))
+				if a.cfg.Log != nil {
+					_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d live_oracle_injected=%s bytes=%d\n", turn, oa.Filename, len(oa.Content))
+				}
+			}
+		}
+	}
+
+	footer := formatBoardFooterWithOracles(updates, oracleBanners)
+	if footer != "" && a.cfg.Log != nil {
+		_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d board_updates=%d oracles=%d last_seq=%d\n", turn, len(updates), len(oracleBanners), *lastBoardSeq)
+	}
+	return footer
 }
 
 func formatInlineStarterFiles(tb *toolbox) string {

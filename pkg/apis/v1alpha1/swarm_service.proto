@@ -241,6 +241,11 @@ message CreateSwarmRequest {
   string git_ref = 47;
   // Optional relative subdirectory within git_repo to use as the swarm root.
   string git_subdir = 48;
+  // Stream finished contract oracle tests (w-test-spec, w-test-chaos) into
+  // active tournament builders via SwarmBoard (read-only) and short-circuit
+  // Phase 1 on the first clean 100%-passing builder (>= 6 oracle tests,
+  // 0 API drift, 0 data races). Defaults to true in tournament mode when unset.
+  optional bool with_live_oracle_stream = 49;
 }
 
 message GetSwarmRequest {

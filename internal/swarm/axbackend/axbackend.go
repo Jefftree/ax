@@ -59,6 +59,8 @@ const (
 
 	gitDiffScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; TMPIDX=$(mktemp) && (cp .git/index "$TMPIDX" 2>/dev/null || rm -f "$TMPIDX") && GIT_INDEX_FILE="$TMPIDX" git add -A && GIT_INDEX_FILE="$TMPIDX" git diff --cached HEAD -- . ':!.ax' ':!.uniharness'; RC=$?; rm -f "$TMPIDX"; exit $RC`
 
+	gitBuilderDiffScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; TMPIDX=$(mktemp) && (cp .git/index "$TMPIDX" 2>/dev/null || rm -f "$TMPIDX") && GIT_INDEX_FILE="$TMPIDX" git add -A && GIT_INDEX_FILE="$TMPIDX" git diff --cached HEAD -- . ':!.ax' ':!.uniharness' ':!swarm_contract_test.go' ':!swarm_contract_*_test.go'; RC=$?; rm -f "$TMPIDX"; exit $RC`
+
 	gitResetScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness`
 
 	gitSyncPatchScript = `set -e; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness && git apply --whitespace=nowarn - && git add -A && git commit -q -m sync-base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
@@ -221,7 +223,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		}
 		if shouldSalvagePartialDiff(task) {
 			salvageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), partialDiffSalvageTimeout)
-			patch, serr := b.captureDiff(salvageCtx, ws.id)
+			patch, serr := b.captureDiff(salvageCtx, ws.id, task.Role)
 			cancel()
 			if serr == nil && strings.TrimSpace(patch) != "" {
 				res.Patch = patch
@@ -233,7 +235,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 		return res, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
 	}
 
-	patch, err := b.captureDiff(ctx, ws.id)
+	patch, err := b.captureDiff(ctx, ws.id, task.Role)
 	if err != nil {
 		return orchestrator.WorkerResult{
 			Summary:       summary,
@@ -645,6 +647,9 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 			"AX_SWARM_BOARD_TOKEN": task.Token,
 			"AX_SWARM_WORKER_ID":   task.WorkerID,
 		}
+		if task.Role == "integrator" {
+			execEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] = "1"
+		}
 	}
 
 	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
@@ -850,11 +855,15 @@ func shouldSalvagePartialDiff(task orchestrator.WorkerTask) bool {
 	}
 }
 
-func (b *AXBackend) captureDiff(ctx context.Context, sessionID string) (string, error) {
+func (b *AXBackend) captureDiff(ctx context.Context, sessionID, role string) (string, error) {
+	script := gitDiffScript
+	if role == "builder" {
+		script = gitBuilderDiffScript
+	}
 	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
 		Atespace:  b.cfg.Atespace,
 		SessionId: sessionID,
-		Command:   []string{"sh", "-c", gitDiffScript},
+		Command:   []string{"sh", "-c", script},
 		Cwd:       v1alpha1.DefaultWorkspacePath,
 	})
 	if err != nil {

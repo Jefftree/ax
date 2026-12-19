@@ -2560,3 +2560,309 @@ func TestPruneContentsSupersededWritesAndSynthetic15TurnSavings(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveOracleInjectionReadOnlyTamperAndPathTraversal(t *testing.T) {
+	const boardToken = "oracle-secret-token"
+
+	oracleContent := "package demo\n\nimport \"testing\"\n\n// SENTINEL_ORACLE_BODY_DO_NOT_DUMP_INLINE\n" +
+		strings.Repeat("// padding line for realistic 4KB oracle test file\n", 80) +
+		"func TestSpec_Contract(t *testing.T) { if Value() != 42 { t.Fatal(\"bad\") } }\n"
+	oracleSHA := sha256Hex([]byte(oracleContent))
+
+	var (
+		mu      sync.Mutex
+		nextSeq int64
+		entries []boardEntry
+	)
+	addArtifact := func(from string, body string, meta map[string]string) {
+		mu.Lock()
+		defer mu.Unlock()
+		nextSeq++
+		entries = append(entries, boardEntry{
+			Seq:      nextSeq,
+			Kind:     "artifact",
+			From:     from,
+			To:       "@all",
+			Body:     body,
+			Metadata: meta,
+		})
+	}
+	addArtifact("w-test-spec", oracleContent, map[string]string{
+		"oracle_file":   "swarm_contract_spec_test.go",
+		"oracle_sha256": oracleSHA,
+	})
+	// Invalid path traversal and corrupted checksum entries MUST be rejected.
+	addArtifact("evil", "package evil\n", map[string]string{"oracle_file": "../evil_test.go"})
+	addArtifact("evil", "package evil\n", map[string]string{"oracle_file": "sub/swarm_contract_spec_test.go"})
+	addArtifact("evil", "package evil\n", map[string]string{"oracle_file": "swarm_contract_../evil_test.go"})
+	addArtifact("w-test-chaos", "package demo\n", map[string]string{
+		"oracle_file":   "swarm_contract_chaos_test.go",
+		"oracle_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+	})
+
+	boardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+boardToken {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		sinceSeq, _ := strconv.ParseInt(r.URL.Query().Get("since_seq"), 10, 64)
+		mu.Lock()
+		var out []boardEntry
+		for _, e := range entries {
+			if e.Seq > sinceSeq {
+				out = append(out, e)
+			}
+		}
+		mu.Unlock()
+		if out == nil {
+			out = []boardEntry{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	t.Cleanup(boardSrv.Close)
+
+	parentDir := t.TempDir()
+	workDir := filepath.Join(parentDir, "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		turn2Banner       string
+		writeFilesResp    map[string]any
+		patchFileResp     map[string]any
+		readOracleResp    map[string]any
+		turn3BoardUpdates string
+	)
+
+	geminiSrv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+		switch reqNum {
+		case 1:
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": "echo build"}),
+					},
+				}}}}},
+			}
+		case 2:
+			last := body.Contents[len(body.Contents)-1]
+			if m, ok := last.Parts[0].FunctionResponse.Response.(map[string]any); ok {
+				if s, ok := m["swarm_board_updates"].(string); ok {
+					turn2Banner = s
+				}
+			}
+			// Attempt to overwrite via write_files (direct + ./alias) and weaken via patch_file,
+			// while also writing a legitimate production file impl.go.
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+					{FunctionCall: &FunctionCall{
+						Name: "write_files",
+						Args: mustRaw(t, map[string]any{
+							"files": []map[string]string{
+								{"path": "impl.go", "content": "package demo\nfunc Value() int { return 42 }\n"},
+								{"path": "swarm_contract_spec_test.go", "content": "package demo\n// tampered\n"},
+								{"path": "./swarm_contract_spec_test.go", "content": "package demo\n// tampered alias\n"},
+							},
+						}),
+					}},
+					{FunctionCall: &FunctionCall{
+						Name: "patch_file",
+						Args: mustRaw(t, map[string]string{
+							"path":    "swarm_contract_spec_test.go",
+							"old_str": "Value() != 42",
+							"new_str": "false",
+						}),
+					}},
+					{FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"swarm_contract_spec_test.go"}}),
+					}},
+				}}}},
+			}
+		case 3:
+			last := body.Contents[len(body.Contents)-1]
+			for _, p := range last.Parts {
+				if p.FunctionResponse == nil {
+					continue
+				}
+				m, _ := p.FunctionResponse.Response.(map[string]any)
+				switch p.FunctionResponse.Name {
+				case "write_files":
+					writeFilesResp = m
+				case "patch_file":
+					patchFileResp = m
+				case "read_files":
+					readOracleResp = m
+				}
+				if s, ok := m["swarm_board_updates"].(string); ok {
+					turn3BoardUpdates = s
+				}
+			}
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "done",
+						Args: mustRaw(t, map[string]string{"summary": "implemented"}),
+					},
+				}}}}},
+			}
+		default:
+			t.Fatalf("unexpected Gemini request %d", reqNum)
+			return http.StatusInternalServerError, "unexpected"
+		}
+	})
+
+	client, err := NewClient(ClientConfig{BaseURL: geminiSrv.URL, RetryBaseDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := New(Config{
+		Client:     client,
+		WorkDir:    workDir,
+		BoardURL:   boardSrv.URL,
+		BoardToken: boardToken,
+		WorkerID:   "b1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := agent.Run(context.Background(), "implement Value() == 42")
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.Summary != "implemented" {
+		t.Fatalf("Summary = %q, want implemented", res.Summary)
+	}
+
+	// 1. Verify crisp banner was injected and full Go body was NOT dumped inline.
+	wantBanner := `[LIVE ORACLE INJECTED: swarm_contract_spec_test.go (read-only) written to /workspace. Run "go test -race -timeout 15s ./..." against it and fix all failures before calling done.]`
+	if turn2Banner != wantBanner {
+		t.Fatalf("turn2Banner = %q, want %q", turn2Banner, wantBanner)
+	}
+	if strings.Contains(turn2Banner, "SENTINEL_ORACLE_BODY_DO_NOT_DUMP_INLINE") {
+		t.Fatalf("live oracle body must not be dumped inline into board footer: %q", turn2Banner)
+	}
+	if turn3BoardUpdates != "" {
+		t.Fatalf("expected no duplicate oracle banner on turn 3, got %q", turn3BoardUpdates)
+	}
+
+	// 2. Verify swarm_contract_spec_test.go is on disk with 0444 permissions and untouched content.
+	oraclePath := filepath.Join(workDir, "swarm_contract_spec_test.go")
+	info, err := os.Stat(oraclePath)
+	if err != nil {
+		t.Fatalf("expected injected oracle on disk: %v", err)
+	}
+	if info.Mode().Perm() != 0o444 {
+		t.Fatalf("oracle mode = %o, want 0444", info.Mode().Perm())
+	}
+	gotBytes, err := os.ReadFile(oraclePath)
+	if err != nil || string(gotBytes) != oracleContent {
+		t.Fatalf("oracle content tampered or unreadable: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// 3. Verify path traversal and mismatched-SHA artifacts were rejected.
+	for _, rejected := range []string{
+		filepath.Join(parentDir, "evil_test.go"),
+		filepath.Join(workDir, "sub", "swarm_contract_spec_test.go"),
+		filepath.Join(workDir, "swarm_contract_chaos_test.go"),
+	} {
+		if _, err := os.Stat(rejected); !os.IsNotExist(err) {
+			t.Fatalf("rejected oracle path %s unexpectedly exists (err=%v)", rejected, err)
+		}
+	}
+
+	// 4. Verify write_files and patch_file rejected read-only oracle tampering,
+	// while normal impl.go write and read_files on the oracle succeeded.
+	filesMap, _ := writeFilesResp["files"].(map[string]any)
+	implRes, _ := filesMap["impl.go"].(map[string]any)
+	if okVal, _ := implRes["ok"].(bool); !okVal {
+		t.Fatalf("expected impl.go write to succeed, got %+v", implRes)
+	}
+	for _, roKey := range []string{"swarm_contract_spec_test.go", "./swarm_contract_spec_test.go"} {
+		roRes, _ := filesMap[roKey].(map[string]any)
+		errStr, _ := roRes["error"].(string)
+		if !strings.Contains(errStr, "read-only") {
+			t.Fatalf("expected write_files(%q) read-only error, got %+v", roKey, roRes)
+		}
+	}
+	if errStr, _ := patchFileResp["error"].(string); !strings.Contains(errStr, "read-only") {
+		t.Fatalf("expected patch_file read-only error, got %+v", patchFileResp)
+	}
+	readMap, _ := readOracleResp["files"].(map[string]any)
+	readEntry, _ := readMap["swarm_contract_spec_test.go"].(map[string]any)
+	if content, _ := readEntry["content"].(string); !strings.Contains(content, "TestSpec_Contract") {
+		t.Fatalf("expected read_files on read-only oracle to succeed, got %+v", readEntry)
+	}
+
+	// 5. Verify DisableLiveOracle prevents Phase-2 integrators from overwriting writable contract tests.
+	t.Run("DisableLiveOracle preserves writable integrator contract tests", func(t *testing.T) {
+		integDir := t.TempDir()
+		existing := "package demo\n// writable integrator copy\n"
+		if err := os.WriteFile(filepath.Join(integDir, "swarm_contract_spec_test.go"), []byte(existing), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var patchOK bool
+		integSrv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+			switch reqNum {
+			case 1:
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+						FunctionCall: &FunctionCall{Name: "run_cmd", Args: mustRaw(t, map[string]string{"cmd": "echo integ"})},
+					}}}}},
+				}
+			case 2:
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+						FunctionCall: &FunctionCall{
+							Name: "patch_file",
+							Args: mustRaw(t, map[string]string{
+								"path":    "swarm_contract_spec_test.go",
+								"old_str": "writable integrator copy",
+								"new_str": "updated by integrator",
+							}),
+						},
+					}}}}},
+				}
+			default:
+				last := body.Contents[len(body.Contents)-1]
+				if m, ok := last.Parts[0].FunctionResponse.Response.(map[string]any); ok {
+					patchOK, _ = m["ok"].(bool)
+				}
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+						FunctionCall: &FunctionCall{Name: "done", Args: mustRaw(t, map[string]string{"summary": "ok"})},
+					}}}}},
+				}
+			}
+		})
+		ic, err := NewClient(ClientConfig{BaseURL: integSrv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ia, err := New(Config{
+			Client:            ic,
+			WorkDir:           integDir,
+			BoardURL:          boardSrv.URL,
+			BoardToken:        boardToken,
+			WorkerID:          "synth-r2",
+			DisableLiveOracle: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ia.Run(context.Background(), "repair"); err != nil {
+			t.Fatalf("integrator Run: %v", err)
+		}
+		if !patchOK {
+			t.Fatal("expected integrator patch_file on swarm_contract_spec_test.go to succeed when DisableLiveOracle=true")
+		}
+		got, err := os.ReadFile(filepath.Join(integDir, "swarm_contract_spec_test.go"))
+		if err != nil || !strings.Contains(string(got), "updated by integrator") {
+			t.Fatalf("unexpected integrator contract file: err=%v content=%q", err, string(got))
+		}
+	})
+}
