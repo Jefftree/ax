@@ -37,11 +37,13 @@ const (
 	minPruneResponseBytes   = 512
 	maxInlineStarterBytes   = 64 * 1024
 	maxTextOnlyNudges       = 2
+	maxTokensNudges         = 2
 	stuckLoopHintThreshold  = 3
 	stuckLoopAbortThreshold = 5
 	stuckLoopMaxStderrChars = 500
 
 	textOnlyNudgePrompt   = "You returned plain text without calling a tool. Call write_files or patch_file to apply your edits to disk, run_cmd to verify, and then call done."
+	maxTokensNudgePrompt  = "Your response hit MAX_TOKENS before completing or calling a tool. Keep reasoning brief and immediately emit write_files or patch_file calls."
 	stuckLoopRecoveryHint = "You repeated the exact same action/error 3 times. Change strategy, inspect the root cause, or call done with your current best state."
 
 	// DefaultSystemPrompt is tuned for low-turn, high-throughput Go coding swarms.
@@ -139,11 +141,12 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 	dirty := preflight != ""
 
 	var (
-		usage               Usage
-		turns               int
-		consecutiveTextOnly int
-		lastTurnFP          string
-		repeatCount         int
+		usage                Usage
+		turns                int
+		consecutiveTextOnly  int
+		consecutiveMaxTokens int
+		lastTurnFP           string
+		repeatCount          int
 	)
 
 	makeResult := func(summary, errMsg string) Result {
@@ -182,9 +185,17 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		}
 		usage.Add(resp.UsageMetadata)
 
+		finishReason := resp.FinishReason
+		if finishReason == "" && len(resp.Candidates) > 0 {
+			finishReason = resp.Candidates[0].FinishReason
+		}
+
 		modelContent := resp.Candidates[0].Content
 		if modelContent.Role == "" {
 			modelContent.Role = "model"
+		}
+		if len(modelContent.Parts) == 0 && strings.EqualFold(finishReason, "MAX_TOKENS") {
+			modelContent.Parts = []Part{{Text: "[response truncated at MAX_TOKENS]"}}
 		}
 		contents = append(contents, modelContent)
 
@@ -208,13 +219,34 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			if toolList == "" {
 				toolList = "none"
 			}
-			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d dur=%dms tools=%s tokens=%d\n", turn, time.Since(turnStart).Milliseconds(), toolList, usage.TotalTokens)
+			logFinish := finishReason
+			if logFinish == "" {
+				logFinish = "UNKNOWN"
+			}
+			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d dur=%dms tools=%s finish=%s tokens=%d\n", turn, time.Since(turnStart).Milliseconds(), toolList, logFinish, usage.TotalTokens)
 		}
 
 		if len(calls) == 0 {
 			lastTurnFP = ""
 			repeatCount = 0
 			summary := strings.TrimSpace(strings.Join(textParts, "\n"))
+			if strings.EqualFold(finishReason, "MAX_TOKENS") {
+				consecutiveTextOnly = 0
+				consecutiveMaxTokens++
+				if consecutiveMaxTokens <= maxTokensNudges {
+					if a.cfg.Log != nil {
+						_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d nudge=max_tokens count=%d tokens=%d\n", turn, consecutiveMaxTokens, usage.TotalTokens)
+					}
+					contents = append(contents, Content{
+						Role:  "user",
+						Parts: []Part{{Text: maxTokensNudgePrompt}},
+					})
+					continue
+				}
+				err := errors.New("response hit MAX_TOKENS repeatedly without calling a tool")
+				return makeResult(summary, err.Error()), err
+			}
+			consecutiveMaxTokens = 0
 			if !a.cfg.AllowTextOnly {
 				consecutiveTextOnly++
 				if consecutiveTextOnly <= maxTextOnlyNudges {
@@ -245,6 +277,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			return makeResult(summary, ""), nil
 		}
 		consecutiveTextOnly = 0
+		consecutiveMaxTokens = 0
 
 		// Execute all non-"done" calls in parallel first.
 		outcomes := a.tools.executeParallel(ctx, calls)

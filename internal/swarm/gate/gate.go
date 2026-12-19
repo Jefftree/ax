@@ -20,9 +20,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +55,7 @@ const maxBoardOutputBytes = 4096
 type Config struct {
 	RepoDir        string
 	Mode           Mode
+	RankBySpeed    bool
 	FastCheck      []string
 	VerifyCmd      []string
 	FastTimeout    time.Duration
@@ -76,6 +82,7 @@ type Result struct {
 	Accepted    bool          `json:"accepted"`
 	NewBaseSHA  string        `json:"new_base_sha,omitempty"`
 	Score       float64       `json:"score"`
+	Runtime     time.Duration `json:"runtime,omitempty"`
 	Stage       string        `json:"stage"`
 	Output      string        `json:"output,omitempty"`
 	Error       string        `json:"error,omitempty"`
@@ -299,17 +306,32 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 	if len(g.cfg.VerifyCmd) > 0 && !sub.SkipVerify {
 		res.Stage = "verify"
 		vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
+		verifyStart := time.Now()
 		out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+		verifyDur := time.Since(verifyStart)
 		cancel()
 		res.Output = out
+		hasExplicitScore := false
 		if score, ok := ParseScore(out); ok {
 			res.Score = score
+			hasExplicitScore = true
 		}
 		if err != nil {
 			res.Error = fmt.Sprintf("verify failed: %v", err)
 			res.Duration = time.Since(start)
 			g.postRejection(ctx, sub, res)
 			return res
+		}
+		if g.cfg.RankBySpeed && !hasExplicitScore {
+			measuredDur, benchOut := g.measureSpeed(ctx, tmpDir, verifyDur)
+			res.Runtime = measuredDur
+			if benchOut != "" {
+				if res.Output != "" && !strings.HasSuffix(res.Output, "\n") {
+					res.Output += "\n"
+				}
+				res.Output += benchOut
+			}
+			res.Score = ScoreFromElapsed(measuredDur)
 		}
 	}
 	if res.Score == 0 {
@@ -598,17 +620,24 @@ func (g *Gate) postSpeculativeResult(ctx context.Context, sub Submission, res Re
 	if isLeader {
 		tag = " [NEW LEADER]"
 	}
+	meta := map[string]string{
+		"worker": sub.Worker,
+		"status": "pass",
+		"score":  strconv.FormatFloat(res.Score, 'f', 4, 64),
+		"leader": strconv.FormatBool(isLeader),
+	}
+	body := fmt.Sprintf("speculative PASS from %s: SCORE=%.4f%s (%s)", sub.Worker, res.Score, tag, fallbackSummary(sub.Summary))
+	if g.cfg.RankBySpeed && res.Runtime > 0 {
+		rt := FormatRuntime(res.Runtime)
+		meta["runtime_ms"] = strconv.FormatFloat(float64(res.Runtime)/float64(time.Millisecond), 'f', 2, 64)
+		body = fmt.Sprintf("%s: PASS in %s (SCORE=%.4f)%s (%s)", sub.Worker, rt, res.Score, tag, fallbackSummary(sub.Summary))
+	}
 	_, _ = g.cfg.Board.Post(ctx, board.Entry{
-		Kind: board.KindFinding,
-		From: "gate",
-		To:   "@all",
-		Body: fmt.Sprintf("speculative PASS from %s: SCORE=%.4f%s (%s)", sub.Worker, res.Score, tag, fallbackSummary(sub.Summary)),
-		Metadata: map[string]string{
-			"worker": sub.Worker,
-			"status": "pass",
-			"score":  strconv.FormatFloat(res.Score, 'f', 4, 64),
-			"leader": strconv.FormatBool(isLeader),
-		},
+		Kind:     board.KindFinding,
+		From:     "gate",
+		To:       "@all",
+		Body:     body,
+		Metadata: meta,
 	})
 }
 
@@ -717,6 +746,143 @@ func ValidatePatch(patch string, requireGoFiles bool) error {
 		return fmt.Errorf("rejected: patch touches zero .go files; edit existing root .go files in place")
 	}
 	return nil
+}
+
+var goBenchNsRe = regexp.MustCompile(`(?m)^Benchmark\S+\s+\d+\s+([0-9]+(?:\.[0-9]+)?)\s+ns/op\b`)
+
+// ScoreFromElapsed maps a positive measured duration to a speed score
+// 1.0 / (1.0 + elapsedSec), strictly capped below 0.999 so multi-round
+// optimization synthesis always triggers when Rounds > 1.
+func ScoreFromElapsed(d time.Duration) float64 {
+	elapsedSec := d.Seconds()
+	if elapsedSec < 0 {
+		elapsedSec = 0
+	}
+	score := 1.0 / (1.0 + elapsedSec)
+	if score >= 0.999 {
+		score = 0.9989
+	}
+	return score
+}
+
+// FormatRuntime renders a measured duration as a compact millisecond string.
+func FormatRuntime(d time.Duration) string {
+	ms := float64(d) / float64(time.Millisecond)
+	if ms >= 10 {
+		return fmt.Sprintf("%.0fms", ms)
+	}
+	if ms >= 1 {
+		return fmt.Sprintf("%.1fms", ms)
+	}
+	if ms > 0 {
+		return fmt.Sprintf("%.2fms", ms)
+	}
+	return "0ms"
+}
+
+func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.Duration) (time.Duration, string) {
+	if isGoTestCmd(g.cfg.VerifyCmd) && hasGoMod(tmpDir) {
+		env := withLocalToolchain(g.cfg.Env)
+		timeout := min(g.cfg.VerifyTimeout, 30*time.Second)
+		if hasGoBenchmarks(tmpDir) {
+			bctx, cancel := context.WithTimeout(ctx, timeout)
+			out, err := runCmd(bctx, tmpDir, env, []string{"go", "test", "-bench=.", "-run=^$", "-benchtime=500ms", "./..."})
+			cancel()
+			if err == nil {
+				if dur, ok := parseGoBenchDuration(out); ok {
+					return dur, out
+				}
+			}
+		}
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		t0 := time.Now()
+		_, err := runCmd(tctx, tmpDir, env, []string{"go", "test", "-count=1", "./..."})
+		dur := time.Since(t0)
+		cancel()
+		if err == nil {
+			return dur, ""
+		}
+	}
+	return verifyDur, ""
+}
+
+func parseGoBenchDuration(output string) (time.Duration, bool) {
+	matches := goBenchNsRe.FindAllStringSubmatch(output, -1)
+	if len(matches) == 0 {
+		return 0, false
+	}
+	var totalNs float64
+	for _, m := range matches {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil && v >= 0 {
+			totalNs += v
+		}
+	}
+	if totalNs <= 0 {
+		return 0, false
+	}
+	return time.Duration(totalNs), true
+}
+
+func isGoTestCmd(cmd []string) bool {
+	joined := strings.TrimSpace(strings.Join(cmd, " "))
+	return strings.Contains(joined, "go test") && !strings.Contains(joined, "&&") && !strings.Contains(joined, ";") && !strings.Contains(joined, "|")
+}
+
+func hasGoMod(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "go.mod"))
+	return err == nil
+}
+
+func withLocalToolchain(env []string) []string {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GOTOOLCHAIN=") {
+			return env
+		}
+	}
+	out := make([]string, 0, len(env)+1)
+	out = append(out, env...)
+	out = append(out, "GOTOOLCHAIN=local")
+	return out
+}
+
+func hasGoBenchmarks(dir string) bool {
+	found := false
+	fset := token.NewFileSet()
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == ".ax" || name == ".uniharness" || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			if p != dir && strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		f, perr := parser.ParseFile(fset, p, nil, 0)
+		if perr != nil {
+			return nil
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Benchmark") || fn.Type == nil || fn.Type.Params == nil {
+				continue
+			}
+			if len(fn.Type.Params.List) == 1 {
+				found = true
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	return found
 }
 
 // ParseScore extracts the last numeric SCORE=<float> line from command output.

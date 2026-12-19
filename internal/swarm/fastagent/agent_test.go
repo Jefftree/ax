@@ -15,6 +15,7 @@
 package fastagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -758,4 +759,129 @@ func TestFormatInlineStarterFiles64KB(t *testing.T) {
 	if out := formatInlineStarterFiles(tb70); strings.Contains(out, body70) {
 		t.Fatalf("expected 70 KB starter file not to be inlined")
 	}
+}
+
+func TestAgentMaxTokensNudgeAndFinishReasonLogging(t *testing.T) {
+	if DefaultMaxOutputTokens != 65536 {
+		t.Fatalf("DefaultMaxOutputTokens = %d, want 65536", DefaultMaxOutputTokens)
+	}
+
+	t.Run("nudges on MAX_TOKENS even when AllowTextOnly and recovers", func(t *testing.T) {
+		dir := t.TempDir()
+		var (
+			sawMaxTokensNudge bool
+			gotMaxOutTokens   int
+			logBuf            bytes.Buffer
+		)
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+			switch reqNum {
+			case 1:
+				gotMaxOutTokens = body.GenerationConfig.MaxOutputTokens
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{
+						FinishReason: "MAX_TOKENS",
+						Content:      Content{Role: "model", Parts: nil},
+					}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 100},
+				}
+			case 2:
+				last := body.Contents[len(body.Contents)-1]
+				if len(last.Parts) > 0 && strings.Contains(last.Parts[0].Text, "hit MAX_TOKENS before completing or calling a tool") {
+					sawMaxTokensNudge = true
+				}
+				// Ensure previous empty model turn was filled with a non-empty placeholder part.
+				prev := body.Contents[len(body.Contents)-2]
+				if prev.Role != "model" || len(prev.Parts) == 0 {
+					t.Errorf("expected non-empty placeholder model turn before nudge, got %+v", prev)
+				}
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{
+						FinishReason: "STOP",
+						Content: Content{Role: "model", Parts: []Part{
+							{FunctionCall: &FunctionCall{
+								Name: "write_files",
+								Args: mustRaw(t, map[string]any{
+									"files": []map[string]string{{"path": "ok.txt", "content": "fixed\n"}},
+								}),
+							}},
+							{FunctionCall: &FunctionCall{
+								Name: "done",
+								Args: mustRaw(t, map[string]string{"summary": "recovered from max_tokens"}),
+							}},
+						}},
+					}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 80},
+				}
+			default:
+				t.Fatalf("unexpected request %d", reqNum)
+				return http.StatusInternalServerError, "unexpected"
+			}
+		})
+
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{
+			Client:        client,
+			WorkDir:       dir,
+			AllowTextOnly: true,
+			Log:           &logBuf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "create ok.txt")
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if gotMaxOutTokens != 65536 {
+			t.Fatalf("request maxOutputTokens = %d, want 65536", gotMaxOutTokens)
+		}
+		if !sawMaxTokensNudge {
+			t.Fatal("expected MAX_TOKENS nudge even when AllowTextOnly=true")
+		}
+		if res.Turns != 2 || res.Summary != "recovered from max_tokens" || res.Tokens != 180 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		logOut := logBuf.String()
+		if !strings.Contains(logOut, "finish=MAX_TOKENS") || !strings.Contains(logOut, "finish=STOP") || !strings.Contains(logOut, "nudge=max_tokens") {
+			t.Fatalf("missing finish reason or nudge logs:\n%s", logOut)
+		}
+	})
+
+	t.Run("never treats repeated MAX_TOKENS as done even when AllowTextOnly", func(t *testing.T) {
+		dir := t.TempDir()
+		var calls int
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, _ GenerateRequest) (int, any) {
+			calls = reqNum
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{
+					FinishReason: "MAX_TOKENS",
+					Content:      Content{Role: "model", Parts: []Part{{Text: "truncated"}}},
+				}},
+				UsageMetadata: &UsageMetadata{TotalTokenCount: 50},
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{
+			Client:        client,
+			WorkDir:       dir,
+			AllowTextOnly: true,
+			MaxTurns:      10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "write code")
+		if err == nil || !strings.Contains(err.Error(), "MAX_TOKENS") {
+			t.Fatalf("expected MAX_TOKENS error after 2 nudges, got err=%v res=%+v", err, res)
+		}
+		if calls != 3 || res.Turns != 3 || res.Tokens != 150 {
+			t.Fatalf("unexpected calls/result: calls=%d res=%+v", calls, res)
+		}
+	})
 }

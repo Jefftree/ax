@@ -560,7 +560,7 @@ func TestSpeculativeStopOnFirstPass(t *testing.T) {
 	}}
 	orch, err := New(Config{
 		RepoDir:   repo,
-		Prompt:    "Optimize A",
+		Prompt:    "Fix data race in A",
 		Strategy:  StrategySpeculative,
 		Workers:   3,
 		VerifyCmd: []string{"go", "build", "./..."},
@@ -976,5 +976,94 @@ func TestFormatStarterFiles64KB(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir70, "huge.go"), []byte(body70), 0o644)
 	if out := FormatStarterFiles(dir70); strings.Contains(out, body70) {
 		t.Fatalf("expected 70 KB repo NOT to be inlined above 64 KB cap")
+	}
+}
+
+func TestOptimizationPromptSpeculativeDisablesStopOnFirstAndRanksBySpeed(t *testing.T) {
+	for _, p := range []string{
+		"Optimize the columnar engine",
+		"Achieve 10x speedup on queries",
+		"Improve throughput for ingestion",
+		"Reduce latency to < 35 ms",
+		"Target under 50 ns/op",
+		"Beat the benchmark suite",
+	} {
+		if !isOptimizationPrompt(p) {
+			t.Errorf("isOptimizationPrompt(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{
+		"Fix data race in cache",
+		"Debug heisenbug under go test -race ./...",
+		"Implement KV store with WAL",
+	} {
+		if isOptimizationPrompt(p) {
+			t.Errorf("isOptimizationPrompt(%q) = true, want false", p)
+		}
+	}
+
+	repo := initGoRepo(t, map[string]string{"delay.txt": "0.25\n"})
+	b := board.NewMemoryStore()
+	defer b.Close()
+
+	var (
+		mu            sync.Mutex
+		workerPrompts = make(map[string]string)
+		completed     = make(map[string]bool)
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		workerPrompts[task.WorkerID] = task.Prompt
+		mu.Unlock()
+		switch task.WorkerID {
+		case "spec-1":
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "delay.txt"), []byte("0.18\n"), 0o644)
+		case "spec-2":
+			// Slight delay so spec-1 submits first; if StopOnFirstPass wrongly fired, spec-2 would cancel.
+			time.Sleep(80 * time.Millisecond)
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "delay.txt"), []byte("0.06\n"), 0o644)
+		case "spec-synth-r2":
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "delay.txt"), []byte("0.005\n"), 0o644)
+		}
+		mu.Lock()
+		completed[task.WorkerID] = true
+		mu.Unlock()
+		return WorkerResult{Summary: task.WorkerID, Tokens: 20}, nil
+	}}
+
+	stopFirst := true
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Optimize query runtime to < 35 ms",
+		Strategy:        StrategySpeculative,
+		Workers:         2,
+		Rounds:          2,
+		StopOnFirstPass: &stopFirst,
+		VerifyCmd:       []string{"bash", "-c", "sleep $(cat delay.txt)"},
+		Board:           b,
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.CancelledSiblings != 0 {
+		t.Fatalf("CancelledSiblings = %d, want 0 (StopOnFirstPass must be disabled on optimization tasks)", res.CancelledSiblings)
+	}
+	if !completed["spec-1"] || !completed["spec-2"] || !completed["spec-synth-r2"] {
+		t.Fatalf("expected spec-1, spec-2, and spec-synth-r2 to all run; got %+v", completed)
+	}
+	if res.BestWorker != "spec-synth-r2" {
+		t.Fatalf("BestWorker = %q, want spec-synth-r2 (score=%.4f)", res.BestWorker, res.BestScore)
+	}
+	if !strings.Contains(workerPrompts["spec-1"], optimizationBenchmarkHint) {
+		t.Fatalf("spec-1 prompt missing optimization benchmark hint:\n%s", workerPrompts["spec-1"])
+	}
+	if !strings.Contains(workerPrompts["spec-synth-r2"], "PASS in ") || !strings.Contains(workerPrompts["spec-synth-r2"], "spec-2") {
+		t.Fatalf("spec-synth-r2 prompt missing round 1 timings:\n%s", workerPrompts["spec-synth-r2"])
 	}
 }

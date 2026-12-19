@@ -67,11 +67,14 @@ const InPlaceEditRule = "Edit ONLY files in the repository root (/workspace). NE
 
 const parallelWaveEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Sibling files are being implemented in parallel; do NOT edit files outside your assigned scope or run full-repo tests before the wave merges."
 
+const optimizationBenchmarkHint = "Write and run a quick benchmark matching the exact scale/GOMAXPROCS target in PROMPT.md inside run_cmd to measure your real wall-clock latency before calling done."
+
 var (
 	goTestRaceFlagRe = regexp.MustCompile("(?i)`?go\\s+test[^`\\n]*-race[^`\\n]*`?")
 	fixVerbRe        = regexp.MustCompile(`(?i)\b(fix|debug|resolve|eliminate|diagnose|repair)\b`)
 	fixTargetRe      = regexp.MustCompile(`(?i)\b(bugs?|races?|data\s+race|deadlocks?|leaks?|goroutine\s+leak|stale|concurrency\s+bugs?)\b`)
-	optimizeRe       = regexp.MustCompile(`(?i)\b(optimi[sz]e|optimi[sz]ation|speed\s+up|faster\s+than|performance\s+target|improve\s+benchmark|beat\s+(the\s+)?benchmark|benchmark\s+target|reduce\s+latency|reduce\s+allocations?|maximum\s+throughput|throughput)\b`)
+	optimizeRe       = regexp.MustCompile(`(?i)\b(optimi[sz]e|optimi[sz]ation|speedup|speed\s+up|faster\s+than|performance\s+target|improve\s+benchmark|beat\s+(the\s+)?benchmark|benchmark\s+target|reduce\s+latency|reduce\s+allocations?|maximum\s+throughput|throughput)\b`)
+	optPromptRe      = regexp.MustCompile(`(?i)(\b(optimi[sz]e|optimi[sz]ation|speedup|speed\s+up|throughput|benchmark|faster\s+than|performance\s+target|reduce\s+latency|reduce\s+allocations?)\b|ns/op|<\s*=?\s*\d+(?:\.\d+)?\s*ms\b)`)
 )
 
 var hypothesisAngles = []string{
@@ -155,6 +158,11 @@ func promptWantsSpeculative(prompt string) bool {
 		return true
 	}
 	return fixVerbRe.MatchString(cleaned) && fixTargetRe.MatchString(cleaned)
+}
+
+func isOptimizationPrompt(prompt string) bool {
+	cleaned := goTestRaceFlagRe.ReplaceAllString(prompt, " ")
+	return optPromptRe.MatchString(cleaned)
 }
 
 func hasNonStubGoFiles(repoDir string) bool {
@@ -461,12 +469,15 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	}
 
 	gateMode := gate.ModeCollaborative
+	rankBySpeed := false
 	if strat == StrategySpeculative {
 		gateMode = gate.ModeSpeculative
+		rankBySpeed = isOptimizationPrompt(o.cfg.Prompt)
 	}
 	g, err := gate.New(ctx, gate.Config{
 		RepoDir:       o.cfg.RepoDir,
 		Mode:          gateMode,
+		RankBySpeed:   rankBySpeed,
 		FastCheck:     o.cfg.FastCheck,
 		VerifyCmd:     o.cfg.VerifyCmd,
 		VerifyTimeout: o.cfg.VerifyTimeout,
@@ -798,12 +809,13 @@ func (o *Orchestrator) runCollab(
 }
 
 type specAttempt struct {
-	worker string
-	patch  string
-	score  float64
-	passed bool
-	output string
-	errMsg string
+	worker  string
+	patch   string
+	score   float64
+	runtime time.Duration
+	passed  bool
+	output  string
+	errMsg  string
 }
 
 func (o *Orchestrator) runSpeculative(
@@ -828,7 +840,8 @@ func (o *Orchestrator) runSpeculative(
 		attemptsMu.Unlock()
 	}
 
-	stopOnFirst := o.cfg.StopOnFirstPass == nil || *o.cfg.StopOnFirstPass
+	isOpt := isOptimizationPrompt(o.cfg.Prompt)
+	stopOnFirst := (o.cfg.StopOnFirstPass == nil || *o.cfg.StopOnFirstPass) && !isOpt
 	roundCtx, cancelRound := context.WithCancel(ctx)
 	defer cancelRound()
 
@@ -870,6 +883,9 @@ func (o *Orchestrator) runSpeculative(
 			defer removeWorktree(o.cfg.RepoDir, wt)
 
 			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, hint)
+			if isOpt {
+				prompt += "\n" + optimizationBenchmarkHint
+			}
 			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
@@ -946,12 +962,13 @@ func (o *Orchestrator) runSpeculative(
 				Summary: wres.Summary,
 			})
 			recordAttempt(specAttempt{
-				worker: id,
-				patch:  patch,
-				score:  gres.Score,
-				passed: gres.Accepted,
-				output: gres.Output,
-				errMsg: gres.Error,
+				worker:  id,
+				patch:   patch,
+				score:   gres.Score,
+				runtime: gres.Runtime,
+				passed:  gres.Accepted,
+				output:  gres.Output,
+				errMsg:  gres.Error,
 			})
 			if gres.Accepted {
 				accepted.Add(1)
@@ -990,7 +1007,7 @@ func (o *Orchestrator) runSpeculative(
 		if err != nil {
 			break
 		}
-		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top)
+		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt)
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       synthID,
 			Role:           "speculative",
@@ -1034,12 +1051,13 @@ func (o *Orchestrator) runSpeculative(
 			Summary: wres.Summary,
 		})
 		recordAttempt(specAttempt{
-			worker: synthID,
-			patch:  patch,
-			score:  gres.Score,
-			passed: gres.Accepted,
-			output: gres.Output,
-			errMsg: gres.Error,
+			worker:  synthID,
+			patch:   patch,
+			score:   gres.Score,
+			runtime: gres.Runtime,
+			passed:  gres.Accepted,
+			output:  gres.Output,
+			errMsg:  gres.Error,
 		})
 		if gres.Accepted {
 			accepted.Add(1)
@@ -1086,19 +1104,38 @@ func topSpecAttempts(attempts []specAttempt, k int) []specAttempt {
 	return valid
 }
 
-func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt) string {
+func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt, isOpt bool) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}
-	fmt.Fprintf(&sb, "\nRound %d synthesis: previous attempts did not reach SCORE >= 1.0. ", round)
-	sb.WriteString("Combine the best parts of the top attempts below and fix all remaining verifier errors.\n")
+	if isOpt {
+		var timings []string
+		for _, a := range top {
+			if a.passed && a.runtime > 0 {
+				timings = append(timings, fmt.Sprintf("%s: PASS in %s", a.worker, gate.FormatRuntime(a.runtime)))
+			}
+		}
+		if len(timings) > 0 {
+			fmt.Fprintf(&sb, "\nRound %d synthesis (optimization; %s). ", round, strings.Join(timings, "; "))
+		} else {
+			fmt.Fprintf(&sb, "\nRound %d synthesis (optimization): previous attempts did not reach SCORE >= 1.0. ", round)
+		}
+		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below and optimize further.\n")
+		sb.WriteString(optimizationBenchmarkHint + "\n")
+	} else {
+		fmt.Fprintf(&sb, "\nRound %d synthesis: previous attempts did not reach SCORE >= 1.0. ", round)
+		sb.WriteString("Combine the best parts of the top attempts below and fix all remaining verifier errors.\n")
+	}
 	for i, a := range top {
 		status := "FAIL"
 		if a.passed {
 			status = "PASS"
+			if a.runtime > 0 {
+				status = "PASS in " + gate.FormatRuntime(a.runtime)
+			}
 		}
 		fmt.Fprintf(&sb, "\n### Attempt %d (%s, %s, score=%.4f)\n", i+1, a.worker, status, a.score)
 		sb.WriteString("Diff:\n```diff\n")
