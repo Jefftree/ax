@@ -53,6 +53,7 @@ const (
 	StrategyAuto        Strategy = "auto"
 	StrategyCollab      Strategy = "collab"
 	StrategySpeculative Strategy = "speculative"
+	StrategyTournament  Strategy = "tournament"
 	StrategySingle      Strategy = "single"
 
 	DefaultWorkerMaxTurns      = 25
@@ -97,7 +98,7 @@ func SelectStrategyForRepo(prompt, repoDir string, requested Strategy) Strategy 
 // repoDir has 1..6 non-test starter .go files totaling at most
 // autoSingleThreshold bytes, it routes directly to StrategySingle.
 func SelectStrategyWithThreshold(prompt, repoDir string, requested Strategy, autoSingleThreshold int) Strategy {
-	if requested == StrategySingle || requested == StrategyCollab || requested == StrategySpeculative {
+	if requested == StrategySingle || requested == StrategyCollab || requested == StrategySpeculative || requested == StrategyTournament {
 		return requested
 	}
 	if autoSingleThreshold > 0 && repoDir != "" {
@@ -386,6 +387,7 @@ type Config struct {
 	WithTestWriter      *bool
 	WithSpecAuditor     *bool
 	StopOnFirstPass     *bool
+	PreferTournament    bool
 	Rounds              int
 	AutoSingleThreshold int
 	MaxTurns            int
@@ -441,7 +443,11 @@ func New(cfg Config) (*Orchestrator, error) {
 		return nil, fmt.Errorf("worker backend is required")
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = 3
+		if cfg.Strategy == StrategyTournament {
+			cfg.Workers = 2
+		} else {
+			cfg.Workers = 3
+		}
 	}
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
@@ -453,6 +459,13 @@ func New(cfg Config) (*Orchestrator, error) {
 		cfg.StallMaxRepeats = 2
 	}
 	return &Orchestrator{cfg: cfg}, nil
+}
+
+func (o *Orchestrator) primaryModel() string {
+	if m := strings.TrimSpace(o.cfg.ModelCoordinator); m != "" {
+		return m
+	}
+	return strings.TrimSpace(o.cfg.ModelWorker)
 }
 
 func (o *Orchestrator) thinkingLevelForRole(role string) string {
@@ -505,6 +518,9 @@ func (o *Orchestrator) maxTurnsForRole(role string) int {
 func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	start := time.Now()
 	strat := SelectStrategyWithThreshold(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy, o.cfg.AutoSingleThreshold)
+	if strat != StrategySingle && o.cfg.Strategy == StrategyAuto && o.cfg.PreferTournament {
+		strat = StrategyTournament
+	}
 	res := RunResult{Strategy: strat}
 
 	if o.cfg.MaxWallClock > 0 {
@@ -561,7 +577,8 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	gateMode := gate.ModeCollaborative
 	rankBySpeed := false
-	if strat == StrategySpeculative {
+	isTournamentOpt := strat == StrategyTournament && isOptimizationPrompt(o.cfg.Prompt)
+	if strat == StrategySpeculative || isTournamentOpt {
 		gateMode = gate.ModeSpeculative
 		rankBySpeed = isOptimizationPrompt(o.cfg.Prompt)
 	}
@@ -602,10 +619,26 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	switch strat {
 	case StrategySpeculative:
 		o.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+	case StrategyTournament:
+		if isTournamentOpt {
+			o.runSpeculative(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+		} else {
+			o.runTournament(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res)
+		}
 	case StrategySingle:
 		o.runCollab(ctx, pb, b, g, budget, stall, boardURL, "", token, &res, true)
 	default:
 		o.runCollab(ctx, pb, b, g, budget, stall, boardURL, liveWorkerBoardURL, token, &res, false)
+	}
+
+	// Unconditionally strip any newly-created *_test.go files (preserving
+	// starter tests recorded at OrigBaseSHA) so agent-written test helpers
+	// can never collide with hidden verifier tests.
+	stripCtx, stripCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	stripped, stripErr := g.StripNewTestFiles(stripCtx)
+	stripCancel()
+	if stripErr == nil && len(stripped) > 0 {
+		postBoardFinding(context.WithoutCancel(ctx), b, "stripped newly-added test file(s): "+strings.Join(stripped, ", "))
 	}
 
 	res.BaseSHA = g.BaseSHA()
@@ -1593,6 +1626,7 @@ func (o *Orchestrator) runWaveIntegrator(
 	incomplete []incompleteSubtask,
 ) bool {
 	baseSHA := g.BaseSHA()
+	preBuilds, _ := g.CheckGoBuild(ctx)
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
 		return false
@@ -1665,7 +1699,18 @@ func (o *Orchestrator) runWaveIntegrator(
 		Patch:   patch,
 		Summary: wres.Summary,
 	})
-	return gres.Accepted
+	if !gres.Accepted {
+		return false
+	}
+	// Strict monotonic compile-guard: never leave a non-compiling commit on
+	// baseSHA when the prior baseSHA already compiled cleanly.
+	if preBuilds {
+		if postBuilds, _ := g.CheckGoBuild(ctx); !postBuilds {
+			_ = g.ResetBase(context.WithoutCancel(ctx), baseSHA)
+			return false
+		}
+	}
+	return true
 }
 
 func summarizeWorkerErrors(ctx context.Context, budget *BudgetTracker, workerErr map[string]string) string {

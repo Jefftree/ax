@@ -202,6 +202,11 @@ func (o *Orchestrator) runSpecAudit(
 		postBoardFinding(ctx, b, "integrator-audit rolled back: removed all tests from "+contractTestFilename)
 		return
 	}
+	if builds, _ := g.CheckGoBuild(ctx); !builds {
+		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
+		postBoardFinding(ctx, b, "integrator-audit failed go build ./...; rolled back to pre-audit passing commit")
+		return
+	}
 
 	vres := g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
 	if !vres.Accepted {

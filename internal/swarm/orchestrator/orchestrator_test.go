@@ -2136,3 +2136,129 @@ func TestPerRoleAgentRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestMonotonicCompileGuardRollbackInCollab(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod":   "module example.com/cguard\n\ngo 1.22\n",
+		"lexer.go": "package cguard\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\n",
+	})
+
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "coordinator":
+			plan := `{"shared_types":"","tasks":[` +
+				`{"id":"w1","files":["lexer.go"],"contract":"func A() int and func B() int"},` +
+				`{"id":"w2","files":["extra.go"],"contract":"func Extra() int"}` +
+				`]}`
+			return WorkerResult{Summary: plan, Tokens: 10}, nil
+		case "w1":
+			// Compiles cleanly, passes TestA, fails TestB.
+			src := "package cguard\n\nfunc A() int { return 1 }\nfunc B() int { return 0 }\n"
+			return WorkerResult{Summary: "w1", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lexer.go"), []byte(src), 0o644)
+		case "w2":
+			src := "package cguard\n\nfunc Extra() int { return 7 }\n"
+			return WorkerResult{Summary: "w2", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "extra.go"), []byte(src), 0o644)
+		case "w-test":
+			testSrc := `package cguard
+
+import "testing"
+
+func TestA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
+`
+			return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+		case "integrator-r1":
+			// Still compiles, passes TestA, fails TestB (slight change).
+			src := "package cguard\n\nfunc A() int { return 1 }\nfunc B() int { return 99 }\n"
+			return WorkerResult{Summary: "r1", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lexer.go"), []byte(src), 0o644)
+		case "integrator-r2":
+			// Breaks compilation with syntax error (like h04 lexer.go:119:1) -> MUST roll back!
+			broken := "package cguard\n\nfunc A() int { return 1 }\nfunc B() int {\n"
+			return WorkerResult{Summary: "r2 broken", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lexer.go"), []byte(broken), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement A()=1, B()=2, Extra()=7.",
+		Strategy:        StrategyCollab,
+		Workers:         2,
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected collab monotonic compile-guard to roll back r2 and leave compiling repo, got %+v", res)
+	}
+	cmd := exec.Command("go", "build", "./...")
+	cmd.Dir = repo
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("final repo must compile after rollback: %v\n%s", err, string(out))
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "lexer.go"))
+	if !strings.Contains(string(raw), "func B() int { return 99 }") {
+		t.Fatalf("expected rollback to integrator-r1's compiling lexer.go, got:\n%s", string(raw))
+	}
+}
+
+func TestOrchestratorStripsAgentCreatedTestFilesInCollab(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod":         "module example.com/striptest\n\ngo 1.22\n",
+		"broker.go":      "package striptest\n\nfunc Run() int { return 0 }\n",
+		"engine_test.go": "package striptest\n\nimport \"testing\"\n\nfunc TestEngine(t *testing.T) { _ = Run() }\n",
+	})
+	origSHAOut, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSHA := strings.TrimSpace(string(origSHAOut))
+
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		if err := os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte("package striptest\n\nfunc Run() int { return 42 }\n"), 0o644); err != nil {
+			return WorkerResult{}, err
+		}
+		if err := os.WriteFile(filepath.Join(task.WorkDir, "broker_unit_test.go"), []byte("package striptest\n\ntype fakeClock struct{}\n"), 0o644); err != nil {
+			return WorkerResult{}, err
+		}
+		return WorkerResult{Summary: "implement Run with unit test", Tokens: 30}, nil
+	}}
+
+	orch, err := New(Config{
+		RepoDir:   repo,
+		Prompt:    "Implement Run() returning 42.",
+		Strategy:  StrategySingle,
+		VerifyCmd: []string{"go", "test", "./..."},
+		Env:       []string{"GOTOOLCHAIN=local"},
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "engine_test.go")); err != nil {
+		t.Fatalf("starter engine_test.go should be preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "broker_unit_test.go")); !os.IsNotExist(err) {
+		t.Fatalf("agent-created broker_unit_test.go should be stripped")
+	}
+	diffOut, err := exec.Command("git", "-C", repo, "diff", origSHA, res.BaseSHA).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diffOut), "broker_unit_test.go") {
+		t.Fatalf("broker_unit_test.go leaked into final git diff:\n%s", string(diffOut))
+	}
+}

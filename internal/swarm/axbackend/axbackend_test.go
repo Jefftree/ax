@@ -757,6 +757,7 @@ func TestAXBackendH11ChunkTimeoutAndWorkerThinkingLevel(t *testing.T) {
 		ThinkingLevel:       "MEDIUM",
 		ThinkingLevelWorker: "LOW",
 		RequestTimeout:      240 * time.Second,
+		FirstByteTimeout:    90 * time.Second,
 		ChunkTimeout:        45 * time.Second,
 		Image:               "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 	})
@@ -793,6 +794,9 @@ func TestAXBackendH11ChunkTimeoutAndWorkerThinkingLevel(t *testing.T) {
 		}
 		if !strings.Contains(cmdStr, "--chunk-timeout 45s") {
 			t.Errorf("call %d missing --chunk-timeout 45s: %s", i, cmdStr)
+		}
+		if !strings.Contains(cmdStr, "--first-byte-timeout 1m30s") {
+			t.Errorf("call %d missing --first-byte-timeout 1m30s: %s", i, cmdStr)
 		}
 		if !strings.Contains(cmdStr, "--req-timeout 4m0s") {
 			t.Errorf("call %d missing --req-timeout 4m0s: %s", i, cmdStr)

@@ -174,9 +174,10 @@ func runSwarm(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	taskDir := fs.String("task-dir", defaultEnv("WORKDIR", "."), "target repository or Tier 2 task directory")
 	promptPath := fs.String("prompt", os.Getenv("PROMPT"), "path to PROMPT.md (defaults to <task-dir>/PROMPT.md)")
-	strategy := fs.String("strategy", string(orchestrator.StrategyAuto), "strategy: auto, collab, speculative")
-	mode := fs.String("mode", "", "execution mode: auto, collab, speculative, single (overrides --strategy)")
-	workers := fs.Int("workers", 3, "number of parallel workers")
+	strategy := fs.String("strategy", string(orchestrator.StrategyAuto), "strategy: auto, collab, speculative, tournament")
+	mode := fs.String("mode", "", "execution mode: auto, collab, speculative, tournament, single (overrides --strategy)")
+	preferTournament := fs.Bool("prefer-tournament", false, "when --mode=auto, route non-single tasks to tournament instead of collab/speculative")
+	workers := fs.Int("workers", 3, "number of parallel workers (defaults to 2 in tournament mode unless explicitly set)")
 	maxRetries := fs.Int("max-retries", 1, "max retries per worker on gate rejection")
 	backendKind := fs.String("backend", "subprocess", "worker backend: subprocess or ax")
 	workerCmd := fs.String("worker-cmd", os.Getenv("AX_SWARM_WORKER_CMD"), "shell command to execute each worker (subprocess backend)")
@@ -195,6 +196,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	thinkingLevel := fs.String("thinking-level", "", "optional Gemini 3 thinking level: MINIMAL, LOW, MEDIUM, HIGH (overrides --thinking-budget)")
 	thinkingLevelWorker := fs.String("thinking-level-worker", "", "optional Gemini 3 thinking level for parallel workers and test-writer (defaults to --thinking-level)")
 	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total LLM HTTP timeout for fast agent workers")
+	firstByteTimeout := fs.Duration("first-byte-timeout", fastagent.DefaultFirstByteTimeout, "first-byte SSE idle timeout waiting for chunk 1 on fast agent workers")
 	chunkTimeout := fs.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout for fast agent workers")
 	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 3 coordinator, 30 integrator/single)")
 	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab mode when repo has zero *_test.go files")
@@ -224,9 +226,20 @@ func runSwarm(ctx context.Context, args []string) error {
 		effectiveMode = strings.ToLower(strings.TrimSpace(*strategy))
 	}
 	switch effectiveMode {
-	case "auto", "collab", "speculative", "single":
+	case "auto", "collab", "speculative", "tournament", "single":
 	default:
-		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, or single)", effectiveMode)
+		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, tournament, or single)", effectiveMode)
+	}
+
+	workersSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "workers" {
+			workersSet = true
+		}
+	})
+	numWorkers := *workers
+	if !workersSet && (effectiveMode == "tournament" || (effectiveMode == "auto" && *preferTournament)) {
+		numWorkers = 2
 	}
 
 	absDir, err := filepath.Abs(*taskDir)
@@ -325,6 +338,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
 			ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
 			RequestTimeout:      *reqTimeout,
+			FirstByteTimeout:    *firstByteTimeout,
 			ChunkTimeout:        *chunkTimeout,
 			MaxTurns:            *maxTurns,
 			Image:               *image,
@@ -348,6 +362,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	}
 
 	if effectiveMode == "single" {
+		origTestFiles := gate.SnapshotTestFiles(absDir)
 		runCtx := ctx
 		if *timeout > 0 {
 			var cancel context.CancelFunc
@@ -424,6 +439,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			}
 			break
 		}
+		_, _ = gate.StripNewTestFilesFromDir(absDir, origTestFiles)
 		emitRunJSON(runJSON{
 			Tokens:        totalTokens,
 			PromptTokens:  promptTokens,
@@ -462,7 +478,8 @@ func runSwarm(ctx context.Context, args []string) error {
 		RepoDir:             absDir,
 		Prompt:              string(promptBytes),
 		Strategy:            orchestrator.Strategy(effectiveMode),
-		Workers:             *workers,
+		PreferTournament:    *preferTournament,
+		Workers:             numWorkers,
 		MaxRetries:          *maxRetries,
 		FastCheck:           shellArgv(*fastCheck),
 		VerifyCmd:           shellArgv(vCmd),

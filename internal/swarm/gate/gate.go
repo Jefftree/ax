@@ -106,10 +106,11 @@ type LeaderEntry struct {
 type Gate struct {
 	cfg Config
 
-	mu          sync.Mutex
-	origBaseSHA string
-	baseSHA     string
-	leaderboard []LeaderEntry
+	mu            sync.Mutex
+	origBaseSHA   string
+	baseSHA       string
+	origTestFiles map[string]struct{}
+	leaderboard   []LeaderEntry
 }
 
 // New creates a Gate rooted at cfg.RepoDir.
@@ -142,9 +143,10 @@ func New(ctx context.Context, cfg Config) (*Gate, error) {
 	}
 	sha := strings.TrimSpace(head)
 	return &Gate{
-		cfg:         cfg,
-		origBaseSHA: sha,
-		baseSHA:     sha,
+		cfg:           cfg,
+		origBaseSHA:   sha,
+		baseSHA:       sha,
+		origTestFiles: snapshotTestFilesAtCommit(ctx, cfg.RepoDir, sha),
 	}, nil
 }
 
@@ -191,6 +193,15 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 	vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
 	out, err := runCmd(vctx, tmpDir, env, cmd)
 	cancel()
+	importsCleaned := false
+	if err != nil {
+		if cleaned, cerr := CleanUnusedImports(tmpDir, out); cerr == nil && cleaned {
+			importsCleaned = true
+			rctx, rcancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
+			out, err = runCmd(rctx, tmpDir, env, cmd)
+			rcancel()
+		}
+	}
 	res.Output = out
 	if score, ok := ParseScore(out); ok {
 		res.Score = score
@@ -205,10 +216,35 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 			res.Score = 1.0
 		}
 	}
+	finalSHA := targetSHA
+	if importsCleaned && g.cfg.Mode == ModeCollaborative {
+		g.mu.Lock()
+		if g.baseSHA == targetSHA {
+			if newSHA, _, cerr := g.commitAndAdvance(ctx, tmpDir, Submission{
+				Worker:  "gate-imports",
+				Summary: "auto-clean unused imports",
+			}); cerr == nil && newSHA != "" {
+				g.baseSHA = newSHA
+				finalSHA = newSHA
+			}
+		}
+		g.mu.Unlock()
+	}
 	res.Accepted = true
-	res.NewBaseSHA = targetSHA
+	res.NewBaseSHA = finalSHA
 	res.Duration = time.Since(start)
 	return res
+}
+
+// CheckGoBuild verifies whether the current BaseSHA compiles with `go build ./...`
+// (auto-cleaning unused imports once if needed). Non-Go repos without a root
+// go.mod return (true, "").
+func (g *Gate) CheckGoBuild(ctx context.Context) (bool, string) {
+	if !hasGoMod(g.cfg.RepoDir) {
+		return true, ""
+	}
+	vres := g.VerifyWith(ctx, []string{"go", "build", "./..."}, "GOTOOLCHAIN=local")
+	return vres.Accepted, strings.TrimSpace(vres.Output)
 }
 
 // OrigBaseSHA returns the initial commit SHA when the gate was created.
@@ -290,11 +326,20 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 	}
 
 	// Stage 2: optional fast check.
+	importsCleaned := false
 	if len(g.cfg.FastCheck) > 0 {
 		res.Stage = "fast_check"
 		fctx, cancel := context.WithTimeout(ctx, g.cfg.FastTimeout)
 		out, err := runCmd(fctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
 		cancel()
+		if err != nil {
+			if cleaned, cerr := CleanUnusedImports(tmpDir, out); cerr == nil && cleaned {
+				importsCleaned = true
+				rctx, rcancel := context.WithTimeout(ctx, g.cfg.FastTimeout)
+				out, err = runCmd(rctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
+				rcancel()
+			}
+		}
 		if err != nil {
 			res.Output = out
 			res.Error = fmt.Sprintf("fast check failed: %v", err)
@@ -312,6 +357,16 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
 		verifyDur := time.Since(verifyStart)
 		cancel()
+		if err != nil {
+			if cleaned, cerr := CleanUnusedImports(tmpDir, out); cerr == nil && cleaned {
+				importsCleaned = true
+				rctx, rcancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
+				verifyStart = time.Now()
+				out, err = runCmd(rctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+				verifyDur = time.Since(verifyStart)
+				rcancel()
+			}
+		}
 		res.Output = out
 		hasExplicitScore := false
 		if score, ok := ParseScore(out); ok {
@@ -366,12 +421,18 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 	}
 
 	// Speculative mode: record on leaderboard.
+	effectivePatch := sub.Patch
+	if importsCleaned {
+		if cleanedPatch, perr := CaptureDiff(ctx, tmpDir); perr == nil && strings.TrimSpace(cleanedPatch) != "" {
+			effectivePatch = cleanedPatch
+		}
+	}
 	entry := LeaderEntry{
 		Worker:         sub.Worker,
 		Summary:        sub.Summary,
 		Score:          res.Score,
 		ProfileSummary: res.ProfileSummary,
-		Patch:          sub.Patch,
+		Patch:          effectivePatch,
 		BaseSHA:        targetSHA,
 		SubmittedAt:    start,
 	}

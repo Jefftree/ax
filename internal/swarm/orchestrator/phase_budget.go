@@ -20,15 +20,16 @@ import (
 )
 
 const (
-	coordBudgetPercent       = 12
-	coordBudgetFloor         = 30 * time.Second
-	coordBudgetCap           = 60 * time.Second
-	waveBudgetPercent        = 45
-	waveBudgetFloor          = 60 * time.Second
-	waveBudgetCap            = 210 * time.Second
-	specRound1BudgetPercent  = 55
-	auditorBudgetCap         = 60 * time.Second
-	minBudgetForHardPhaseMin = 120 * time.Second
+	coordBudgetPercent            = 12
+	coordBudgetFloor              = 30 * time.Second
+	coordBudgetCap                = 60 * time.Second
+	waveBudgetPercent             = 45
+	waveBudgetFloor               = 60 * time.Second
+	waveBudgetCap                 = 210 * time.Second
+	specRound1BudgetPercent       = 55
+	tournamentPhase1BudgetPercent = 55
+	auditorBudgetCap              = 60 * time.Second
+	minBudgetForHardPhaseMin      = 120 * time.Second
 )
 
 // phaseBudget partitions a run's total wall-clock budget across orchestrator
@@ -142,6 +143,24 @@ func (p phaseBudget) specRound1Timeout(now time.Time) time.Duration {
 		return 0
 	}
 	d := rem * specRound1BudgetPercent / 100
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
+// tournamentPhase1Timeout returns 55% of remaining budget for parallel full-package
+// builders + adversarial w-test, reserving 45% for Phase 2 matrix evaluation,
+// cross-pollination synthesis, and optional spec audit.
+func (p phaseBudget) tournamentPhase1Timeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := rem * tournamentPhase1BudgetPercent / 100
 	if d > rem {
 		d = rem
 	}

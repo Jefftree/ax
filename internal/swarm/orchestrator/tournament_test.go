@@ -1,0 +1,581 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package orchestrator
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestTournamentCrossPollinationAndTestStripping(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/tourn\n\ngo 1.22\n",
+		"broker.go": `package tourn
+
+func A() int { return 0 }
+func B() int { return 0 }
+func C() int { return 0 }
+`,
+		"engine_test.go": `package tourn
+
+import "testing"
+
+func TestStarterEngine(t *testing.T) {
+	_ = A()
+}
+`,
+	})
+	origSHAOut, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSHA := strings.TrimSpace(string(origSHAOut))
+
+	var (
+		mu           sync.Mutex
+		synthPrompt  string
+		calledWorker []string
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		calledWorker = append(calledWorker, task.WorkerID)
+		mu.Unlock()
+
+		switch task.WorkerID {
+		case "b1":
+			// b1 passes TestA + TestB, fails TestC; also leaves an unused "fmt"
+			// import AND creates broker_unit_test.go defining fakeClock (which
+			// would collide with w-test's fakeClock if not stripped!).
+			src := `package tourn
+
+import (
+	"fmt"
+	"strings"
+)
+
+func A() int { return len(strings.TrimSpace("a")) }
+func B() int { return 2 }
+func C() int { return 999 }
+`
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(src), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			unitTest := "package tourn\n\ntype fakeClock struct{ now int }\n"
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "broker_unit_test.go"), []byte(unitTest), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			return WorkerResult{Summary: "b1 impl", Tokens: 100}, nil
+
+		case "b2":
+			// b2 fails TestA and TestB, passes TestC.
+			src := `package tourn
+
+func A() int { return 0 }
+func B() int { return 0 }
+func C() int { return 3 }
+`
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(src), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			return WorkerResult{Summary: "b2 impl", Tokens: 100}, nil
+
+		case "w-test":
+			// Defines fakeClock too — succeeds only because b1's broker_unit_test.go was stripped!
+			testSrc := `package tourn
+
+import "testing"
+
+type fakeClock struct{}
+
+func TestA(t *testing.T) {
+	var _ fakeClock
+	if got := A(); got != 1 {
+		t.Fatalf("A() = %d, want 1", got)
+	}
+}
+
+func TestB(t *testing.T) {
+	if got := B(); got != 2 {
+		t.Fatalf("B() = %d, want 2", got)
+	}
+}
+
+func TestC(t *testing.T) {
+	if got := C(); got != 3 {
+		t.Fatalf("C() = %d, want 3", got)
+	}
+}
+`
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			return WorkerResult{Summary: "contract tests", Tokens: 50}, nil
+
+		case "synth-r2":
+			mu.Lock()
+			synthPrompt = task.Prompt
+			mu.Unlock()
+			// Graft b2's fix for C() onto b1's A()+B(), and also write a stray test file.
+			fixed := `package tourn
+
+import "strings"
+
+func A() int { return len(strings.TrimSpace("a")) }
+func B() int { return 2 }
+func C() int { return 3 }
+`
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "broker.go"), []byte(fixed), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "synth_debug_test.go"), []byte("package tourn\n"), 0o644); err != nil {
+				return WorkerResult{}, err
+			}
+			return WorkerResult{Summary: "grafted C fix from b2", Tokens: 80}, nil
+
+		case "w-review":
+			return WorkerResult{Summary: `{"verdict":"PASS","gaps":[]}`, Tokens: 10}, nil
+
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement A()=1, B()=2, C()=3.",
+		Strategy:        StrategyTournament,
+		Workers:         2,
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "-race", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected tournament success, got %+v", res)
+	}
+	if res.Strategy != StrategyTournament {
+		t.Fatalf("Strategy = %q, want %q", res.Strategy, StrategyTournament)
+	}
+	if res.BestWorker != "synth-r2" {
+		t.Fatalf("BestWorker = %q, want synth-r2", res.BestWorker)
+	}
+	if res.BestScore != 1.0 {
+		t.Fatalf("BestScore = %f, want 1.0", res.BestScore)
+	}
+
+	// Verify synth-r2 received cross-pollination telling it b2 passed TestC + b2's diff.
+	mu.Lock()
+	gotSynthPrompt := synthPrompt
+	mu.Unlock()
+	if !strings.Contains(gotSynthPrompt, "Builder b2 PASSED TestC") {
+		t.Fatalf("expected cross-pollination hint for TestC in synth-r2 prompt, got:\n%s", gotSynthPrompt)
+	}
+	if !strings.Contains(gotSynthPrompt, "func C() int { return 3 }") {
+		t.Fatalf("expected b2's diff in synth-r2 prompt, got:\n%s", gotSynthPrompt)
+	}
+
+	// Verify starter engine_test.go is preserved while ALL newly-added *_test.go files are stripped.
+	if _, err := os.Stat(filepath.Join(repo, "engine_test.go")); err != nil {
+		t.Fatalf("starter engine_test.go should be preserved: %v", err)
+	}
+	for _, stripped := range []string{"broker_unit_test.go", "swarm_contract_test.go", "synth_debug_test.go"} {
+		if _, err := os.Stat(filepath.Join(repo, stripped)); !os.IsNotExist(err) {
+			t.Fatalf("newly-added %s leaked into final repo (err=%v)", stripped, err)
+		}
+	}
+	diffOut, err := exec.Command("git", "-C", repo, "diff", origSHA, res.BaseSHA).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"broker_unit_test.go", "swarm_contract_test.go", "synth_debug_test.go"} {
+		if strings.Contains(string(diffOut), leaked) {
+			t.Fatalf("%s leaked into final git diff:\n%s", leaked, string(diffOut))
+		}
+	}
+
+	// Verify final production code passes all checks.
+	brokerSrc, err := os.ReadFile(filepath.Join(repo, "broker.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(brokerSrc), "func C() int { return 3 }") {
+		t.Fatalf("expected final broker.go to have C()=3, got:\n%s", string(brokerSrc))
+	}
+}
+
+func TestTournamentMonotonicRegressionGuard(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/guard\n\ngo 1.22\n",
+		"lexer.go": `package guard
+
+func A() int { return 0 }
+func B() int { return 0 }
+func C() int { return 0 }
+`,
+	})
+
+	var (
+		mu         sync.Mutex
+		sawSynthR2 bool
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "b1":
+			src := `package guard
+
+func A() int { return 1 }
+func B() int { return 2 }
+func C() int { return 0 }
+`
+			return WorkerResult{Summary: "b1 2/3", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "lexer.go"), []byte(src), 0o644)
+		case "b2":
+			// Non-compiling syntax error.
+			bad := "package guard\n\nfunc A() int {\n"
+			return WorkerResult{Summary: "b2 broken", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "lexer.go"), []byte(bad), 0o644)
+		case "w-test":
+			testSrc := `package guard
+
+import "testing"
+
+func TestA(t *testing.T) { if A() != 1 { t.Fatal("A") } }
+func TestB(t *testing.T) { if B() != 2 { t.Fatal("B") } }
+func TestC(t *testing.T) { if C() != 3 { t.Fatal("C") } }
+`
+			return WorkerResult{Summary: "tests", Tokens: 30}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+		case "synth-r2":
+			mu.Lock()
+			sawSynthR2 = true
+			mu.Unlock()
+			// Introduce a syntax error (simulating timeout truncation at lexer.go:119:1).
+			broken := "package guard\n\nfunc A() int { return 1 }\nfunc B() int {\n"
+			return WorkerResult{Summary: "truncated syntax error", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "lexer.go"), []byte(broken), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement A()=1, B()=2, C()=3.",
+		Strategy:        StrategyTournament,
+		Workers:         2,
+		WallBudget:      60 * time.Second, // <90s remaining so synth-r3 is skipped
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected tournament to preserve compiling b1 after rejecting broken synth-r2, got %+v", res)
+	}
+	if res.BestWorker != "b1" {
+		t.Fatalf("BestWorker = %q, want b1", res.BestWorker)
+	}
+	mu.Lock()
+	gotSynth := sawSynthR2
+	mu.Unlock()
+	if !gotSynth {
+		t.Fatal("expected synth-r2 to run")
+	}
+
+	// Final repo must compile cleanly with b1's 2/3 implementation and zero leaked test files.
+	cmd := exec.Command("go", "build", "./...")
+	cmd.Dir = repo
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("final repo failed go build ./...: %v\n%s", err, string(out))
+	}
+	raw, _ := os.ReadFile(filepath.Join(repo, "lexer.go"))
+	if !strings.Contains(string(raw), "func B() int { return 2 }") {
+		t.Fatalf("expected b1's compiling lexer.go preserved, got:\n%s", string(raw))
+	}
+	if _, err := os.Stat(filepath.Join(repo, "swarm_contract_test.go")); !os.IsNotExist(err) {
+		t.Fatalf("swarm_contract_test.go leaked into final repo")
+	}
+}
+
+func TestTournamentCaseAAuditorRound3AndOptDelegation(t *testing.T) {
+	t.Run("Case A runs w-review and integrator-audit on 100pct pass", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod":  "module example.com/casea\n\ngo 1.22\n",
+			"math.go": "package casea\n\nfunc Div(a, b int) int { return 0 }\n",
+		})
+		var (
+			mu            sync.Mutex
+			sawReview     bool
+			sawAuditFix   bool
+			sawSynthRound bool
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1":
+				src := "package casea\n\nfunc Div(a, b int) int { return a / b }\n"
+				return WorkerResult{Summary: "b1 div", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(src), 0o644)
+			case "b2":
+				src := "package casea\n\nfunc Div(a, b int) int { return 0 }\n"
+				return WorkerResult{Summary: "b2 stub", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(src), 0o644)
+			case "w-test":
+				src := "package casea\n\nimport \"testing\"\n\nfunc TestDiv(t *testing.T) { if Div(6, 2) != 3 { t.Fatal(\"bad\") } }\n"
+				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "w-review":
+				mu.Lock()
+				sawReview = true
+				mu.Unlock()
+				return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Div(a, 0) panics instead of returning 0"]}`, Tokens: 15}, nil
+			case "integrator-audit":
+				mu.Lock()
+				sawAuditFix = true
+				mu.Unlock()
+				src := "package casea\n\nfunc Div(a, b int) int { if b == 0 { return 0 }; return a / b }\n"
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(src), 0o644); err != nil {
+					return WorkerResult{}, err
+				}
+				testSrc := "package casea\n\nimport \"testing\"\n\nfunc TestDiv(t *testing.T) { if Div(6, 2) != 3 || Div(6, 0) != 0 { t.Fatal(\"bad\") } }\n"
+				return WorkerResult{Summary: "fix div by zero", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+			case "synth-r2", "synth-r3":
+				mu.Lock()
+				sawSynthRound = true
+				mu.Unlock()
+				return WorkerResult{}, nil
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := true
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement Div(a, b int) int returning 0 when b==0.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WallBudget:      180 * time.Second,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected Case A success, got %+v", res)
+		}
+		mu.Lock()
+		gotReview, gotAudit, gotSynth := sawReview, sawAuditFix, sawSynthRound
+		mu.Unlock()
+		if !gotReview || !gotAudit || gotSynth {
+			t.Fatalf("got review=%v audit=%v synth=%v, want true/true/false", gotReview, gotAudit, gotSynth)
+		}
+		raw, _ := os.ReadFile(filepath.Join(repo, "math.go"))
+		if !strings.Contains(string(raw), "b == 0") {
+			t.Fatalf("expected integrator-audit fix persisted, got:\n%s", string(raw))
+		}
+		if _, err := os.Stat(filepath.Join(repo, "swarm_contract_test.go")); !os.IsNotExist(err) {
+			t.Fatalf("swarm_contract_test.go leaked into repo")
+		}
+	})
+
+	t.Run("Round 3 synth-r3 runs when >=90s remains and converges", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/r3\n\ngo 1.22\n",
+			"lib.go": "package r3\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\nfunc C() int { return 0 }\n",
+		})
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1":
+				return WorkerResult{Summary: "b1 1/3", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package r3\n\nfunc A() int { return 1 }\nfunc B() int { return 0 }\nfunc C() int { return 0 }\n"), 0o644)
+			case "b2":
+				return WorkerResult{Summary: "b2 0/3", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package r3\n\nfunc A() int { return 0 }\nfunc B() int { return 0 }\nfunc C() int { return 0 }\n"), 0o644)
+			case "w-test":
+				src := "package r3\n\nimport \"testing\"\n\nfunc TestA(t *testing.T){if A()!=1{t.Fail()}}\nfunc TestB(t *testing.T){if B()!=2{t.Fail()}}\nfunc TestC(t *testing.T){if C()!=3{t.Fail()}}\n"
+				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(src), 0o644)
+			case "synth-r2":
+				return WorkerResult{Summary: "r2 2/3", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package r3\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 0 }\n"), 0o644)
+			case "synth-r3":
+				return WorkerResult{Summary: "r3 3/3", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package r3\n\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := false
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement A=1, B=2, C=3.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WallBudget:      300 * time.Second, // plenty >=90s remaining for synth-r3
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "synth-r3" || res.BestScore != 1.0 {
+			t.Fatalf("expected synth-r3 1.0 pass, got %+v", res)
+		}
+	})
+
+	t.Run("optimization prompt delegates cleanly to speculative speed ranking", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/topt\n\ngo 1.22\n",
+			"work.go": `package topt
+
+import "time"
+
+func Work() { time.Sleep(20 * time.Millisecond) }
+`,
+			"work_test.go": `package topt
+
+import "testing"
+
+func TestWork(t *testing.T) { Work() }
+`,
+		})
+		var (
+			mu      sync.Mutex
+			workers []string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			workers = append(workers, task.WorkerID)
+			mu.Unlock()
+			switch task.WorkerID {
+			case "spec-1":
+				return WorkerResult{Summary: "medium", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "work.go"),
+					[]byte("package topt\n\nimport \"time\"\n\nfunc Work() { time.Sleep(15 * time.Millisecond) }\n"), 0o644)
+			case "spec-2":
+				return WorkerResult{Summary: "fast", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "work.go"),
+					[]byte("package topt\n\nfunc Work() {}\n"), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+		orch, err := New(Config{
+			RepoDir:   repo,
+			Prompt:    "Optimize Work() to reduce latency and improve benchmark throughput.",
+			Strategy:  StrategyTournament,
+			Workers:   2,
+			Rounds:    1,
+			VerifyCmd: []string{"go", "test", "./..."},
+			Env:       []string{"GOTOOLCHAIN=local"},
+			Backend:   backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "spec-2" {
+			t.Fatalf("expected speculative opt delegation winning spec-2, got %+v (workers=%v)", res, workers)
+		}
+	})
+}
+
+func TestTournamentBuilderDiversityConfig(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod":  "module example.com/div\n\ngo 1.22\n",
+		"main.go": "package div\n\nfunc X() int { return 0 }\n",
+	})
+	var (
+		mu    sync.Mutex
+		tasks = make(map[string]WorkerTask)
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		mu.Lock()
+		tasks[task.WorkerID] = task
+		mu.Unlock()
+		switch task.WorkerID {
+		case "b1", "b2", "b3":
+			return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "main.go"),
+				[]byte("package div\n\nfunc X() int { return 1 }\n"), 0o644)
+		case "w-test":
+			return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
+				[]byte("package div\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := false
+	orch, err := New(Config{
+		RepoDir:             repo,
+		Prompt:              "Implement X()=1.",
+		Strategy:            StrategyTournament,
+		Workers:             3,
+		ModelCoordinator:    "gemini-4-neon",
+		ModelWorker:         "gemini-3-flash-preview",
+		ThinkingLevel:       "MEDIUM",
+		ThinkingLevelWorker: "LOW",
+		WithSpecAuditor:     &withAudit,
+		VerifyCmd:           []string{"go", "test", "./..."},
+		Env:                 []string{"GOTOOLCHAIN=local"},
+		Backend:             backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	check := func(id, wantModel, wantTL string, wantTemp float64) {
+		t.Helper()
+		tk, ok := tasks[id]
+		if !ok {
+			t.Fatalf("builder %s was not invoked", id)
+		}
+		if tk.Model != wantModel {
+			t.Errorf("%s model = %q, want %q", id, tk.Model, wantModel)
+		}
+		if tk.ThinkingLevel != wantTL {
+			t.Errorf("%s thinkingLevel = %q, want %q", id, tk.ThinkingLevel, wantTL)
+		}
+		if tk.Temperature == nil || *tk.Temperature != wantTemp {
+			t.Errorf("%s temp = %v, want %v", id, tk.Temperature, wantTemp)
+		}
+	}
+	check("b1", "gemini-4-neon", "MEDIUM", 0.0)
+	check("b2", "gemini-4-neon", "MEDIUM", 0.2)
+	check("b3", "gemini-3-flash-preview", "LOW", 0.3)
+}
