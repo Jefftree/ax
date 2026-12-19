@@ -206,8 +206,9 @@ type GenerationConfig struct {
 // ThinkingConfig configures Gemini's reasoning token budget or level.
 // Gemini 3 models use ThinkingLevel and reject requests specifying both fields.
 type ThinkingConfig struct {
-	ThinkingBudget *int   `json:"thinkingBudget,omitempty"`
-	ThinkingLevel  string `json:"thinkingLevel,omitempty"`
+	ThinkingBudget  *int   `json:"thinkingBudget,omitempty"`
+	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
+	IncludeThoughts bool   `json:"includeThoughts,omitempty"`
 }
 
 // GenerateResponse is the response payload from models.generateContent or
@@ -278,10 +279,20 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		MaxOutputTokens: c.cfg.MaxOutputTokens,
 	}
 	if lvl := strings.ToUpper(strings.TrimSpace(c.cfg.ThinkingLevel)); lvl != "" {
-		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingLevel: lvl}
+		genCfg.ThinkingConfig = &ThinkingConfig{
+			ThinkingLevel:   lvl,
+			IncludeThoughts: !c.cfg.DisableStreaming && lvl != "MINIMAL",
+		}
 	} else if c.cfg.ThinkingBudget != nil {
 		b := *c.cfg.ThinkingBudget
-		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingBudget: &b}
+		genCfg.ThinkingConfig = &ThinkingConfig{
+			ThinkingBudget:  &b,
+			IncludeThoughts: !c.cfg.DisableStreaming && b != 0,
+		}
+	} else if !c.cfg.DisableStreaming {
+		genCfg.ThinkingConfig = &ThinkingConfig{
+			IncludeThoughts: true,
+		}
 	}
 	reqBody := GenerateRequest{
 		Contents:         contents,
