@@ -36,3 +36,27 @@ Durable findings recorded across iterations.
 3. **`ForkSession` serialized concurrent children**: Concurrent `ForkSession` calls serialized on the base session lock, producing staircase latencies (`478 / 1254 / 2243 ms` for 3 children in `fork-probe-v0.json`, avg `1325 ms`). Fix in H5: singleflight/cache the base session's `source_tag` while unmodified, releasing the lock before concurrent `CreateSession` calls, and invalidating on `SendEvents`, `ExecSession`, or `DeleteSession`.
 4. **`SIGKILL`ed clients leak orphaned sandbox tasks**: When the benchmark runner killed `ax-swarm` at the 300s timeout (`04-collab-query`, `06-spec-optimize` in `v0-auto`), no cleanup RPC ran, leaving backing sandbox tasks running until manually deleted. Fix in H5: add optional `ttl_seconds` on `CreateSessionRequest` (default 600s in `AXBackend`), refresh `expires_at` on `SendEvents`/`ExecSession`/`StreamEvents`, and run a 30s background reaper in `UniharnessServer`.
 5. **Token reporting & cached-token visibility**: Expose `PromptTokens`, `OutputTokens`, `CachedTokens`, and `ThoughtTokens` alongside total `tokens` in `WorkerResult` and `ax-swarm run` JSON output so non-cached cost is visible without breaking `bench/tier2/cmd/runner`.
+
+## 2026-12-19: `exp/ax-swarm-h5` Wave A Evaluation (`c08f5a0`)
+
+### Headline wins
+- **4.39x parallel `ForkSession` speedup**: Singleflight `source_tag` caching eliminated the v0 staircase (`478 / 1254 / 2243 ms`, wall `2243 ms`) down to `511 / 509 / 509 ms` (wall `511 ms`, avg `509.7 ms`, `ready_wall_ms=972 ms` in `fork-probe-h5.json`).
+- **5.32x composite score win with `fastagent`**: `h5-fast-flash-single` (`gemini-3-flash-preview`) scored `0.036707` vs stock baseline `0.006896` (5/6 passed, `837.86s` wall, `812,859` total tokens, `298,274` non-cached prompt + output).
+- **2.01x win on `agy` single-agent**: `h5-agy-single` scored `0.013875` (5/6 passed, `1237.85s` wall, `1,455,550` total tokens, `370,268` non-cached prompt + output).
+
+### Model stalls, 429s, and token normalization
+- **`gemini-3.8-flash` stalled**: Hung on turn 3 (59 output tokens, 0 files written) across 5m/60s/40s timeouts, `--thinking-budget 0`, `--temp 1.0`, and `--max-output-tokens 4096`. `gemini-3-flash-preview` ran cleanly.
+- **`gemini-3.1-pro-preview` hit quota 429s**: 4/6 tasks (`01`, `03`, `05`, `06`) failed with `429 RESOURCE_EXHAUSTED` under parallel load (1/6 passed).
+- **Token normalization caveat**: `agy` reports `prompt_tokens` excluding `cached_tokens` (`total = prompt + cached + output`), while Gemini REST `fastagent` reports `promptTokenCount` inclusive of `cached_tokens` (`total = prompt + output + thought`). Always compare `non_cached_prompt_plus_output` (and `+ thought`) across harnesses.
+
+### Root causes of H5 Wave A failures
+1. **`collab` `BasePatch` double-apply bug (`h5-agy-auto` `01`, `03`, `04`)**:
+   - In `orchestrator.runCollab`, when the coordinator commits `shared_types.go` (or when Wave 0 merges a patch), `g.BaseSHA()` advances past `g.OrigBaseSHA()`. Each subsequent worker receives both a local worktree `wt` checked out at the new `baseSHA` AND `task.BasePatch = git diff OrigBaseSHA..baseSHA`.
+   - `axbackend.ensureWorkspace` hashes `task.WorkDir` (`wt`) and creates a brand-new remote workspace with `baseSHA` already baked into its root commit (confirmed in `ax-server` logs: `swarm-ws-9340293f71d15025` at `04:27:57Z` for `01`, `swarm-ws-9aaf5b79253cccfc` at `04:30:23Z` for `03`).
+   - `axbackend.RunWorker` then unconditionally calls `syncBasePatch(ws.id, task.BasePatch)` because `task.BasePatch != ""`, running `git apply` of the already-present diff and failing immediately (`already exists in working directory` / `patch does not apply`). All worker sessions were deleted ~0.27s after resume with 0 worker tokens spent (`01` spent only `13,716` coordinator tokens in 39.5s; `03` spent only `11,765` in 25.8s).
+   - For `04-collab-query`, Wave 0 started at `OrigBaseSHA` (`basePatch == ""`) and merged `lexer.go` + `types.go`; Wave 1 then hit the exact same double-apply failure, leaving `parser.go`, `eval.go`, and `agg.go` unimplemented.
+   - `orchestrator.runCollab` also never populated `res.Error` when `res.Merged == 0`, producing the blank `"swarm did not succeed: "` message.
+2. **`05-spec-racefix` timeout in `fastagent` (`h5-fast-3flash-single-05`)**:
+   - `ExecSession` hit the outer 300s `DeadlineExceeded` (`04:25:01Z` -> `04:30:01Z`) and `bench/tier2` killed `ax-swarm` before JSON output, reporting 0 tokens and no per-turn stderr log.
+   - Two latent bugs in `fastagent` can silently hang a 300s run: (a) `execShell` runs `exec.CommandContext(runCtx, "sh", "-c", command)` without `Setpgid`/process-group kill, `WaitDelay`, or a default `go test -timeout`, so a deadlocked test binary (such as `Cache.Swap`'s AB/BA deadlock in `05-spec-racefix`) keeps stdout/stderr pipes open for Go's default 10m timeout even after `sh` is killed at 30s; (b) `DefaultRequestTimeout = 90s` with `defaultMaxHTTPRetries = 4` lets a single stalled turn block up to 450s.
+   - `axbackend.runFastWorker` also did not forward remaining `ctx` deadline as `--timeout` to `ax-swarm-agent` (default `10m`), so `ax-swarm-agent` was never given a chance to flush accumulated tokens on timeout.
