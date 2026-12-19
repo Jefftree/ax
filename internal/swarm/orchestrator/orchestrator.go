@@ -445,6 +445,7 @@ type Config struct {
 	Board               board.Store
 	SwarmID             string
 	BoardRouter         *mcp.SwarmBoardRouter
+	RetainBoard         bool
 	LiveBoardURL        string
 	BoardAdminURL       string
 	BoardAdminToken     string
@@ -470,6 +471,7 @@ type RunResult struct {
 	CancelledSiblings int           `json:"cancelled_siblings"`
 	StalledWorkers    []string      `json:"stalled_workers,omitempty"`
 	Duration          time.Duration `json:"duration"`
+	BoardPersisted    bool          `json:"-"`
 	Error             string        `json:"error,omitempty"`
 }
 
@@ -655,10 +657,17 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 			res.Duration = time.Since(start)
 			return res
 		}
+		if o.cfg.RetainBoard {
+			res.BoardPersisted = true
+		}
 		defer func() {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = o.cfg.BoardRouter.DeleteSwarm(cleanCtx, swarmID)
+			if o.cfg.RetainBoard {
+				_ = o.cfg.BoardRouter.ArchiveSwarm(cleanCtx, swarmID)
+			} else {
+				_ = o.cfg.BoardRouter.DeleteSwarm(cleanCtx, swarmID)
+			}
 		}()
 		if routerStore, ok := o.cfg.BoardRouter.Store(swarmID); ok {
 			b = newInProcMirrorBoardStore(origBoard, routerStore)

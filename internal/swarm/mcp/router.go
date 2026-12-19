@@ -53,6 +53,7 @@ type swarmBoardEntry struct {
 	store     board.Store
 	handler   *HTTPServer
 	tokenHash [32]byte
+	archived  bool
 }
 
 // SwarmBoardRouter serves isolated, per-swarm coordination boards under
@@ -243,10 +244,89 @@ func (r *SwarmBoardRouter) Store(swarmID string) (board.Store, bool) {
 	r.mu.RLock()
 	entry, ok := r.swarms[swarmID]
 	r.mu.RUnlock()
-	if !ok || entry == nil || entry.store == nil {
+	if !ok || entry == nil || entry.store == nil || entry.archived {
 		return nil, false
 	}
 	return entry.store, true
+}
+
+// HasBoard reports whether swarmID has an in-memory live or archived board
+// entry tracked by this router.
+func (r *SwarmBoardRouter) HasBoard(swarmID string) bool {
+	r.mu.RLock()
+	entry, ok := r.swarms[swarmID]
+	r.mu.RUnlock()
+	return ok && entry != nil && entry.store != nil
+}
+
+// ReadBoard returns board entries (with seq > sinceSeq matching filter) and
+// active file-scope claims for swarmID, including archived/post-mortem boards.
+func (r *SwarmBoardRouter) ReadBoard(ctx context.Context, swarmID string, sinceSeq int64, filter board.Filter) ([]board.Entry, []board.Claim, error) {
+	if !validSwarmIDRe.MatchString(swarmID) {
+		return nil, nil, fmt.Errorf("invalid swarm_id %q", swarmID)
+	}
+	r.mu.RLock()
+	entry, ok := r.swarms[swarmID]
+	r.mu.RUnlock()
+	if ok && entry != nil && entry.store != nil {
+		entries, err := entry.store.Read(ctx, sinceSeq, filter)
+		if err != nil {
+			return nil, nil, err
+		}
+		claims, err := entry.store.ListClaims(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return entries, claims, nil
+	}
+	if r.pool == nil {
+		return nil, nil, ErrSwarmNotFound
+	}
+	ps, err := board.NewPostgresStoreWithOptions(ctx, r.pool, swarmID, board.PostgresOptions{
+		SkipSchemaInit: true,
+		DisableListen:  true,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = ps.Close() }()
+	entries, err := ps.Read(ctx, sinceSeq, filter)
+	if err != nil {
+		return nil, nil, err
+	}
+	claims, err := ps.ListClaims(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return entries, claims, nil
+}
+
+// ArchiveSwarm disables live worker HTTP access for swarmID while retaining
+// persisted board entries and claims for post-mortem inspection via ReadBoard.
+func (r *SwarmBoardRouter) ArchiveSwarm(ctx context.Context, swarmID string) error {
+	r.mu.Lock()
+	entry, ok := r.swarms[swarmID]
+	if r.pool != nil {
+		if ok {
+			delete(r.swarms, swarmID)
+		}
+		r.mu.Unlock()
+		var errs []error
+		if ok && entry != nil && entry.store != nil {
+			if err := entry.store.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if _, err := r.pool.Exec(ctx, "DELETE FROM swarm_boards WHERE swarm_id = $1", swarmID); err != nil {
+			errs = append(errs, fmt.Errorf("archive swarm registration: %w", err))
+		}
+		return errors.Join(errs...)
+	}
+	if ok && entry != nil {
+		entry.archived = true
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 func (r *SwarmBoardRouter) handleDeleteSwarm(w http.ResponseWriter, req *http.Request, swarmID string) {
@@ -261,6 +341,10 @@ func (r *SwarmBoardRouter) handleDeleteSwarm(w http.ResponseWriter, req *http.Re
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if entry.archived {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "swarm not found"})
 		return
 	}
 	tok := bearerFromRequest(req)
@@ -313,6 +397,10 @@ func (r *SwarmBoardRouter) handleSwarmRequest(w http.ResponseWriter, req *http.R
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if entry.archived {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "swarm not found"})
 		return
 	}
 	cloned := req.Clone(req.Context())

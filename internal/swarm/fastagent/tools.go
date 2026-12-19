@@ -778,8 +778,12 @@ func (t *toolbox) execShellWithStderr(ctx context.Context, command string, timeo
 	rawCombined := combined.String()
 	rawStderr := stderrBuf.String()
 	isTimeout := errors.Is(runCtx.Err(), context.DeadlineExceeded)
-	if (isTimeout || err != nil) && len(rawCombined) > goTestCompactThreshold && goTestCmdRe.MatchString(command) {
-		rawCombined = compactGoTestOutput(rawCombined)
+	if isTimeout || err != nil {
+		if len(rawCombined) > goTestCompactThreshold && goTestCmdRe.MatchString(command) {
+			rawCombined = compactGoTestOutput(rawCombined)
+		} else if HasGoroutineDeadlockDump(rawCombined) {
+			rawCombined = DistillGoroutineDump(rawCombined)
+		}
 	}
 	out := truncateHeadTail(rawCombined, maxCmdOutBytes)
 	stderrOut := truncateHeadTail(rawStderr, maxCmdOutBytes)
@@ -850,6 +854,9 @@ func isGoTestDangerLine(line string) bool {
 // `WARNING: DATA RACE` blocks, `--- FAIL:` blocks, `panic:` stacks, and
 // package summary lines verbatim.
 func compactGoTestOutput(output string) string {
+	if HasGoroutineDeadlockDump(output) {
+		return DistillGoroutineDump(output)
+	}
 	lines := strings.Split(output, "\n")
 	passedTop := make(map[string]bool)
 	failedTop := make(map[string]bool)

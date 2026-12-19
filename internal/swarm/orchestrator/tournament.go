@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/gate"
 )
 
@@ -846,6 +847,9 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	}
 
 	mat = parseGoTestMatrix(testOut, true, testErr)
+	if !mat.testCmdOK {
+		mat.output = fastagent.DistillGoroutineDump(mat.output)
+	}
 	mat.apiViolations = apiViolations
 	mat.vetOK = vetOK
 	mat.vetIssues = vetIssues
@@ -999,6 +1003,9 @@ func (o *Orchestrator) runTournamentSynthRound(
 			}
 		}
 		synthMatrix = parseGoTestMatrix(testOut, true, testErr)
+		if !synthMatrix.testCmdOK {
+			synthMatrix.output = fastagent.DistillGoroutineDump(synthMatrix.output)
+		}
 		synthMatrix.vetOK = vetErr == nil
 		if !synthMatrix.vetOK {
 			synthMatrix.vetIssues = countVetIssues(vetOut)
@@ -1143,7 +1150,7 @@ func buildTournamentSynthPrompt(
 	if best.matrix.hasDataRace {
 		sb.WriteString("Data race detected under `go test -race`.\n")
 	}
-	if out := strings.TrimSpace(best.matrix.output); out != "" {
+	if out := fastagent.DistillGoroutineDump(strings.TrimSpace(best.matrix.output)); out != "" {
 		fmt.Fprintf(&sb, "\nCurrent test / compiler output:\n```\n%s\n```\n", truncateHeadTailError(out, maxRepairOutputBytes))
 	}
 

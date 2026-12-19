@@ -52,6 +52,8 @@ Subcommands:
   list [--state <state>]  List swarms in the active atespace
   watch <id>              Stream real-time events for a swarm until completion
   diff <id>               Fetch (or --apply <dir>) the verified unified diff for a swarm
+  board <id>              Inspect a swarm's coordination board entries and active file claims
+  metrics [<id>]          Show token, cache, and outcome metrics for a swarm or the atespace
   cancel <id>             Cancel a pending or running swarm`
 
 const swarmMaxMsgBytes = 32 * 1024 * 1024
@@ -63,7 +65,7 @@ func isSwarmHelpOrEmpty(args []string) (help bool, err error) {
 	switch args[0] {
 	case "-h", "--help", "help":
 		return true, nil
-	case "run", "get", "list", "watch", "diff", "cancel":
+	case "run", "get", "list", "watch", "diff", "board", "metrics", "cancel":
 		return false, nil
 	default:
 		return true, fmt.Errorf("unknown swarm subcommand %q", args[0])
@@ -114,6 +116,10 @@ func executeSwarmSubcommand(ctx context.Context, sc v1alpha1.SwarmServiceClient,
 		return runSwarmWatch(ctx, sc, atespace, args, stdout)
 	case "diff":
 		return runSwarmDiff(ctx, sc, atespace, args, stdout, stderr)
+	case "board":
+		return runSwarmBoard(ctx, sc, atespace, args, stdout)
+	case "metrics":
+		return runSwarmMetrics(ctx, sc, atespace, args, stdout)
 	case "cancel":
 		return runSwarmCancel(ctx, sc, atespace, args, stdout)
 	default:
@@ -512,6 +518,384 @@ func runSwarmCancel(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespac
 	return nil
 }
 
+type swarmBoardEntryJSON struct {
+	Seq       int64             `json:"seq"`
+	Kind      string            `json:"kind"`
+	From      string            `json:"from"`
+	To        string            `json:"to,omitempty"`
+	Body      string            `json:"body"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+	CreatedAt string            `json:"created_at,omitempty"`
+}
+
+type swarmBoardClaimJSON struct {
+	Worker    string   `json:"worker"`
+	Paths     []string `json:"paths"`
+	ExpiresAt string   `json:"expires_at,omitempty"`
+}
+
+type swarmBoardJSON struct {
+	SwarmID string                `json:"swarm_id"`
+	State   string                `json:"state"`
+	Entries []swarmBoardEntryJSON `json:"entries"`
+	Claims  []swarmBoardClaimJSON `json:"claims"`
+}
+
+func runSwarmBoard(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ax swarm board", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	kind := fs.String("kind", "", "filter by entry kind: finding, message, or artifact")
+	sinceSeq := fs.Int64("since-seq", 0, "show entries with seq > since-seq")
+	asJSON := fs.Bool("json", false, "emit structured JSON output")
+
+	id, err := parseOnePositional(fs, args, "swarm id")
+	if err != nil {
+		return err
+	}
+	resp, err := sc.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{
+		Atespace: atespace,
+		Id:       id,
+		Kind:     strings.TrimSpace(*kind),
+		SinceSeq: *sinceSeq,
+	})
+	if err != nil {
+		return fmt.Errorf("get swarm board %s: %w", id, err)
+	}
+
+	if *asJSON {
+		out := swarmBoardJSON{
+			SwarmID: resp.GetSwarmId(),
+			State:   formatSwarmState(resp.GetState()),
+			Entries: make([]swarmBoardEntryJSON, 0, len(resp.GetEntries())),
+			Claims:  make([]swarmBoardClaimJSON, 0, len(resp.GetClaims())),
+		}
+		for _, e := range resp.GetEntries() {
+			ej := swarmBoardEntryJSON{
+				Seq:      e.GetSeq(),
+				Kind:     e.GetKind(),
+				From:     e.GetFrom(),
+				To:       e.GetTo(),
+				Body:     e.GetBody(),
+				Metadata: e.GetMetadata(),
+			}
+			if e.GetCreatedAt() != nil {
+				ej.CreatedAt = e.GetCreatedAt().AsTime().UTC().Format(time.RFC3339)
+			}
+			out.Entries = append(out.Entries, ej)
+		}
+		for _, c := range resp.GetClaims() {
+			cj := swarmBoardClaimJSON{
+				Worker: c.GetWorker(),
+				Paths:  c.GetPaths(),
+			}
+			if c.GetExpiresAt() != nil {
+				cj.ExpiresAt = c.GetExpiresAt().AsTime().UTC().Format(time.RFC3339)
+			}
+			out.Claims = append(out.Claims, cj)
+		}
+		raw, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(stdout, string(raw))
+		return nil
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Swarm: %s (%s)\n", resp.GetSwarmId(), formatSwarmState(resp.GetState()))
+	entries := resp.GetEntries()
+	if len(entries) == 0 {
+		_, _ = fmt.Fprintln(stdout, "Entries (0): none")
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Entries (%d):\n", len(entries))
+		for _, e := range entries {
+			ts := "--:--:--"
+			if e.GetCreatedAt() != nil {
+				ts = e.GetCreatedAt().AsTime().Local().Format("15:04:05")
+			}
+			target := e.GetTo()
+			if target == "" {
+				target = "@all"
+			}
+			_, _ = fmt.Fprintf(stdout, "  #%d [%s] %-8s %s -> %s\n", e.GetSeq(), ts, e.GetKind(), e.GetFrom(), target)
+			for _, line := range strings.Split(strings.TrimRight(e.GetBody(), "\n"), "\n") {
+				_, _ = fmt.Fprintf(stdout, "    %s\n", line)
+			}
+		}
+	}
+
+	claims := resp.GetClaims()
+	if len(claims) == 0 {
+		_, _ = fmt.Fprintln(stdout, "Active Claims (0): none")
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Active Claims (%d):\n", len(claims))
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		for _, c := range claims {
+			exp := ""
+			if c.GetExpiresAt() != nil {
+				exp = c.GetExpiresAt().AsTime().UTC().Format(time.RFC3339)
+			}
+			_, _ = fmt.Fprintf(tw, "  %s\t%s\texpires %s\n", c.GetWorker(), strings.Join(c.GetPaths(), ", "), exp)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type swarmSingleMetricsJSON struct {
+	SwarmID           string  `json:"swarm_id"`
+	State             string  `json:"state"`
+	Strategy          string  `json:"strategy"`
+	Workers           int32   `json:"workers"`
+	DurationSeconds   float64 `json:"duration_seconds"`
+	TotalTokens       int64   `json:"total_tokens"`
+	PromptTokens      int64   `json:"prompt_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CachedTokens      int64   `json:"cached_tokens"`
+	ThoughtTokens     int64   `json:"thought_tokens"`
+	NonCachedTokens   int64   `json:"non_cached_tokens"`
+	CacheHitPercent   float64 `json:"cache_hit_percent"`
+	Merged            int32   `json:"merged"`
+	Rejected          int32   `json:"rejected"`
+	CancelledSiblings int32   `json:"cancelled_siblings"`
+	BestScore         float64 `json:"best_score"`
+	BestWorker        string  `json:"best_worker,omitempty"`
+}
+
+type swarmStrategyMetricsJSON struct {
+	Strategy    string  `json:"strategy"`
+	Count       int     `json:"count"`
+	Succeeded   int     `json:"succeeded"`
+	Failed      int     `json:"failed"`
+	TotalTokens int64   `json:"total_tokens"`
+	AvgTokens   float64 `json:"avg_tokens"`
+}
+
+type swarmFleetMetricsJSON struct {
+	Atespace          string                     `json:"atespace"`
+	TotalSwarms       int                        `json:"total_swarms"`
+	Succeeded         int                        `json:"succeeded"`
+	Failed            int                        `json:"failed"`
+	Cancelled         int                        `json:"cancelled"`
+	Running           int                        `json:"running"`
+	Pending           int                        `json:"pending"`
+	PassRatePercent   float64                    `json:"pass_rate_percent"`
+	TotalTokens       int64                      `json:"total_tokens"`
+	NonCachedTokens   int64                      `json:"non_cached_tokens"`
+	CachedTokens      int64                      `json:"cached_tokens"`
+	CacheHitPercent   float64                    `json:"cache_hit_percent"`
+	AvgTokens         float64                    `json:"avg_tokens"`
+	AvgDurationSec    float64                    `json:"avg_duration_seconds"`
+	Merged            int64                      `json:"merged"`
+	Rejected          int64                      `json:"rejected"`
+	CancelledSiblings int64                      `json:"cancelled_siblings"`
+	Strategies        []swarmStrategyMetricsJSON `json:"strategies"`
+}
+
+func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ax swarm metrics", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateFlag := fs.String("state", "", "filter fleet metrics by state: pending, running, succeeded, failed, or cancelled")
+	limit := fs.Int("limit", 100, "maximum number of swarms to aggregate")
+	asJSON := fs.Bool("json", false, "emit structured JSON output")
+
+	id, err := parseOptionalPositional(fs, args, "swarm id")
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		sw, err := sc.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Atespace: atespace, Id: id})
+		if err != nil {
+			return fmt.Errorf("get swarm %s: %w", id, err)
+		}
+		strategy := sw.GetResolvedStrategy()
+		if strategy == "" {
+			strategy = sw.GetMode()
+		}
+		var durSec float64
+		if sw.GetStartTime() != nil && sw.GetFinishTime() != nil {
+			durSec = max(sw.GetFinishTime().AsTime().Sub(sw.GetStartTime().AsTime()).Seconds(), 0)
+		}
+		var cachePct float64
+		if sw.GetPromptTokens() > 0 {
+			cachePct = float64(sw.GetCachedTokens()) * 100.0 / float64(sw.GetPromptTokens())
+		} else if sw.GetTotalTokens() > 0 {
+			cachePct = float64(sw.GetCachedTokens()) * 100.0 / float64(sw.GetTotalTokens())
+		}
+		m := swarmSingleMetricsJSON{
+			SwarmID:           sw.GetId(),
+			State:             formatSwarmState(sw.GetState()),
+			Strategy:          strategy,
+			Workers:           sw.GetWorkers(),
+			DurationSeconds:   durSec,
+			TotalTokens:       sw.GetTotalTokens(),
+			PromptTokens:      sw.GetPromptTokens(),
+			OutputTokens:      sw.GetOutputTokens(),
+			CachedTokens:      sw.GetCachedTokens(),
+			ThoughtTokens:     sw.GetThoughtTokens(),
+			NonCachedTokens:   sw.GetNonCachedTokens(),
+			CacheHitPercent:   cachePct,
+			Merged:            sw.GetMerged(),
+			Rejected:          sw.GetRejected(),
+			CancelledSiblings: sw.GetCancelledSiblings(),
+			BestScore:         sw.GetBestScore(),
+			BestWorker:        sw.GetBestWorker(),
+		}
+		if *asJSON {
+			raw, err := json.MarshalIndent(m, "", "  ")
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(stdout, string(raw))
+			return nil
+		}
+		_, _ = fmt.Fprintf(stdout, "Swarm:             %s (%s)\n", m.SwarmID, m.State)
+		_, _ = fmt.Fprintf(stdout, "Strategy:          %s (workers=%d)\n", m.Strategy, m.Workers)
+		_, _ = fmt.Fprintf(stdout, "Duration:          %.1fs\n", m.DurationSeconds)
+		_, _ = fmt.Fprintf(stdout, "Tokens:            %d total (%d non-cached, %d cached, %.1f%% cache hit)\n",
+			m.TotalTokens, m.NonCachedTokens, m.CachedTokens, m.CacheHitPercent)
+		_, _ = fmt.Fprintf(stdout, "Token Breakdown:   prompt=%d output=%d thought=%d\n",
+			m.PromptTokens, m.OutputTokens, m.ThoughtTokens)
+		_, _ = fmt.Fprintf(stdout, "Patches:           merged=%d rejected=%d cancelled_siblings=%d\n",
+			m.Merged, m.Rejected, m.CancelledSiblings)
+		_, _ = fmt.Fprintf(stdout, "Best Score:        %.4f", m.BestScore)
+		if m.BestWorker != "" {
+			_, _ = fmt.Fprintf(stdout, " (%s)", m.BestWorker)
+		}
+		_, _ = fmt.Fprintln(stdout)
+		return nil
+	}
+
+	st, err := parseSwarmState(*stateFlag)
+	if err != nil {
+		return err
+	}
+	resp, err := sc.ListSwarms(ctx, &v1alpha1.ListSwarmsRequest{
+		Atespace: atespace,
+		State:    st,
+		PageSize: int32(*limit),
+	})
+	if err != nil {
+		return fmt.Errorf("list swarms: %w", err)
+	}
+
+	fleet := swarmFleetMetricsJSON{
+		Atespace:    atespace,
+		TotalSwarms: len(resp.GetSwarms()),
+	}
+	var (
+		totalPrompt int64
+		totalDurSec float64
+		durSamples  int
+		byStrategy  = make(map[string]*swarmStrategyMetricsJSON)
+	)
+	for _, sw := range resp.GetSwarms() {
+		switch sw.GetState() {
+		case v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED:
+			fleet.Succeeded++
+		case v1alpha1.SwarmState_SWARM_STATE_FAILED:
+			fleet.Failed++
+		case v1alpha1.SwarmState_SWARM_STATE_CANCELLED:
+			fleet.Cancelled++
+		case v1alpha1.SwarmState_SWARM_STATE_RUNNING:
+			fleet.Running++
+		case v1alpha1.SwarmState_SWARM_STATE_PENDING:
+			fleet.Pending++
+		}
+		fleet.TotalTokens += sw.GetTotalTokens()
+		fleet.NonCachedTokens += sw.GetNonCachedTokens()
+		fleet.CachedTokens += sw.GetCachedTokens()
+		totalPrompt += sw.GetPromptTokens()
+		fleet.Merged += int64(sw.GetMerged())
+		fleet.Rejected += int64(sw.GetRejected())
+		fleet.CancelledSiblings += int64(sw.GetCancelledSiblings())
+		if sw.GetStartTime() != nil && sw.GetFinishTime() != nil {
+			totalDurSec += max(sw.GetFinishTime().AsTime().Sub(sw.GetStartTime().AsTime()).Seconds(), 0)
+			durSamples++
+		}
+		strat := sw.GetResolvedStrategy()
+		if strat == "" {
+			strat = sw.GetMode()
+		}
+		if strat == "" {
+			strat = "unknown"
+		}
+		sm := byStrategy[strat]
+		if sm == nil {
+			sm = &swarmStrategyMetricsJSON{Strategy: strat}
+			byStrategy[strat] = sm
+		}
+		sm.Count++
+		sm.TotalTokens += sw.GetTotalTokens()
+		if sw.GetState() == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+			sm.Succeeded++
+		} else if sw.GetState() == v1alpha1.SwarmState_SWARM_STATE_FAILED {
+			sm.Failed++
+		}
+	}
+	terminal := fleet.Succeeded + fleet.Failed + fleet.Cancelled
+	if terminal > 0 {
+		fleet.PassRatePercent = float64(fleet.Succeeded) * 100.0 / float64(terminal)
+	}
+	if fleet.TotalSwarms > 0 {
+		fleet.AvgTokens = float64(fleet.TotalTokens) / float64(fleet.TotalSwarms)
+	}
+	if totalPrompt > 0 {
+		fleet.CacheHitPercent = float64(fleet.CachedTokens) * 100.0 / float64(totalPrompt)
+	} else if fleet.TotalTokens > 0 {
+		fleet.CacheHitPercent = float64(fleet.CachedTokens) * 100.0 / float64(fleet.TotalTokens)
+	}
+	if durSamples > 0 {
+		fleet.AvgDurationSec = totalDurSec / float64(durSamples)
+	}
+	stratNames := make([]string, 0, len(byStrategy))
+	for name := range byStrategy {
+		stratNames = append(stratNames, name)
+	}
+	sort.Strings(stratNames)
+	fleet.Strategies = make([]swarmStrategyMetricsJSON, 0, len(stratNames))
+	for _, name := range stratNames {
+		sm := byStrategy[name]
+		if sm.Count > 0 {
+			sm.AvgTokens = float64(sm.TotalTokens) / float64(sm.Count)
+		}
+		fleet.Strategies = append(fleet.Strategies, *sm)
+	}
+
+	if *asJSON {
+		raw, err := json.MarshalIndent(fleet, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(stdout, string(raw))
+		return nil
+	}
+	if fleet.TotalSwarms == 0 {
+		_, _ = fmt.Fprintf(stdout, "No swarms found in atespace %q.\n", atespace)
+		return nil
+	}
+	_, _ = fmt.Fprintf(stdout, "Atespace:          %s\n", fleet.Atespace)
+	_, _ = fmt.Fprintf(stdout, "Swarms:            %d total (succeeded=%d failed=%d cancelled=%d running=%d pending=%d, pass_rate=%.1f%%)\n",
+		fleet.TotalSwarms, fleet.Succeeded, fleet.Failed, fleet.Cancelled, fleet.Running, fleet.Pending, fleet.PassRatePercent)
+	_, _ = fmt.Fprintf(stdout, "Tokens:            %d total (avg=%.0f/swarm, non_cached=%d, cached=%d, cache_hit=%.1f%%)\n",
+		fleet.TotalTokens, fleet.AvgTokens, fleet.NonCachedTokens, fleet.CachedTokens, fleet.CacheHitPercent)
+	_, _ = fmt.Fprintf(stdout, "Avg Duration:      %.1fs\n", fleet.AvgDurationSec)
+	_, _ = fmt.Fprintf(stdout, "Patches:           merged=%d rejected=%d cancelled_siblings=%d\n",
+		fleet.Merged, fleet.Rejected, fleet.CancelledSiblings)
+	if len(fleet.Strategies) > 0 {
+		_, _ = fmt.Fprintln(stdout, "\nBy Strategy:")
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "  STRATEGY\tCOUNT\tSUCCEEDED\tFAILED\tTOTAL_TOKENS\tAVG_TOKENS")
+		for _, sm := range fleet.Strategies {
+			_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%d\t%d\t%.0f\n",
+				sm.Strategy, sm.Count, sm.Succeeded, sm.Failed, sm.TotalTokens, sm.AvgTokens)
+		}
+		return tw.Flush()
+	}
+	return nil
+}
+
 func streamEventsToWriter(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace, id string, sinceSeq int64, w io.Writer) error {
 	shortID := id
 	if len(shortID) > 8 {
@@ -656,6 +1040,27 @@ func parseOnePositional(fs *flag.FlagSet, args []string, label string) (string, 
 	}
 	if len(pos) != 1 {
 		return "", fmt.Errorf("expected one %s, got %d", label, len(pos))
+	}
+	return pos[0], nil
+}
+
+func parseOptionalPositional(fs *flag.FlagSet, args []string, label string) (string, error) {
+	var pos []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return "", err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+	if len(pos) > 1 {
+		return "", fmt.Errorf("expected at most one %s, got %d", label, len(pos))
+	}
+	if len(pos) == 0 {
+		return "", nil
 	}
 	return pos[0], nil
 }

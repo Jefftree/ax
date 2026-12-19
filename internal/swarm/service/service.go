@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,10 +112,11 @@ type Service struct {
 	tempBaseDir    string
 	defaultTimeout time.Duration
 
-	runMu  sync.Mutex
-	runs   map[swarmKey]*activeRun
-	closed bool
-	wg     sync.WaitGroup
+	runMu        sync.Mutex
+	runs         map[swarmKey]*activeRun
+	activeBoards map[swarmKey]board.Store
+	closed       bool
+	wg           sync.WaitGroup
 
 	subMu   sync.Mutex
 	subs    map[swarmKey]map[uint64]*eventSub
@@ -152,6 +154,7 @@ func New(opts Options) *Service {
 		tempBaseDir:    tempBase,
 		defaultTimeout: defTimeout,
 		runs:           make(map[swarmKey]*activeRun),
+		activeBoards:   make(map[swarmKey]board.Store),
 		subs:           make(map[swarmKey]map[uint64]*eventSub),
 	}
 	if s.verifyFactory == nil {
@@ -517,6 +520,148 @@ func (s *Service) StreamSwarmEvents(req *v1alpha1.StreamSwarmEventsRequest, stre
 	}
 }
 
+// GetSwarmBoard returns the coordination board entries and active file-scope
+// claims for a swarm, supporting both live inspection and post-mortem queries
+// after swarm completion.
+func (s *Service) GetSwarmBoard(ctx context.Context, req *v1alpha1.GetSwarmBoardRequest) (*v1alpha1.GetSwarmBoardResponse, error) {
+	if req == nil || strings.TrimSpace(req.GetId()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	if req.GetSinceSeq() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "since_seq must be non-negative")
+	}
+	kindStr := strings.ToLower(strings.TrimSpace(req.GetKind()))
+	var kind board.Kind
+	if kindStr != "" {
+		kind = board.Kind(kindStr)
+		if !board.ValidKind(kind) {
+			return nil, status.Errorf(codes.InvalidArgument, "unsupported board kind %q (want finding, message, or artifact)", req.GetKind())
+		}
+	}
+
+	space := defaultAtespace(req.GetAtespace())
+	id := strings.TrimSpace(req.GetId())
+	rec, err := s.store.GetSwarm(ctx, space, id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "swarm %q not found", id)
+		}
+		return nil, status.Errorf(codes.Internal, "getting swarm: %v", err)
+	}
+
+	filter := board.Filter{Kind: kind}
+	sinceSeq := req.GetSinceSeq()
+	entries, claims, err := s.readSwarmBoard(ctx, swarmKey{atespace: space, id: id}, sinceSeq, filter)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "reading swarm board: %v", err)
+	}
+
+	return &v1alpha1.GetSwarmBoardResponse{
+		SwarmId: id,
+		State:   rec.Swarm.GetState(),
+		Entries: toProtoBoardEntries(entries),
+		Claims:  toProtoBoardClaims(claims),
+	}, nil
+}
+
+func (s *Service) readSwarmBoard(ctx context.Context, key swarmKey, sinceSeq int64, filter board.Filter) ([]board.Entry, []board.Claim, error) {
+	if s.opts.BoardRouter != nil && s.opts.BoardRouter.HasBoard(key.id) {
+		return s.opts.BoardRouter.ReadBoard(ctx, key.id, sinceSeq, filter)
+	}
+
+	s.runMu.Lock()
+	active := s.activeBoards[key]
+	s.runMu.Unlock()
+	if active != nil {
+		entries, err := active.Read(ctx, sinceSeq, filter)
+		if err != nil {
+			return nil, nil, err
+		}
+		claims, err := active.ListClaims(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return entries, claims, nil
+	}
+
+	if s.opts.BoardRouter != nil {
+		entries, claims, err := s.opts.BoardRouter.ReadBoard(ctx, key.id, sinceSeq, filter)
+		if err == nil {
+			return entries, claims, nil
+		}
+		if !errors.Is(err, mcp.ErrSwarmNotFound) {
+			return nil, nil, err
+		}
+	}
+
+	return s.store.GetBoard(ctx, key.atespace, key.id, sinceSeq, filter)
+}
+
+func toProtoBoardEntries(entries []board.Entry) []*v1alpha1.SwarmBoardEntry {
+	out := make([]*v1alpha1.SwarmBoardEntry, 0, len(entries))
+	for _, e := range entries {
+		pe := &v1alpha1.SwarmBoardEntry{
+			Seq:  e.Seq,
+			Kind: string(e.Kind),
+			From: e.From,
+			To:   e.To,
+			Body: e.Body,
+		}
+		if len(e.Metadata) > 0 {
+			pe.Metadata = make(map[string]string, len(e.Metadata))
+			for k, v := range e.Metadata {
+				pe.Metadata[k] = v
+			}
+		}
+		if !e.CreatedAt.IsZero() {
+			pe.CreatedAt = timestamppb.New(e.CreatedAt.UTC())
+		}
+		out = append(out, pe)
+	}
+	return out
+}
+
+func toProtoBoardClaims(claims []board.Claim) []*v1alpha1.SwarmBoardClaim {
+	if len(claims) == 0 {
+		return nil
+	}
+	type grouped struct {
+		paths     []string
+		expiresAt time.Time
+	}
+	byWorker := make(map[string]*grouped)
+	for _, c := range claims {
+		g := byWorker[c.Owner]
+		if g == nil {
+			g = &grouped{expiresAt: c.ExpiresAt}
+			byWorker[c.Owner] = g
+		}
+		g.paths = append(g.paths, c.Path)
+		if c.ExpiresAt.After(g.expiresAt) {
+			g.expiresAt = c.ExpiresAt
+		}
+	}
+	workers := make([]string, 0, len(byWorker))
+	for w := range byWorker {
+		workers = append(workers, w)
+	}
+	sort.Strings(workers)
+	out := make([]*v1alpha1.SwarmBoardClaim, 0, len(workers))
+	for _, w := range workers {
+		g := byWorker[w]
+		sort.Strings(g.paths)
+		pc := &v1alpha1.SwarmBoardClaim{
+			Worker: w,
+			Paths:  g.paths,
+		}
+		if !g.expiresAt.IsZero() {
+			pc.ExpiresAt = timestamppb.New(g.expiresAt.UTC())
+		}
+		out = append(out, pc)
+	}
+	return out
+}
+
 func (s *Service) executeSwarm(
 	runCtx context.Context,
 	key swarmKey,
@@ -703,7 +848,34 @@ func (s *Service) executeSwarm(
 
 	// Mirror board events synchronously into swarm_events + live pubsub.
 	localBoard := board.NewMemoryStore()
-	defer func() { _ = localBoard.Close() }()
+	s.runMu.Lock()
+	s.activeBoards[key] = localBoard
+	s.runMu.Unlock()
+	boardFlushed := false
+	flushLocalBoard := func() {
+		if boardFlushed {
+			return
+		}
+		boardFlushed = true
+		if !res.BoardPersisted {
+			fctx, fcancel := context.WithTimeout(context.Background(), persistCleanupTimeout)
+			entries, rerr := localBoard.Read(fctx, 0, board.Filter{})
+			claims, cerr := localBoard.ListClaims(fctx)
+			if rerr == nil && cerr == nil && (len(entries) > 0 || len(claims) > 0) {
+				if serr := s.store.SaveBoard(fctx, key.atespace, key.id, entries, claims); serr != nil {
+					slog.Warn("persisting swarm board snapshot", "swarm_id", key.id, "error", serr)
+				}
+			}
+			fcancel()
+		}
+		s.runMu.Lock()
+		delete(s.activeBoards, key)
+		s.runMu.Unlock()
+	}
+	defer func() {
+		flushLocalBoard()
+		_ = localBoard.Close()
+	}()
 	mirroredBoard := &eventMirrorBoard{
 		local:   localBoard,
 		service: s,
@@ -811,6 +983,7 @@ func (s *Service) executeSwarm(
 		Board:               mirroredBoard,
 		SwarmID:             key.id,
 		BoardRouter:         s.opts.BoardRouter,
+		RetainBoard:         true,
 		LiveBoardURL:        liveBoardURL,
 		Backend:             trackedBackend,
 	})
@@ -820,6 +993,7 @@ func (s *Service) executeSwarm(
 	}
 
 	res = orch.Run(execCtx)
+	flushLocalBoard()
 
 	// Capture final unified diff relative to baseline commit.
 	diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)

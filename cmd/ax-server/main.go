@@ -86,6 +86,8 @@ func main() {
 		runnerVolumeImage       string
 		uniharnessImage         string
 		fastAgentImage          string
+		warmPoolSize            int
+		warmPoolGateway         string
 		idleSuspendGrace        time.Duration
 		uniharnessAllowBypass   bool
 		uniharnessAllowExec     bool
@@ -109,6 +111,8 @@ func main() {
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
 	flag.StringVar(&fastAgentImage, "fast-agent-image", "", "Optional digest-pinned slim worker image for AgentService sessions with agent=fast (defaults to --uniharness-image; env: AX_FAST_AGENT_IMAGE)")
+	flag.IntVar(&warmPoolSize, "warm-pool-size", 0, "Number of pre-booted warm standby fast-agent actor tasks to maintain (0 disables; env: AX_WARM_POOL_SIZE)")
+	flag.StringVar(&warmPoolGateway, "warm-pool-gateway", defaultagent.DefaultWarmPoolGateway, "Gateway name bound to pre-warmed standby fast-agent actor tasks (env: AX_WARM_POOL_GATEWAY)")
 	flag.DurationVar(&idleSuspendGrace, "idle-suspend-grace", 60*time.Second, "Grace period before suspending an idle AgentService session task (0 = immediate, negative = disabled)")
 	flag.BoolVar(&uniharnessAllowBypass, "uniharness-allow-bypass", true, "Pass -allow-bypass when launching uniharness inside session tasks")
 	flag.BoolVar(&uniharnessAllowExec, "uniharness-allow-exec", true, "Allow ExecSession RPC on debug-enabled AgentService sessions")
@@ -145,6 +149,17 @@ func main() {
 	if envImage := os.Getenv("AX_FAST_AGENT_IMAGE"); envImage != "" {
 		fastAgentImage = envImage
 	}
+	if envWarmSize := strings.TrimSpace(os.Getenv("AX_WARM_POOL_SIZE")); envWarmSize != "" {
+		parsedSize, err := strconv.Atoi(envWarmSize)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid AX_WARM_POOL_SIZE %q: %v\n", envWarmSize, err)
+			os.Exit(1)
+		}
+		warmPoolSize = parsedSize
+	}
+	if envWarmGW := strings.TrimSpace(os.Getenv("AX_WARM_POOL_GATEWAY")); envWarmGW != "" {
+		warmPoolGateway = envWarmGW
+	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
@@ -164,6 +179,10 @@ func main() {
 			slog.Error("invalid fast agent image", "error", err)
 			os.Exit(1)
 		}
+	}
+	if warmPoolSize < 0 {
+		slog.Error("invalid warm pool size", "warmPoolSize", warmPoolSize)
+		os.Exit(1)
 	}
 	if err := validateRouterURL(routerURL); err != nil {
 		slog.Error("invalid router URL", "error", err)
@@ -250,6 +269,8 @@ func main() {
 		AllowBypass:             uniharnessAllowBypass,
 		AllowExec:               uniharnessAllowExec,
 		DefaultSnapshotFidelity: parsedFidelity,
+		WarmPoolSize:            warmPoolSize,
+		WarmPoolGateway:         warmPoolGateway,
 	})
 	defer agents.Close()
 	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), agents)

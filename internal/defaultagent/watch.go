@@ -120,7 +120,7 @@ func (w *watcher) follow(ctx context.Context) error {
 		}
 		w.state, w.rec = state, rec
 	}
-	name := SessionTaskName(id)
+	name := taskNameForState(id, w.state)
 	task, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: space, Name: name})
 	if status.Code(err) == codes.NotFound {
 		return w.interrupt(ctx, "session task was deleted")

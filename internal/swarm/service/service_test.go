@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/mcp"
 	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -827,5 +829,188 @@ func TestSwarmServiceHeterogeneousRoutingValidationAndImageSelection(t *testing.
 	}
 	if tasks["spec-2"].Model != "gemini-4-neon" || tasks["spec-2"].Agent != "agy" {
 		t.Fatalf("spec-2 = (%q, %q), want (gemini-4-neon, agy)", tasks["spec-2"].Model, tasks["spec-2"].Agent)
+	}
+}
+
+func TestSwarmServiceGetSwarmBoardPostMortemAndFiltering(t *testing.T) {
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	t.Cleanup(func() { _ = router.Close() })
+	httpSrv := httptest.NewServer(router)
+	t.Cleanup(httpSrv.Close)
+
+	var workerToken atomic.Value
+	svc := New(Options{
+		Store:              NewMemorySwarmStore(),
+		BoardRouter:        router,
+		LiveBoardPublicURL: httpSrv.URL,
+		TempBaseDir:        t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				if task.LiveBoardURL != "" && task.Token != "" {
+					workerToken.Store(task.Token)
+					cl := mcp.NewClient(task.LiveBoardURL, task.Token, task.WorkerID)
+					_, _ = cl.Post(ctx, board.KindFinding, "@all", "root cause: Add subtracted instead of added")
+					_, _ = cl.Claim(ctx, []string{"calc.go", "calc_test.go"}, 5*time.Minute)
+				}
+				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
+					return orchestrator.WorkerResult{}, err
+				}
+				return orchestrator.WorkerResult{Summary: "fixed Add", Tokens: 200}, nil
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// NotFound and InvalidArgument checks.
+	if _, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: "does-not-exist"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("missing swarm code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: "swarm-board-1", Kind: "bogus"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid kind code = %v, want InvalidArgument", status.Code(err))
+	}
+
+	withTW := false
+	withSA := false
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-board-1",
+		Prompt:          "Fix Add bug in calc.go",
+		Mode:            "speculative",
+		Workers:         2,
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	for {
+		if _, err := st.Recv(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+	}
+
+	// Post-completion worker HTTP writes must be rejected once archived.
+	if tok, _ := workerToken.Load().(string); tok != "" {
+		postClient := mcp.NewClient(httpSrv.URL+"/swarms/"+sw.GetId(), tok, "late-worker")
+		if _, err := postClient.Post(ctx, board.KindFinding, "@all", "late write"); err == nil {
+			t.Fatal("expected archived board to reject post-completion worker HTTP writes")
+		}
+	}
+
+	// Post-mortem GetSwarmBoard must still return entries and active claims!
+	boardResp, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmBoard: %v", err)
+	}
+	if boardResp.GetSwarmId() != sw.GetId() || boardResp.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("unexpected board header: id=%q state=%v", boardResp.GetSwarmId(), boardResp.GetState())
+	}
+	var sawWorkerFinding bool
+	for _, e := range boardResp.GetEntries() {
+		if e.GetKind() == "finding" && strings.Contains(e.GetBody(), "root cause: Add subtracted") {
+			sawWorkerFinding = true
+		}
+	}
+	if !sawWorkerFinding {
+		t.Fatalf("expected post-mortem worker finding in board entries, got %+v", boardResp.GetEntries())
+	}
+	if len(boardResp.GetClaims()) == 0 {
+		t.Fatal("expected active file claims to remain queryable in GetSwarmBoard")
+	}
+	var sawCalcClaim bool
+	for _, c := range boardResp.GetClaims() {
+		if c.GetExpiresAt() == nil {
+			t.Errorf("claim missing expires_at: %+v", c)
+		}
+		for _, p := range c.GetPaths() {
+			if p == "calc.go" {
+				sawCalcClaim = true
+			}
+		}
+	}
+	if !sawCalcClaim {
+		t.Fatalf("expected calc.go in active claims, got %+v", boardResp.GetClaims())
+	}
+
+	// Filter by kind and since_seq.
+	findingsOnly, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{
+		Id:       sw.GetId(),
+		Kind:     "finding",
+		SinceSeq: boardResp.GetEntries()[0].GetSeq(),
+	})
+	if err != nil {
+		t.Fatalf("GetSwarmBoard filtered: %v", err)
+	}
+	for _, e := range findingsOnly.GetEntries() {
+		if e.GetKind() != "finding" {
+			t.Errorf("expected only findings, got kind=%q", e.GetKind())
+		}
+		if e.GetSeq() <= boardResp.GetEntries()[0].GetSeq() {
+			t.Errorf("expected seq > %d, got %d", boardResp.GetEntries()[0].GetSeq(), e.GetSeq())
+		}
+	}
+}
+
+func TestSwarmServiceGetSwarmBoardSingleModeStoreFallback(t *testing.T) {
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
+					return orchestrator.WorkerResult{}, err
+				}
+				return orchestrator.WorkerResult{Summary: "fixed in single mode", Tokens: 150}, nil
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	withTW := false
+	withSA := false
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-single-board",
+		Prompt:          "Fix Add",
+		Mode:            "single",
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	for {
+		if _, err := st.Recv(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+	}
+
+	boardResp, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmBoard single: %v", err)
+	}
+	if len(boardResp.GetEntries()) == 0 {
+		t.Fatal("expected single-mode gate artifact entry to be retained in SwarmStore board")
+	}
+	if boardResp.GetEntries()[0].GetKind() != "artifact" {
+		t.Fatalf("expected artifact entry, got %+v", boardResp.GetEntries()[0])
 	}
 }

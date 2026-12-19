@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -60,6 +61,8 @@ type SwarmStore interface {
 	ListSwarms(ctx context.Context, atespace string, state v1alpha1.SwarmState, limit, offset int) ([]*v1alpha1.Swarm, error)
 	AppendEvent(ctx context.Context, atespace, swarmID string, ev *v1alpha1.SwarmEvent) (*v1alpha1.SwarmEvent, error)
 	ListEvents(ctx context.Context, atespace, swarmID string, sinceSeq int64) ([]*v1alpha1.SwarmEvent, error)
+	SaveBoard(ctx context.Context, atespace, swarmID string, entries []board.Entry, claims []board.Claim) error
+	GetBoard(ctx context.Context, atespace, swarmID string, sinceSeq int64, filter board.Filter) ([]board.Entry, []board.Claim, error)
 }
 
 type swarmKey struct {
@@ -75,10 +78,12 @@ func defaultAtespace(atespace string) string {
 }
 
 type memSwarmEntry struct {
-	swarm     *v1alpha1.Swarm
-	diff      string
-	createdAt time.Time
-	events    []*v1alpha1.SwarmEvent
+	swarm        *v1alpha1.Swarm
+	diff         string
+	createdAt    time.Time
+	events       []*v1alpha1.SwarmEvent
+	boardEntries []board.Entry
+	boardClaims  []board.Claim
 }
 
 // MemorySwarmStore is an in-memory, concurrency-safe SwarmStore implementation.
@@ -246,6 +251,82 @@ func (s *MemorySwarmStore) ListEvents(_ context.Context, atespace, swarmID strin
 		}
 	}
 	return out, nil
+}
+
+func (s *MemorySwarmStore) SaveBoard(_ context.Context, atespace, swarmID string, entries []board.Entry, claims []board.Claim) error {
+	key := swarmKey{atespace: defaultAtespace(atespace), id: swarmID}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return fmt.Errorf("%w: %s/%s", ErrNotFound, key.atespace, key.id)
+	}
+	copiedEntries := make([]board.Entry, len(entries))
+	for i, e := range entries {
+		copied := e
+		if len(e.Metadata) > 0 {
+			copied.Metadata = make(map[string]string, len(e.Metadata))
+			for k, v := range e.Metadata {
+				copied.Metadata[k] = v
+			}
+		}
+		copiedEntries[i] = copied
+	}
+	copiedClaims := make([]board.Claim, len(claims))
+	copy(copiedClaims, claims)
+	entry.boardEntries = copiedEntries
+	entry.boardClaims = copiedClaims
+	return nil
+}
+
+func (s *MemorySwarmStore) GetBoard(_ context.Context, atespace, swarmID string, sinceSeq int64, filter board.Filter) ([]board.Entry, []board.Claim, error) {
+	key := swarmKey{atespace: defaultAtespace(atespace), id: swarmID}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %s/%s", ErrNotFound, key.atespace, key.id)
+	}
+	var outEntries []board.Entry
+	for _, e := range entry.boardEntries {
+		if e.Seq <= sinceSeq {
+			continue
+		}
+		if filter.Kind != "" && e.Kind != filter.Kind {
+			continue
+		}
+		if filter.From != "" && e.From != filter.From {
+			continue
+		}
+		if filter.ExcludeFrom != "" && board.NormalizeTarget(e.From) == board.NormalizeTarget(filter.ExcludeFrom) {
+			continue
+		}
+		if filter.To != "" && !board.MatchesTarget(e, filter.To) {
+			continue
+		}
+		copied := e
+		if len(e.Metadata) > 0 {
+			copied.Metadata = make(map[string]string, len(e.Metadata))
+			for k, v := range e.Metadata {
+				copied.Metadata[k] = v
+			}
+		}
+		outEntries = append(outEntries, copied)
+		if filter.Limit > 0 && len(outEntries) >= filter.Limit {
+			break
+		}
+	}
+	now := time.Now().UTC()
+	var outClaims []board.Claim
+	for _, c := range entry.boardClaims {
+		if c.ExpiresAt.After(now) {
+			outClaims = append(outClaims, c)
+		}
+	}
+	sort.Slice(outClaims, func(i, j int) bool { return outClaims[i].Path < outClaims[j].Path })
+	return outEntries, outClaims, nil
 }
 
 // PostgresSwarmStore persists swarms and their event logs in PostgreSQL using
@@ -501,4 +582,59 @@ func (s *PostgresSwarmStore) ListEvents(ctx context.Context, atespace, swarmID s
 		return nil, fmt.Errorf("iterating swarm events: %w", err)
 	}
 	return out, nil
+}
+
+func (s *PostgresSwarmStore) SaveBoard(ctx context.Context, _ string, swarmID string, entries []board.Entry, claims []board.Claim) error {
+	if len(entries) == 0 && len(claims) == 0 {
+		return nil
+	}
+	ps, err := board.NewPostgresStoreWithOptions(ctx, s.pool, swarmID, board.PostgresOptions{
+		SkipSchemaInit: true,
+		DisableListen:  true,
+	})
+	if err != nil {
+		return fmt.Errorf("init board store for %s: %w", swarmID, err)
+	}
+	defer func() { _ = ps.Close() }()
+	for _, e := range entries {
+		if _, err := ps.Post(ctx, e); err != nil {
+			return fmt.Errorf("saving board entry for %s: %w", swarmID, err)
+		}
+	}
+	now := time.Now().UTC()
+	for _, c := range claims {
+		ttl := time.Until(c.ExpiresAt)
+		if c.ExpiresAt.After(now) && ttl > 0 {
+			_, _ = ps.Claim(ctx, c.Owner, []string{c.Path}, ttl)
+		}
+	}
+	return nil
+}
+
+func (s *PostgresSwarmStore) GetBoard(ctx context.Context, atespace, swarmID string, sinceSeq int64, filter board.Filter) ([]board.Entry, []board.Claim, error) {
+	space := defaultAtespace(atespace)
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM swarms WHERE atespace = $1 AND id = $2)`, space, swarmID).Scan(&exists); err != nil {
+		return nil, nil, fmt.Errorf("checking swarm existence: %w", err)
+	}
+	if !exists {
+		return nil, nil, fmt.Errorf("%w: %s/%s", ErrNotFound, space, swarmID)
+	}
+	ps, err := board.NewPostgresStoreWithOptions(ctx, s.pool, swarmID, board.PostgresOptions{
+		SkipSchemaInit: true,
+		DisableListen:  true,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open board store for %s: %w", swarmID, err)
+	}
+	defer func() { _ = ps.Close() }()
+	entries, err := ps.Read(ctx, sinceSeq, filter)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading board entries for %s: %w", swarmID, err)
+	}
+	claims, err := ps.ListClaims(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing board claims for %s: %w", swarmID, err)
+	}
+	return entries, claims, nil
 }
