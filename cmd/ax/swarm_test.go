@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -227,5 +228,55 @@ func TestAXSwarmCLIAsyncAndCancel(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "cancelled") {
 		t.Fatalf("unexpected cancel output: %q", stdout.String())
+	}
+}
+
+func TestAXSwarmCLIHeterogeneousFlags(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		gotModels = make(map[string]string)
+		gotAgents = make(map[string]string)
+	)
+	sc := startTestSwarmCLI(t, func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		mu.Lock()
+		gotModels[task.WorkerID] = task.Model
+		gotAgents[task.WorkerID] = task.Agent
+		mu.Unlock()
+		fixed := "package greeter\n\nfunc Greet(name string) string { return \"hello \" + name }\n"
+		if err := os.WriteFile(filepath.Join(task.WorkDir, "greet.go"), []byte(fixed), 0o644); err != nil {
+			return orchestrator.WorkerResult{}, err
+		}
+		return orchestrator.WorkerResult{Summary: "fixed", Tokens: 100}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	taskDir := writeSampleTaskDir(t)
+	var stdout, stderr bytes.Buffer
+	err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-het-1",
+		"--dir", taskDir,
+		"--mode", "speculative",
+		"--workers", "2",
+		"--stop-on-first-pass=false",
+		"--with-test-writer=false",
+		"--with-spec-auditor=false",
+		"--agent", "fast",
+		"--builder-models", "gemini-3-flash-preview,gemini-4-neon",
+		"--builder-agents", "fast,agy",
+		"--model-integrator", "gemini-4-carbon",
+		"--model-auditor", "gemini-4-neon",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("ax swarm run heterogeneous: %v\nstderr:\n%s", err, stderr.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotModels["spec-1"] != "gemini-3-flash-preview" || gotAgents["spec-1"] != "fast" {
+		t.Fatalf("spec-1 got (%q, %q), want (gemini-3-flash-preview, fast)", gotModels["spec-1"], gotAgents["spec-1"])
+	}
+	if gotModels["spec-2"] != "gemini-4-neon" || gotAgents["spec-2"] != "agy" {
+		t.Fatalf("spec-2 got (%q, %q), want (gemini-4-neon, agy)", gotModels["spec-2"], gotAgents["spec-2"])
 	}
 }

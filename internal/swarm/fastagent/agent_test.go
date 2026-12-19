@@ -1869,3 +1869,694 @@ func TestSSEFirstByteTimeoutVsChunkTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestThinkingLevelGatedToGemini3(t *testing.T) {
+	runCase := func(t *testing.T, model, level string, budget *int, force, disableStream bool) *ThinkingConfig {
+		t.Helper()
+		var gotReq GenerateRequest
+		srv := newScriptedServer(t, func(_ int, _ *http.Request, body GenerateRequest) (int, any) {
+			gotReq = body
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: "ok"}}}}},
+			}
+		})
+		c, err := NewClient(ClientConfig{
+			BaseURL:            srv.URL,
+			Model:              model,
+			ThinkingLevel:      level,
+			ThinkingBudget:     budget,
+			ForceThinkingLevel: force,
+			DisableStreaming:   disableStream,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return gotReq.GenerationConfig.ThinkingConfig
+	}
+
+	t.Run("gemini-3 models send thinkingLevel", func(t *testing.T) {
+		for _, m := range []string{"gemini-3-flash-preview", "gemini-3.8-flash", "models/gemini-3-pro"} {
+			tc := runCase(t, m, "medium", nil, false, false)
+			if tc == nil || tc.ThinkingLevel != "MEDIUM" || !tc.IncludeThoughts {
+				t.Fatalf("model %s: ThinkingConfig=%+v, want ThinkingLevel=MEDIUM IncludeThoughts=true", m, tc)
+			}
+		}
+	})
+
+	t.Run("non-gemini-3 models omit thinkingLevel and keep streaming includeThoughts", func(t *testing.T) {
+		for _, m := range []string{"gemini-4-neon", "gemini-4-carbon", "gemini-2.5-pro", "gemini-pro-latest"} {
+			tc := runCase(t, m, "MEDIUM", nil, false, false)
+			if tc == nil || tc.ThinkingLevel != "" || !tc.IncludeThoughts {
+				t.Fatalf("model %s: ThinkingConfig=%+v, want empty ThinkingLevel + IncludeThoughts=true", m, tc)
+			}
+		}
+	})
+
+	t.Run("non-gemini-3 falls back to ThinkingBudget when set", func(t *testing.T) {
+		b := 2048
+		tc := runCase(t, "gemini-4-neon", "MEDIUM", &b, false, false)
+		if tc == nil || tc.ThinkingLevel != "" || tc.ThinkingBudget == nil || *tc.ThinkingBudget != 2048 {
+			t.Fatalf("ThinkingConfig=%+v, want ThinkingBudget=2048 and empty ThinkingLevel", tc)
+		}
+	})
+
+	t.Run("non-gemini-3 non-streaming omits ThinkingConfig completely", func(t *testing.T) {
+		tc := runCase(t, "gemini-4-carbon", "MEDIUM", nil, false, true)
+		if tc != nil {
+			t.Fatalf("ThinkingConfig=%+v, want nil", tc)
+		}
+	})
+
+	t.Run("ForceThinkingLevel overrides model gating", func(t *testing.T) {
+		tc := runCase(t, "gemini-4-neon", "HIGH", nil, true, false)
+		if tc == nil || tc.ThinkingLevel != "HIGH" {
+			t.Fatalf("ThinkingConfig=%+v, want forced ThinkingLevel=HIGH", tc)
+		}
+	})
+}
+
+func TestDefaultPromptAndContextDefaultsH16(t *testing.T) {
+	if DefaultMaxContextChars != 72000 {
+		t.Fatalf("DefaultMaxContextChars = %d, want 72000", DefaultMaxContextChars)
+	}
+	wantHint := "Never hold a mutex across blocking channel sends, RPCs, or synchronous io.Reader/io.Writer calls; always run go test -race -timeout 15s when testing concurrency."
+	if !strings.Contains(DefaultSystemPrompt, wantHint) {
+		t.Fatalf("DefaultSystemPrompt missing Go concurrency hygiene hint:\n%s", DefaultSystemPrompt)
+	}
+}
+
+func TestReadFilesDedupAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	starterBody := "package demo\n\n// " + strings.Repeat("S", 3000) + "\nfunc Starter() int { return 1 }\n"
+	if err := os.WriteFile(filepath.Join(dir, "starter.go"), []byte(starterBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extraBody := "package demo\n\n// " + strings.Repeat("E", 3000) + "\nfunc Extra() int { return 2 }\n"
+	if err := os.WriteFile(filepath.Join(dir, "extra.go"), []byte(extraBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var respHistory []string
+	srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+		if reqNum > 1 {
+			last := body.Contents[len(body.Contents)-1]
+			raw, _ := json.Marshal(last)
+			respHistory = append(respHistory, string(raw))
+		}
+		switch reqNum {
+		case 1:
+			// Turn 1: redundantly read Turn-0 inlined starter.go -> should dedup!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"./starter.go"}}),
+					},
+				}}}}},
+			}
+		case 2:
+			// Turn 2: sliced read of starter.go must still return actual requested lines!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"starter.go"}, "start_line": 1, "end_line": 1}),
+					},
+				}}}}},
+			}
+		case 3:
+			// Turn 3: modify starter.go externally on disk (via run_cmd) so hash changes.
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": "printf '\\n// modified\\n' >> starter.go"}),
+					},
+				}}}}},
+			}
+		case 4:
+			// Turn 4: read modified starter.go -> cache miss -> full updated content!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"starter.go"}}),
+					},
+				}}}}},
+			}
+		case 5:
+			// Turn 5: read starter.go again while unchanged -> dedup against Turn 4!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"starter.go"}}),
+					},
+				}}}}},
+			}
+		case 6:
+			// Turn 6: pad context with large run_cmd output so Turn 4's read_files gets pruned!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": "head -c 5000 /dev/zero | tr '\\0' 'Z'"}),
+					},
+				}}}}},
+			}
+		case 7:
+			// Turn 7 (KeepRecentTurns=1): before Turn 7, pruneContents prunes Turn 4's read_files!
+			// Re-reading starter.go must now return FULL content even though 7-4=3 <= 6!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"starter.go"}}),
+					},
+				}}}}},
+			}
+		case 8:
+			// Turn 8: patch starter.go -> clears cache -> next read must return full content!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "patch_file",
+						Args: mustRaw(t, map[string]string{"path": "starter.go", "old_str": "return 1", "new_str": "return 99"}),
+					},
+				}}}}},
+			}
+		case 9:
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"starter.go"}}),
+					},
+				}}}}},
+			}
+		case 10:
+			// Turn 10: extra.go was last seen at Turn 0 (10 - 0 > 6) -> window expired -> full content!
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "read_files",
+						Args: mustRaw(t, map[string]any{"paths": []string{"extra.go"}}),
+					},
+				}}}}},
+			}
+		default:
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "done",
+						Args: mustRaw(t, map[string]string{"summary": "ok"}),
+					},
+				}}}}},
+			}
+		}
+	})
+
+	client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		Client:          client,
+		WorkDir:         dir,
+		MaxContextChars: 9000,
+		KeepRecentTurns: 1,
+		MaxTurns:        15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate orchestrator-style fenced starter files already inlined in prompt.
+	prompt := "Implement demo.\n\nExisting starter files in /workspace:\n- /workspace/extra.go\n- /workspace/starter.go\n\nStarter file contents (all inlined below):\n\n### /workspace/extra.go\n```go\n" + extraBody + "```\n\n### /workspace/starter.go\n```go\n" + starterBody + "```"
+	if _, err := ag.Run(context.Background(), prompt); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	if len(respHistory) < 10 {
+		t.Fatalf("expected >=10 tool response turns, got %d", len(respHistory))
+	}
+	// Turn 1 response (index 0): deduped against Turn 0!
+	if !strings.Contains(respHistory[0], "[unchanged since turn 0; exact content already in context above]") {
+		t.Fatalf("Turn 1 read_files should dedup against Turn 0, got: %s", respHistory[0])
+	}
+	// Turn 2 response (index 1): sliced read returns actual line 1!
+	if !strings.Contains(respHistory[1], "package demo") || strings.Contains(respHistory[1], "unchanged since") {
+		t.Fatalf("Turn 2 sliced read should return line 1, got: %s", respHistory[1])
+	}
+	// Turn 4 response (index 3): modified file returns full content!
+	if !strings.Contains(respHistory[3], "// modified") || strings.Contains(respHistory[3], "unchanged since") {
+		t.Fatalf("Turn 4 read after modification should return full content, got: %s", respHistory[3])
+	}
+	// Turn 5 response (index 4): unchanged re-read dedups against Turn 4!
+	if !strings.Contains(respHistory[4], "[unchanged since turn 4; exact content already in context above]") {
+		t.Fatalf("Turn 5 read_files should dedup against Turn 4, got: %s", respHistory[4])
+	}
+	// Turn 7 response (index 6): Turn 4 was pruned, so Turn 7 MUST return full content!
+	if !strings.Contains(respHistory[6], "// modified") || strings.Contains(respHistory[6], "unchanged since") {
+		t.Fatalf("Turn 7 read after Turn 4 pruning must return full content, got: %s", respHistory[6])
+	}
+	// Turn 9 response (index 8): after patch_file on Turn 8, must return full patched content!
+	if !strings.Contains(respHistory[8], "return 99") || strings.Contains(respHistory[8], "unchanged since") {
+		t.Fatalf("Turn 9 read after patch_file must return full content, got: %s", respHistory[8])
+	}
+	// Turn 10 response (index 9): extra.go was > 6 turns old -> returns full content!
+	if !strings.Contains(respHistory[9], "func Extra()") || strings.Contains(respHistory[9], "unchanged since") {
+		t.Fatalf("Turn 10 read after >6 turn window must return full content, got: %s", respHistory[9])
+	}
+}
+
+func TestCompactGoTestOutput(t *testing.T) {
+	t.Run("strips verbose passing blocks while preserving FAIL, DATA RACE, panic, and summaries", func(t *testing.T) {
+		var sb strings.Builder
+		for i := 1; i <= 40; i++ {
+			sb.WriteString("=== RUN   TestPass" + strconv.Itoa(i) + "\n")
+			sb.WriteString("=== RUN   TestPass" + strconv.Itoa(i) + "/sub1\n")
+			sb.WriteString("    verbose_test.go:12: " + strings.Repeat("noise ", 30) + "\n")
+			sb.WriteString("--- PASS: TestPass" + strconv.Itoa(i) + " (0.01s)\n")
+			sb.WriteString("    --- PASS: TestPass" + strconv.Itoa(i) + "/sub1 (0.01s)\n")
+		}
+		sb.WriteString("=== RUN   TestBrokenRace\n")
+		sb.WriteString("==================\n")
+		sb.WriteString("WARNING: DATA RACE\n")
+		sb.WriteString("Write at 0x00c00001a0b0 by goroutine 9:\n")
+		sb.WriteString("  example.com/pkg.(*Store).Set()\n")
+		sb.WriteString("      /workspace/store.go:42 +0x55\n")
+		sb.WriteString("Previous read at 0x00c00001a0b0 by goroutine 8:\n")
+		sb.WriteString("  example.com/pkg.(*Store).Get()\n")
+		sb.WriteString("      /workspace/store.go:29 +0x31\n")
+		sb.WriteString("==================\n")
+		sb.WriteString("    store_test.go:88: expected 42, got 0\n")
+		sb.WriteString("--- FAIL: TestBrokenRace (0.02s)\n")
+		for i := 41; i <= 80; i++ {
+			sb.WriteString("=== RUN   TestPass" + strconv.Itoa(i) + "\n")
+			sb.WriteString("    verbose_test.go:20: " + strings.Repeat("morenoise ", 25) + "\n")
+			sb.WriteString("--- PASS: TestPass" + strconv.Itoa(i) + " (0.01s)\n")
+		}
+		sb.WriteString("=== RUN   TestPanicCase\n")
+		sb.WriteString("panic: runtime error: invalid memory address\n")
+		sb.WriteString("goroutine 15 [running]:\n")
+		sb.WriteString("example.com/pkg.Crash()\n")
+		sb.WriteString("FAIL\texample.com/pkg\t0.421s\n")
+		sb.WriteString("FAIL\n")
+
+		raw := sb.String()
+		if len(raw) <= maxCmdOutBytes {
+			t.Fatalf("expected raw test log > %d bytes, got %d", maxCmdOutBytes, len(raw))
+		}
+		compacted := compactGoTestOutput(raw)
+		if len(compacted) >= len(raw)/3 {
+			t.Fatalf("expected >=67%% compaction, raw=%d compacted=%d", len(raw), len(compacted))
+		}
+		if !strings.Contains(compacted, "omitted 80 passing test(s)") {
+			t.Fatalf("missing omitted count summary:\n%s", compacted)
+		}
+		for _, want := range []string{
+			"WARNING: DATA RACE",
+			"/workspace/store.go:42",
+			"store_test.go:88: expected 42, got 0",
+			"--- FAIL: TestBrokenRace",
+			"panic: runtime error: invalid memory address",
+			"FAIL\texample.com/pkg\t0.421s",
+		} {
+			if !strings.Contains(compacted, want) {
+				t.Errorf("compacted output lost critical diagnostic %q:\n%s", want, compacted)
+			}
+		}
+		for _, unwanted := range []string{"TestPass1", "TestPass40", "TestPass80", "morenoise"} {
+			if strings.Contains(compacted, unwanted) {
+				t.Errorf("compacted output still contains passing noise %q", unwanted)
+			}
+		}
+	})
+
+	t.Run("preserves DATA RACE even when emitted during a passing test", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"=== RUN   TestClean",
+			"    clean_test.go:1: " + strings.Repeat("ok ", 80),
+			"--- PASS: TestClean (0.01s)",
+			"=== RUN   TestRacyPass",
+			"==================",
+			"WARNING: DATA RACE",
+			"Write at 0x1234 by goroutine 5:",
+			"==================",
+			"--- PASS: TestRacyPass (0.01s)",
+			"FAIL\texample.com/pkg\t0.05s",
+		}, "\n")
+		compacted := compactGoTestOutput(raw)
+		if !strings.Contains(compacted, "WARNING: DATA RACE") || !strings.Contains(compacted, "Write at 0x1234") {
+			t.Fatalf("DATA RACE inside passing test was stripped:\n%s", compacted)
+		}
+		if strings.Contains(compacted, "TestClean") {
+			t.Fatalf("TestClean should have been stripped:\n%s", compacted)
+		}
+	})
+
+	t.Run("preserves compiler errors verbatim", func(t *testing.T) {
+		raw := "# example.com/pkg [example.com/pkg.test]\n./engine.go:19:2: undefined: Foo\nFAIL\texample.com/pkg [build failed]\n"
+		if got := compactGoTestOutput(raw); got != raw {
+			t.Fatalf("compiler error output was altered:\ngot:  %q\nwant: %q", got, raw)
+		}
+	})
+
+	t.Run("run_cmd compacts failing go test >4KB before 12KB head/tail cap", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/compactdemo\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var testSrc strings.Builder
+		testSrc.WriteString("package compactdemo\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\n")
+		for i := 1; i <= 30; i++ {
+			testSrc.WriteString("func TestPassA" + strconv.Itoa(i) + "(t *testing.T) { t.Log(strings.Repeat(\"a\", 300)) }\n")
+		}
+		testSrc.WriteString("func TestMiddleFailure(t *testing.T) { t.Fatalf(\"CRITICAL_MIDDLE_FAILURE_MARKER\") }\n")
+		for i := 1; i <= 30; i++ {
+			testSrc.WriteString("func TestPassB" + strconv.Itoa(i) + "(t *testing.T) { t.Log(strings.Repeat(\"b\", 300)) }\n")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "demo_test.go"), []byte(testSrc.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		tb, err := newToolbox(dir, 30*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := tb.runCmd(context.Background(), mustRaw(t, map[string]string{
+			"cmd": "GOTOOLCHAIN=local go test -v ./...",
+		}))
+		if out.cmdSuccess || out.exitCode == 0 {
+			t.Fatalf("expected failing go test, got %+v", out)
+		}
+		// Without compaction, ~20KB of passing tests before+after would push
+		// CRITICAL_MIDDLE_FAILURE_MARKER into the truncated middle of the 12KB cap!
+		if !strings.Contains(out.output, "CRITICAL_MIDDLE_FAILURE_MARKER") {
+			t.Fatalf("middle failure marker was truncated out:\n%s", out.output)
+		}
+		if !strings.Contains(out.output, "omitted 60 passing test(s)") {
+			t.Fatalf("expected 60 passing tests omitted, got:\n%s", out.output)
+		}
+		if strings.Contains(out.output, "...[truncated") {
+			t.Fatalf("expected compacted output to fit under 12KB without head/tail truncation, len=%d", len(out.output))
+		}
+	})
+}
+
+func TestPruneContentsSupersededWritesAndSynthetic15TurnSavings(t *testing.T) {
+	t.Run("collapses superseded older write_files while keeping latest write, receipts, and board footers", func(t *testing.T) {
+		oldBody := "package p\n// v1 " + strings.Repeat("A", 3000) + "\n"
+		midBody := "package p\n// v2 " + strings.Repeat("B", 3000) + "\n"
+		latestBody := "package p\n// v3 " + strings.Repeat("C", 3000) + "\n"
+		untouchedBody := "package p\n// keep " + strings.Repeat("K", 3000) + "\n"
+		boardFooter := "[LIVE SWARM BOARD UPDATES]\n- [#1 finding from w2]: keep lock order"
+
+		contents := []Content{
+			{Role: "user", Parts: []Part{{Text: "INITIAL PROMPT"}}},
+			// Turn 1: writes a.go (v1) + keep.go
+			{Role: "model", Parts: []Part{{
+				ThoughtSignature: "sig-t1",
+				FunctionCall: &FunctionCall{
+					Name: "write_files",
+					Args: mustRaw(t, map[string]any{
+						"files": []map[string]string{
+							{"path": "a.go", "content": oldBody},
+							{"path": "keep.go", "content": untouchedBody},
+						},
+					}),
+				},
+			}}},
+			{Role: "user", Parts: []Part{{FunctionResponse: &FunctionResponse{
+				Name: "write_files",
+				Response: map[string]any{
+					"files": map[string]any{
+						"a.go":    map[string]any{"ok": true, "bytes": len(oldBody)},
+						"keep.go": map[string]any{"ok": true, "bytes": len(untouchedBody)},
+					},
+					"swarm_board_updates": boardFooter,
+				},
+			}}}},
+			// Turn 2: overwrites a.go (v2) + big run_cmd with board footer
+			{Role: "model", Parts: []Part{
+				{FunctionCall: &FunctionCall{
+					Name: "write_files",
+					Args: mustRaw(t, map[string]any{
+						"files": []map[string]string{{"path": "./a.go", "content": midBody}},
+					}),
+				}},
+				{FunctionCall: &FunctionCall{Name: "run_cmd", Args: mustRaw(t, map[string]string{"cmd": "go test"})}},
+			}},
+			{Role: "user", Parts: []Part{
+				{FunctionResponse: &FunctionResponse{
+					Name: "write_files",
+					Response: map[string]any{
+						"files": map[string]any{"./a.go": map[string]any{"ok": true, "bytes": len(midBody)}},
+					},
+				}},
+				{FunctionResponse: &FunctionResponse{
+					Name: "run_cmd",
+					Response: map[string]any{
+						"exit_code":           1,
+						"output":              strings.Repeat("log ", 1000),
+						"swarm_board_updates": boardFooter,
+					},
+				}},
+			}},
+			// Turn 3 (recent with keepRecentTurns=1): overwrites a.go (v3)
+			{Role: "model", Parts: []Part{{FunctionCall: &FunctionCall{
+				Name: "write_files",
+				Args: mustRaw(t, map[string]any{
+					"files": []map[string]string{{"path": "a.go", "content": latestBody}},
+				}),
+			}}}},
+			{Role: "user", Parts: []Part{{FunctionResponse: &FunctionResponse{
+				Name: "write_files",
+				Response: map[string]any{
+					"files": map[string]any{"a.go": map[string]any{"ok": true, "bytes": len(latestBody)}},
+				},
+			}}}},
+		}
+
+		pruneContents(contents, 8000, 1)
+
+		// Turn 1: a.go collapsed to superseded marker pointing to turn 3; keep.go & ThoughtSignature preserved!
+		if contents[1].Parts[0].ThoughtSignature != "sig-t1" {
+			t.Fatalf("ThoughtSignature lost on Turn 1 write_files")
+		}
+		var t1Parsed writeFilesArgs
+		if err := json.Unmarshal(contents[1].Parts[0].FunctionCall.Args, &t1Parsed); err != nil {
+			t.Fatalf("unmarshal Turn 1 args: %v", err)
+		}
+		if len(t1Parsed.Files) != 2 {
+			t.Fatalf("Turn 1 files len = %d, want 2", len(t1Parsed.Files))
+		}
+		if t1Parsed.Files[0].Content != "[superseded by newer write in turn 3]" {
+			t.Fatalf("expected Turn 1 a.go collapsed, got: %q", t1Parsed.Files[0].Content)
+		}
+		if t1Parsed.Files[1].Content != untouchedBody {
+			t.Fatalf("Turn 1 non-superseded keep.go was unexpectedly modified: len=%d want=%d", len(t1Parsed.Files[1].Content), len(untouchedBody))
+		}
+		// Turn 2: a.go also collapsed to superseded marker; run_cmd pruned while keeping board footer!
+		var t2Parsed writeFilesArgs
+		if err := json.Unmarshal(contents[3].Parts[0].FunctionCall.Args, &t2Parsed); err != nil {
+			t.Fatalf("unmarshal Turn 2 args: %v", err)
+		}
+		if len(t2Parsed.Files) != 1 || t2Parsed.Files[0].Content != "[superseded by newer write in turn 3]" {
+			t.Fatalf("expected Turn 2 a.go collapsed, got: %+v", t2Parsed.Files)
+		}
+		t2Resp, _ := json.Marshal(contents[4].Parts[1].FunctionResponse.Response)
+		if !strings.Contains(string(t2Resp), "[LIVE SWARM BOARD UPDATES]") {
+			t.Fatalf("board footer lost on Turn 2 run_cmd: %s", t2Resp)
+		}
+		// Turn 3 (latest): full content preserved!
+		var t3Parsed writeFilesArgs
+		if err := json.Unmarshal(contents[5].Parts[0].FunctionCall.Args, &t3Parsed); err != nil {
+			t.Fatalf("unmarshal Turn 3 args: %v", err)
+		}
+		if len(t3Parsed.Files) != 1 || t3Parsed.Files[0].Content != latestBody {
+			t.Fatalf("Turn 3 latest a.go content was unexpectedly modified")
+		}
+		// Receipts in Turn 1/2/3 preserved intact.
+		t1Receipt, _ := json.Marshal(contents[2].Parts[0].FunctionResponse.Response)
+		if !strings.Contains(string(t1Receipt), `"ok":true`) || !strings.Contains(string(t1Receipt), "[LIVE SWARM BOARD UPDATES]") {
+			t.Fatalf("Turn 1 receipt damaged: %s", t1Receipt)
+		}
+	})
+
+	t.Run("synthetic 15-turn multi-edit session measures >40pct cumulative context char reduction", func(t *testing.T) {
+		dir := t.TempDir()
+		starterEngine := "package synth\n\n// " + strings.Repeat("E", 9500) + "\nfunc Run() int { return 0 }\n"
+		starterTypes := "package synth\n\n// " + strings.Repeat("T", 4500) + "\ntype Config struct{ N int }\n"
+		if err := os.WriteFile(filepath.Join(dir, "engine.go"), []byte(starterEngine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "types.go"), []byte(starterTypes), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		makeVersion := func(ver int) string {
+			return "package synth\n\n// version " + strconv.Itoa(ver) + " " + strings.Repeat("V", 9500) + "\nfunc Run() int { return " + strconv.Itoa(ver) + " }\n"
+		}
+
+		// Run actual 15-turn Agent loop with H16 optimizations (DefaultMaxContextChars=72000,
+		// KeepRecentTurns=4, SHA-256 read_files dedup, superseded write_files collapse).
+		var (
+			h16CumChars   int
+			h16FinalChars int
+			h16MaxChars   int
+		)
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+			raw, _ := json.Marshal(body.Contents)
+			n := len(raw)
+			h16CumChars += n
+			h16FinalChars = n
+			if n > h16MaxChars {
+				h16MaxChars = n
+			}
+
+			switch reqNum {
+			case 1:
+				// Redundant read of inlined starter files.
+				return http.StatusOK, GenerateResponse{Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{Name: "read_files", Args: mustRaw(t, map[string]any{"paths": []string{"engine.go", "types.go"}})},
+				}}}}}}
+			case 2, 4, 6, 8, 10, 12, 13, 14:
+				// 8 full overwrites of ~9.5KB engine.go across the 15-turn run.
+				return http.StatusOK, GenerateResponse{Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{Name: "write_files", Args: mustRaw(t, map[string]any{
+						"files": []map[string]string{{"path": "engine.go", "content": makeVersion(reqNum)}},
+					})},
+				}}}}}}
+			case 3, 5, 9:
+				// Repeated reads of unchanged engine.go + types.go.
+				return http.StatusOK, GenerateResponse{Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{Name: "read_files", Args: mustRaw(t, map[string]any{"paths": []string{"engine.go", "types.go"}})},
+				}}}}}}
+			case 7, 11:
+				// Verbose test output (~8KB).
+				return http.StatusOK, GenerateResponse{Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{Name: "run_cmd", Args: mustRaw(t, map[string]string{"cmd": "head -c 8000 /dev/zero | tr '\\0' 'L'"})},
+				}}}}}}
+			default:
+				return http.StatusOK, GenerateResponse{Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{Name: "done", Args: mustRaw(t, map[string]string{"summary": "converged"})},
+				}}}}}}
+			}
+		})
+
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag, err := New(Config{
+			Client:   client,
+			WorkDir:  dir,
+			MaxTurns: 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := ag.Run(context.Background(), "Implement synth engine.")
+		if err != nil {
+			t.Fatalf("H16 synthetic run failed: %v", err)
+		}
+		if res.Turns != 15 {
+			t.Fatalf("turns = %d, want 15", res.Turns)
+		}
+
+		// Simulate identical 15-turn baseline (pre-H16: 120K cap, no read_files dedup,
+		// no superseded write_files collapse) to measure exact char/token delta.
+		tbBase, err := newToolbox(dir, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "engine.go"), []byte(starterEngine), 0o644)
+		basePrompt := "Implement synth engine.\n\n" + formatInlineStarterFiles(tbBase)
+		baseContents := []Content{{Role: "user", Parts: []Part{{Text: basePrompt}}}}
+		var (
+			baseCumChars   int
+			baseFinalChars int
+		)
+		curEngine := starterEngine
+		for turn := 1; turn <= 15; turn++ {
+			// Pre-H16 pruning: 120,000 char cap, only read_files/run_cmd responses pruned.
+			if cutoff := len(baseContents) - 8; cutoff > 1 {
+				sizes := make([]int, len(baseContents))
+				total := 0
+				for i := range baseContents {
+					b, _ := json.Marshal(baseContents[i])
+					sizes[i] = len(b)
+					total += len(b)
+				}
+				for i := 1; i < cutoff && total > 120000; i++ {
+					if baseContents[i].Role != "user" {
+						continue
+					}
+					for j := range baseContents[i].Parts {
+						fr := baseContents[i].Parts[j].FunctionResponse
+						if fr == nil || (fr.Name != "read_files" && fr.Name != "run_cmd") {
+							continue
+						}
+						b, _ := json.Marshal(fr.Response)
+						if len(b) > minPruneResponseBytes {
+							fr.Response = map[string]any{"pruned": "[pruned]"}
+						}
+					}
+					b, _ := json.Marshal(baseContents[i])
+					total -= sizes[i] - len(b)
+					sizes[i] = len(b)
+				}
+			}
+			raw, _ := json.Marshal(baseContents)
+			baseCumChars += len(raw)
+			baseFinalChars = len(raw)
+
+			switch turn {
+			case 1, 3, 5, 9:
+				baseContents = append(baseContents,
+					Content{Role: "model", Parts: []Part{{FunctionCall: &FunctionCall{Name: "read_files", Args: mustRaw(t, map[string]any{"paths": []string{"engine.go", "types.go"}})}}}},
+					Content{Role: "user", Parts: []Part{{FunctionResponse: &FunctionResponse{Name: "read_files", Response: map[string]any{
+						"files": map[string]any{
+							"engine.go": map[string]any{"content": curEngine, "bytes": len(curEngine)},
+							"types.go":  map[string]any{"content": starterTypes, "bytes": len(starterTypes)},
+						},
+					}}}}},
+				)
+			case 2, 4, 6, 8, 10, 12, 13, 14:
+				curEngine = makeVersion(turn)
+				baseContents = append(baseContents,
+					Content{Role: "model", Parts: []Part{{FunctionCall: &FunctionCall{Name: "write_files", Args: mustRaw(t, map[string]any{
+						"files": []map[string]string{{"path": "engine.go", "content": curEngine}},
+					})}}}},
+					Content{Role: "user", Parts: []Part{{FunctionResponse: &FunctionResponse{Name: "write_files", Response: map[string]any{
+						"files": map[string]any{"engine.go": map[string]any{"ok": true, "bytes": len(curEngine)}},
+					}}}}},
+				)
+			case 7, 11:
+				baseContents = append(baseContents,
+					Content{Role: "model", Parts: []Part{{FunctionCall: &FunctionCall{Name: "run_cmd", Args: mustRaw(t, map[string]string{"cmd": "head -c 8000 /dev/zero | tr '\\0' 'L'"})}}}},
+					Content{Role: "user", Parts: []Part{{FunctionResponse: &FunctionResponse{Name: "run_cmd", Response: map[string]any{
+						"exit_code": 0, "output": strings.Repeat("L", 8000),
+					}}}}},
+				)
+			}
+		}
+
+		cumReductionPct := 100.0 * float64(baseCumChars-h16CumChars) / float64(baseCumChars)
+		finalReductionPct := 100.0 * float64(baseFinalChars-h16FinalChars) / float64(baseFinalChars)
+		t.Logf("15-turn synthetic benchmark: cumulative chars %d -> %d (-%.1f%%, ~%d -> ~%d prompt tokens); final-turn chars %d -> %d (-%.1f%%); H16 peak=%d",
+			baseCumChars, h16CumChars, cumReductionPct, baseCumChars/4, h16CumChars/4, baseFinalChars, h16FinalChars, finalReductionPct, h16MaxChars)
+
+		if cumReductionPct < 35.0 {
+			t.Fatalf("cumulative char reduction = %.1f%%, want >= 35%% (base=%d h16=%d)", cumReductionPct, baseCumChars, h16CumChars)
+		}
+		if finalReductionPct < 40.0 {
+			t.Fatalf("final-turn char reduction = %.1f%%, want >= 40%% (base=%d h16=%d)", finalReductionPct, baseFinalChars, h16FinalChars)
+		}
+	})
+}

@@ -432,8 +432,12 @@ type Config struct {
 	AgentCoordinator    string
 	AgentWorker         string
 	AgentIntegrator     string
+	BuilderAgents       []string
 	ModelCoordinator    string
 	ModelWorker         string
+	ModelIntegrator     string
+	ModelAuditor        string
+	BuilderModels       []string
 	Temperature         *float64
 	ThinkingBudget      *int
 	ThinkingLevel       string
@@ -506,6 +510,51 @@ func (o *Orchestrator) primaryModel() string {
 		return m
 	}
 	return strings.TrimSpace(o.cfg.ModelWorker)
+}
+
+func cleanNonEmptyStrings(items []string, lower bool) []string {
+	var out []string
+	for _, item := range items {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		if lower {
+			v = strings.ToLower(v)
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (o *Orchestrator) builderModel(idx int, fallback string) string {
+	models := cleanNonEmptyStrings(o.cfg.BuilderModels, false)
+	if len(models) > 0 {
+		return models[idx%len(models)]
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func (o *Orchestrator) builderAgent(idx int, fallbackRole string) string {
+	agents := cleanNonEmptyStrings(o.cfg.BuilderAgents, true)
+	if len(agents) > 0 {
+		return agents[idx%len(agents)]
+	}
+	return o.agentForRole(fallbackRole)
+}
+
+func (o *Orchestrator) modelForIntegrator(fallback string) string {
+	if m := strings.TrimSpace(o.cfg.ModelIntegrator); m != "" {
+		return m
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func (o *Orchestrator) modelForAuditor() string {
+	if m := strings.TrimSpace(o.cfg.ModelAuditor); m != "" {
+		return m
+	}
+	return strings.TrimSpace(o.cfg.ModelCoordinator)
 }
 
 func (o *Orchestrator) thinkingLevelForRole(role string) string {
@@ -1162,8 +1211,10 @@ func (o *Orchestrator) runSpeculative(
 	for i := 0; i < o.cfg.Workers; i++ {
 		workerID := fmt.Sprintf("spec-%d", i+1)
 		persona := speculativePersona(i, isOpt)
+		workerAgent := o.builderAgent(i, "speculative")
+		workerModel := o.builderModel(i, o.cfg.ModelWorker)
 		wg.Add(1)
-		go func(id string, p specPersona) {
+		go func(id string, p specPersona, agentName, modelName string) {
 			defer wg.Done()
 			if exceeded, _ := budget.Exceeded(); exceeded {
 				return
@@ -1195,14 +1246,14 @@ func (o *Orchestrator) runSpeculative(
 			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
-				Agent:          o.agentForRole("speculative"),
+				Agent:          agentName,
 				Prompt:         prompt,
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
 				BoardURL:       boardURL,
 				LiveBoardURL:   liveBoardURL,
 				Token:          token,
-				Model:          o.cfg.ModelWorker,
+				Model:          modelName,
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
@@ -1294,7 +1345,7 @@ func (o *Orchestrator) runSpeculative(
 					cancelledSiblings.Add(1)
 				}
 			}
-		}(workerID, persona)
+		}(workerID, persona, workerAgent, workerModel)
 	}
 	wg.Wait()
 	cancelRound()
@@ -1333,7 +1384,7 @@ func (o *Orchestrator) runSpeculative(
 			BoardURL:       boardURL,
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
-			Model:          o.cfg.ModelWorker,
+			Model:          o.modelForIntegrator(o.cfg.ModelWorker),
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
@@ -1762,7 +1813,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.cfg.ModelWorker,
+		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),

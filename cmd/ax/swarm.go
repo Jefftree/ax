@@ -155,9 +155,13 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		agentCoordinator    = fs.String("agent-coordinator", "", "agent harness override for coordinator/auditor")
 		agentWorker         = fs.String("agent-worker", "", "agent harness override for workers")
 		agentIntegrator     = fs.String("agent-integrator", "", "agent harness override for integrator/synthesizer")
+		builderAgents       = fs.String("builder-agents", "", "comma-separated round-robin agent harnesses for parallel builders (e.g. fast,agy)")
 		modelName           = fs.String("model", "", "default model override")
 		modelCoordinator    = fs.String("model-coordinator", "", "model override for coordinator")
 		modelWorker         = fs.String("model-worker", "", "model override for workers")
+		modelIntegrator     = fs.String("model-integrator", "", "model override for integrator/synthesizer")
+		modelAuditor        = fs.String("model-auditor", "", "model override for adversarial spec auditor (w-review)")
+		builderModels       = fs.String("builder-models", "", "comma-separated round-robin models for parallel builders (e.g. gemini-3-flash-preview,gemini-4-neon)")
 		thinkingLevel       = fs.String("thinking-level", "", "Gemini thinking level (MINIMAL, LOW, MEDIUM, HIGH)")
 		thinkingLevelWorker = fs.String("thinking-level-worker", "", "Gemini thinking level for parallel workers")
 		budgetTokens        = fs.Int64("budget-tokens", 0, "hard cumulative token budget (0 = unlimited)")
@@ -222,9 +226,13 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		AgentCoordinator:    strings.TrimSpace(*agentCoordinator),
 		AgentWorker:         strings.TrimSpace(*agentWorker),
 		AgentIntegrator:     strings.TrimSpace(*agentIntegrator),
+		BuilderAgents:       parseSwarmCSV(*builderAgents, true),
 		Model:               strings.TrimSpace(*modelName),
 		ModelCoordinator:    strings.TrimSpace(*modelCoordinator),
 		ModelWorker:         strings.TrimSpace(*modelWorker),
+		ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
+		ModelAuditor:        strings.TrimSpace(*modelAuditor),
+		BuilderModels:       parseSwarmCSV(*builderModels, false),
 		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
 		ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
 		BudgetTokens:        *budgetTokens,
@@ -667,6 +675,24 @@ func formatSwarmState(st v1alpha1.SwarmState) string {
 	default:
 		return "Unspecified"
 	}
+}
+
+func parseSwarmCSV(raw string, lower bool) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(part)
+		if v == "" {
+			continue
+		}
+		if lower {
+			v = strings.ToLower(v)
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 func parseSwarmState(raw string) (v1alpha1.SwarmState, error) {

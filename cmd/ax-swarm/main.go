@@ -188,9 +188,13 @@ func runSwarm(ctx context.Context, args []string) error {
 	agentCoordinator := fs.String("agent-coordinator", "", "optional agent harness override for coordinator and spec auditor: fast, agy, claude, or codex")
 	agentWorker := fs.String("agent-worker", "", "optional agent harness override for workers, test-writer, and speculative attempts: fast, agy, claude, or codex")
 	agentIntegrator := fs.String("agent-integrator", "", "optional agent harness override for integrator and speculative synthesis turns: fast, agy, claude, or codex")
+	builderAgentsFlag := fs.String("builder-agents", "", "optional comma-separated round-robin agent harnesses for parallel tournament/speculative builders (e.g. fast,agy)")
 	modelName := fs.String("model", "", "optional model override (ax backend)")
 	modelCoordinator := fs.String("model-coordinator", "", "optional model override for coordinator turns")
 	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
+	modelIntegrator := fs.String("model-integrator", "", "optional model override for integrator and synthesis turns")
+	modelAuditor := fs.String("model-auditor", "", "optional model override for adversarial spec auditor (w-review)")
+	builderModelsFlag := fs.String("builder-models", "", "optional comma-separated round-robin models for parallel tournament/speculative builders (e.g. gemini-3-flash-preview,gemini-4-neon)")
 	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
 	thinkingBudget := fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
 	thinkingLevel := fs.String("thinking-level", "", "optional Gemini 3 thinking level: MINIMAL, LOW, MEDIUM, HIGH (overrides --thinking-budget)")
@@ -280,6 +284,11 @@ func runSwarm(ctx context.Context, args []string) error {
 	if integAgent == "" {
 		integAgent = defaultAgent
 	}
+	builderAgents, err := parseAgentListFlag("--builder-agents", *builderAgentsFlag)
+	if err != nil {
+		return err
+	}
+	builderModels := parseCSVList(*builderModelsFlag)
 
 	var tempPtr *float64
 	if *temp >= 0 {
@@ -333,6 +342,8 @@ func runSwarm(ctx context.Context, args []string) error {
 			Model:               *modelName,
 			ModelCoordinator:    coordModel,
 			ModelWorker:         workerModel,
+			ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
+			ModelAuditor:        strings.TrimSpace(*modelAuditor),
 			Temperature:         tempPtr,
 			ThinkingBudget:      thinkingBudgetPtr,
 			ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
@@ -431,8 +442,12 @@ func runSwarm(ctx context.Context, args []string) error {
 		AgentCoordinator:    coordAgent,
 		AgentWorker:         workerAgent,
 		AgentIntegrator:     integAgent,
+		BuilderAgents:       builderAgents,
 		ModelCoordinator:    coordModel,
 		ModelWorker:         workerModel,
+		ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
+		ModelAuditor:        strings.TrimSpace(*modelAuditor),
+		BuilderModels:       builderModels,
 		Temperature:         tempPtr,
 		ThinkingBudget:      thinkingBudgetPtr,
 		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
@@ -691,6 +706,35 @@ func parseAgentFlag(flagName, raw string, allowEmpty bool) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported %s %q (want fast, agy, claude, or codex)", flagName, raw)
 	}
+}
+
+func parseCSVList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func parseAgentListFlag(flagName, raw string) ([]string, error) {
+	items := parseCSVList(raw)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		a, err := parseAgentFlag(flagName, item, false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, nil
 }
 
 func defaultEnv(key, fallback string) string {

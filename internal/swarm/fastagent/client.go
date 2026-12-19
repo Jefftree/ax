@@ -66,6 +66,7 @@ type ClientConfig struct {
 	Model               string
 	ThinkingBudget      *int
 	ThinkingLevel       string
+	ForceThinkingLevel  bool
 	MaxOutputTokens     int
 	Temperature         *float64
 	Timeout             time.Duration
@@ -286,7 +287,7 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		Temperature:     &temp,
 		MaxOutputTokens: c.cfg.MaxOutputTokens,
 	}
-	if lvl := strings.ToUpper(strings.TrimSpace(c.cfg.ThinkingLevel)); lvl != "" {
+	if lvl := strings.ToUpper(strings.TrimSpace(c.cfg.ThinkingLevel)); lvl != "" && (c.cfg.ForceThinkingLevel || supportsThinkingLevel(c.cfg.Model)) {
 		genCfg.ThinkingConfig = &ThinkingConfig{
 			ThinkingLevel:   lvl,
 			IncludeThoughts: !c.cfg.DisableStreaming && lvl != "MINIMAL",
@@ -737,6 +738,12 @@ func parseJSONResponse(body []byte, elapsed time.Duration) (*GenerateResponse, e
 	}
 	out.TTFT = elapsed
 	return &out, errFatal, nil
+}
+
+func supportsThinkingLevel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "models/")
+	return strings.HasPrefix(m, "gemini-3")
 }
 
 func classifyHTTPStatus(code int) errClass {

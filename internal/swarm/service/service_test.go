@@ -733,3 +733,99 @@ func TestSwarmServiceRecover(t *testing.T) {
 		t.Fatalf("expected terminal recovery event, got %v (err=%v)", events, err)
 	}
 }
+
+func TestSwarmServiceHeterogeneousRoutingValidationAndImageSelection(t *testing.T) {
+	// Verify allSwarmAgentsFast disables FastImage whenever any builder/role agent is non-fast.
+	if !allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", BuilderAgents: []string{"fast", "fast"}}, "fast") {
+		t.Fatal("expected all-fast swarm to qualify for FastImage")
+	}
+	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", BuilderAgents: []string{"fast", "agy"}}, "fast") {
+		t.Fatal("expected mixed fast+agy BuilderAgents to require full uniharness Image")
+	}
+	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", AgentIntegrator: "claude"}, "fast") {
+		t.Fatal("expected claude AgentIntegrator to require full uniharness Image")
+	}
+
+	var (
+		mu    sync.Mutex
+		tasks = make(map[string]orchestrator.WorkerTask)
+	)
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				mu.Lock()
+				tasks[task.WorkerID] = task
+				mu.Unlock()
+				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
+					return orchestrator.WorkerResult{}, err
+				}
+				return orchestrator.WorkerResult{Summary: "ok", Tokens: 100}, nil
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Invalid builder_agents must be rejected with InvalidArgument.
+	if _, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Prompt:        "fix",
+		BuilderAgents: []string{"fast", "bogus"},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid builder_agents code = %v (%v), want InvalidArgument", status.Code(err), err)
+	}
+
+	stopFirst := false
+	withTW := false
+	withSA := false
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-het-1",
+		Prompt:          "Fix Add bug",
+		Mode:            "speculative",
+		Workers:         2,
+		StopOnFirstPass: &stopFirst,
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+		Agent:           "fast",
+		BuilderModels:   []string{"gemini-3-flash-preview", "gemini-4-neon"},
+		BuilderAgents:   []string{"fast", "agy"},
+		ModelIntegrator: "gemini-4-carbon",
+		ModelAuditor:    "gemini-4-neon",
+		Files:           sampleGoFiles(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	var sawModelInEvents bool
+	for {
+		ev, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if strings.Contains(ev.GetMessage(), "model=gemini-4-neon") {
+			sawModelInEvents = true
+		}
+	}
+	if !sawModelInEvents {
+		t.Fatal("expected streamed worker events to include heterogeneous model=gemini-4-neon")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if tasks["spec-1"].Model != "gemini-3-flash-preview" || tasks["spec-1"].Agent != "fast" {
+		t.Fatalf("spec-1 = (%q, %q), want (gemini-3-flash-preview, fast)", tasks["spec-1"].Model, tasks["spec-1"].Agent)
+	}
+	if tasks["spec-2"].Model != "gemini-4-neon" || tasks["spec-2"].Agent != "agy" {
+		t.Fatalf("spec-2 = (%q, %q), want (gemini-4-neon, agy)", tasks["spec-2"].Model, tasks["spec-2"].Agent)
+	}
+}

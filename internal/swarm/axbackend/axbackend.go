@@ -74,6 +74,8 @@ type Config struct {
 	Model               string
 	ModelCoordinator    string
 	ModelWorker         string
+	ModelIntegrator     string
+	ModelAuditor        string
 	Temperature         *float64
 	ThinkingBudget      *int
 	ThinkingLevel       string
@@ -98,6 +100,7 @@ type Config struct {
 type workerSession struct {
 	id               string
 	agent            string
+	model            string
 	lastSeq          int64
 	workspaceHasBase bool
 }
@@ -367,12 +370,15 @@ func (b *AXBackend) cacheWorkspace(hash, wsName string) {
 	b.mu.Unlock()
 }
 
-func baseSessionKey(wsName, agentName string) string {
-	return wsName + "\x00" + agentName
+func baseSessionKey(wsName, agentName, modelName string) string {
+	if agentName == "fast" {
+		return wsName + "\x00" + agentName
+	}
+	return wsName + "\x00" + agentName + "\x00" + strings.TrimSpace(modelName)
 }
 
 func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName, agentName, modelName string) (string, error) {
-	key := baseSessionKey(wsName, agentName)
+	key := baseSessionKey(wsName, agentName, modelName)
 	b.mu.Lock()
 	if id, ok := b.baseSessions[key]; ok {
 		b.mu.Unlock()
@@ -411,8 +417,9 @@ func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName st
 }
 
 func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, wsName, agentName, modelName string, wsHasBase bool) (*workerSession, error) {
+	normModel := strings.TrimSpace(modelName)
 	b.mu.Lock()
-	if ws, ok := b.sessions[workerID]; ok && ws.agent == agentName {
+	if ws, ok := b.sessions[workerID]; ok && ws.agent == agentName && (agentName == "fast" || ws.model == normModel) {
 		b.mu.Unlock()
 		return ws, nil
 	}
@@ -445,7 +452,7 @@ func (b *AXBackend) ensureWorkerSessionForAgent(ctx context.Context, workerID, w
 		return nil, err
 	}
 
-	ws := &workerSession{id: sess.GetId(), agent: agentName, lastSeq: sess.GetLastSeq(), workspaceHasBase: wsHasBase}
+	ws := &workerSession{id: sess.GetId(), agent: agentName, model: normModel, lastSeq: sess.GetLastSeq(), workspaceHasBase: wsHasBase}
 	b.mu.Lock()
 	if prev, ok := b.sessions[workerID]; ok && prev.id != ws.id {
 		b.retiredSessions = append(b.retiredSessions, prev.id)
@@ -491,6 +498,12 @@ func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, tas
 func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
 	if task.Model != "" {
 		return task.Model
+	}
+	if task.Role == "auditor" && b.cfg.ModelAuditor != "" {
+		return b.cfg.ModelAuditor
+	}
+	if task.Role == "integrator" && b.cfg.ModelIntegrator != "" {
+		return b.cfg.ModelIntegrator
 	}
 	if (task.Role == "coordinator" || task.Role == "auditor") && b.cfg.ModelCoordinator != "" {
 		return b.cfg.ModelCoordinator
@@ -726,7 +739,9 @@ func (b *AXBackend) newCreateSessionRequest(wsName, agentName, modelName string,
 		envMap[k] = v
 	}
 	if sessionAgent == "agy" && sessionModel != "" {
-		if _, exists := envMap["AGY_MODEL"]; !exists {
+		if strings.TrimSpace(modelName) != "" {
+			envMap["AGY_MODEL"] = sessionModel
+		} else if _, exists := envMap["AGY_MODEL"]; !exists {
 			envMap["AGY_MODEL"] = sessionModel
 		}
 	}

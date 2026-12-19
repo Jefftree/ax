@@ -964,3 +964,85 @@ func TestAXBackendPerRoleAgentRouting(t *testing.T) {
 		t.Fatalf("deletedSessions = %d, want 8", len(mock.deletedSessions))
 	}
 }
+
+func TestAXBackendHeterogeneousModelsAndRoleModels(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"fast ok\",\"tokens\":30}\n"
+
+	dir := makeStarterDir(t)
+	b, err := New(Config{
+		AXClient:           axClient,
+		AgentClient:        agentClient,
+		Gateway:            "gemini-gw",
+		Agent:              "fast",
+		Model:              "gemini-2.5-flash",
+		ModelCoordinator:   "gemini-2.5-pro",
+		ModelWorker:        "gemini-2.5-flash",
+		ModelIntegrator:    "gemini-4-carbon",
+		ModelAuditor:       "gemini-4-neon",
+		Image:              "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		UseFork:            true,
+		Env:                map[string]string{"AGY_MODEL": "gemini-2.5-flash"},
+		ReconnectBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Two fast builders with different models share ONE fast base session.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b1", Role: "builder", Agent: "fast", Model: "gemini-3-flash-preview", Prompt: "p1", WorkDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b2", Role: "builder", Agent: "fast", Model: "gemini-4-neon", Prompt: "p2", WorkDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	// Two agy builders with different models get DISTINCT agy base sessions + AGY_MODEL env vars.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b3", Role: "builder", Agent: "agy", Model: "gemini-3-flash-preview", Prompt: "p3", WorkDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b4", Role: "builder", Agent: "agy", Model: "gemini-4-neon", Prompt: "p4", WorkDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	// Integrator and auditor resolve ModelIntegrator and ModelAuditor when task.Model is empty.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "synth-r2", Role: "integrator", Agent: "fast", Prompt: "synth", WorkDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "w-review", Role: "auditor", Agent: "fast", Prompt: "audit", WorkDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expect 3 base sessions total: 1 shared fast + 2 distinct agy models.
+	if len(mock.createReqs) != 3 {
+		t.Fatalf("createReqs = %d, want 3 (1 fast + 2 agy models)", len(mock.createReqs))
+	}
+	agyModels := map[string]string{}
+	for _, req := range mock.createReqs {
+		if req.GetAgent() == "agy" {
+			var agyEnv string
+			for _, e := range req.GetEnv() {
+				if e.GetName() == "AGY_MODEL" {
+					agyEnv = e.GetValue()
+				}
+			}
+			agyModels[req.GetModel()] = agyEnv
+		}
+	}
+	if agyModels["gemini-3-flash-preview"] != "gemini-3-flash-preview" || agyModels["gemini-4-neon"] != "gemini-4-neon" {
+		t.Fatalf("unexpected agy base session models/AGY_MODEL: %v", agyModels)
+	}
+
+	var sawSynthCarbon, sawAuditNeon bool
+	for _, ec := range mock.execCalls {
+		cmd := strings.Join(ec.command, " ")
+		if ec.stdin == "synth" && strings.Contains(cmd, "--model gemini-4-carbon") {
+			sawSynthCarbon = true
+		}
+		if ec.stdin == "audit" && strings.Contains(cmd, "--model gemini-4-neon") {
+			sawAuditNeon = true
+		}
+	}
+	if !sawSynthCarbon || !sawAuditNeon {
+		t.Fatalf("expected ModelIntegrator=gemini-4-carbon (%v) and ModelAuditor=gemini-4-neon (%v)", sawSynthCarbon, sawAuditNeon)
+	}
+}

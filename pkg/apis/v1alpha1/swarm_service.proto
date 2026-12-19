@@ -193,6 +193,13 @@ message CreateSwarmRequest {
   string fidelity = 35;
   // Optional hard wall-clock timeout in seconds (defaults to wall_budget_seconds or 900s).
   int32 timeout_seconds = 36;
+  // Optional per-role model overrides for integrator/synthesizer and spec auditor.
+  string model_integrator = 37;
+  string model_auditor = 38;
+  // Optional round-robin model list for parallel tournament/speculative builders.
+  repeated string builder_models = 39;
+  // Optional round-robin agent harness list for parallel tournament/speculative builders.
+  repeated string builder_agents = 40;
 }
 
 message GetSwarmRequest {

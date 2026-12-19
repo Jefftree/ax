@@ -33,9 +33,10 @@ import (
 
 const (
 	DefaultMaxTurns         = 25
-	DefaultMaxContextChars  = 120000
+	DefaultMaxContextChars  = 72000
 	DefaultKeepRecentTurns  = 4
 	minPruneResponseBytes   = 512
+	minPruneWriteBytes      = 128
 	maxInlineStarterBytes   = 64 * 1024
 	maxTextOnlyNudges       = 2
 	maxTokensNudges         = 2
@@ -50,6 +51,7 @@ const (
 	// DefaultSystemPrompt is tuned for low-turn, high-throughput Go coding swarms.
 	DefaultSystemPrompt = `You are a fast, precise Go coding agent operating inside an isolated workspace.
 Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing.
+Never hold a mutex across blocking channel sends, RPCs, or synchronous io.Reader/io.Writer calls; always run go test -race -timeout 15s when testing concurrency.
 Minimize turns and token usage:
 1. If starter file contents are already inlined in the prompt, start editing immediately without calling list_files or read_files. Otherwise read all relevant starter files in a single read_files call (call list_files only if needed).
 2. Plan carefully and write or update all needed files in a single write_files call (or minimal patch_file calls).
@@ -142,12 +144,14 @@ func New(cfg Config) (*Agent, error) {
 
 // Run executes the agent loop for prompt until done, cancellation, or a cap is hit.
 func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
+	a.tools.resetFileCache()
 	initialPrompt := prompt
 	if !strings.Contains(initialPrompt, "Existing starter files") {
 		if section := formatInlineStarterFiles(a.tools); section != "" {
 			initialPrompt = initialPrompt + "\n\n" + section
 		}
 	}
+	seedInlinedFileTracker(a.tools, initialPrompt)
 	contents := []Content{{
 		Role:  "user",
 		Parts: []Part{{Text: initialPrompt}},
@@ -188,7 +192,9 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			return makeResult("", err.Error()), err
 		}
 
-		pruneContents(contents, a.cfg.MaxContextChars, a.cfg.KeepRecentTurns)
+		if pruned := pruneContents(contents, a.cfg.MaxContextChars, a.cfg.KeepRecentTurns); len(pruned) > 0 {
+			a.tools.invalidateContentIndices(pruned)
+		}
 
 		turnStart := time.Now()
 		resp, err := a.cfg.Client.Generate(ctx, a.cfg.SystemPrompt, contents, a.decls)
@@ -296,6 +302,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		consecutiveMaxTokens = 0
 
 		// Execute all non-"done" calls in parallel first.
+		a.tools.setTurnContext(turn, len(contents)-1, len(contents))
 		outcomes := a.tools.executeParallel(ctx, calls)
 
 		batchMutated := false
@@ -560,18 +567,111 @@ func buildTurnFingerprint(calls []*FunctionCall, outcomes []toolOutcome, preflig
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// pruneContents replaces older large read_files/run_cmd tool responses with
-// compact "[pruned: N bytes]" markers once serialized conversation size exceeds
-// maxChars. It preserves contents[0] (the user prompt), the most recent
-// keepRecentTurns*2 messages, and all write/patch calls and responses.
-func pruneContents(contents []Content, maxChars, keepRecentTurns int) {
-	if maxChars <= 0 {
+func seedInlinedFileTracker(tb *toolbox, initialPrompt string) {
+	if !strings.Contains(initialPrompt, "### /workspace/") {
 		return
+	}
+	files, err := tb.listWorkspaceFiles(tb.root)
+	if err != nil {
+		return
+	}
+	for _, rel := range files {
+		marker := "### /workspace/" + rel + "\n```"
+		idx := strings.Index(initialPrompt, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := initialPrompt[idx+len(marker):]
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			continue
+		}
+		body := rest[nl+1:]
+		data, rerr := os.ReadFile(filepath.Join(tb.root, filepath.FromSlash(rel)))
+		if rerr != nil {
+			continue
+		}
+		expected := string(data)
+		if !strings.HasSuffix(expected, "\n") {
+			expected += "\n"
+		}
+		expected += "```"
+		if strings.HasPrefix(body, expected) {
+			tb.recordFileSeen(rel, sha256Hex(data), 0, 0)
+		}
+	}
+}
+
+type writeFileArg struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+type writeFilesArgs struct {
+	Files []writeFileArg `json:"files"`
+}
+
+type writeLoc struct {
+	contentIdx int
+	turn       int
+}
+
+func cleanToolPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(trimmed))
+}
+
+func writeCallPathFailed(contents []Content, modelIdx, writeCallOrdinal int, rawPath string) bool {
+	if modelIdx+1 >= len(contents) || contents[modelIdx+1].Role != "user" {
+		return false
+	}
+	seen := 0
+	for j := range contents[modelIdx+1].Parts {
+		fr := contents[modelIdx+1].Parts[j].FunctionResponse
+		if fr == nil || fr.Name != "write_files" {
+			continue
+		}
+		if seen != writeCallOrdinal {
+			seen++
+			continue
+		}
+		m, ok := fr.Response.(map[string]any)
+		if !ok {
+			return false
+		}
+		if _, hasErr := m["error"]; hasErr {
+			return true
+		}
+		if filesMap, ok := m["files"].(map[string]any); ok {
+			if entry, ok := filesMap[rawPath].(map[string]any); ok {
+				if _, hasErr := entry["error"]; hasErr {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// pruneContents replaces older superseded write_files payloads and older large
+// read_files/run_cmd tool responses with compact markers once serialized
+// conversation size exceeds maxChars. It preserves contents[0] (the user
+// prompt), the most recent keepRecentTurns*2 messages, the latest write_files
+// content for every file, all write_files/patch_file receipts, and all
+// [LIVE SWARM BOARD UPDATES] footers. It returns the content indices whose
+// read_files responses were pruned so the file-dedup cache can be invalidated.
+func pruneContents(contents []Content, maxChars, keepRecentTurns int) []int {
+	if maxChars <= 0 {
+		return nil
 	}
 	keepTail := keepRecentTurns * 2
 	cutoff := len(contents) - keepTail
 	if cutoff <= 1 {
-		return
+		return nil
 	}
 
 	sizes := make([]int, len(contents))
@@ -582,14 +682,99 @@ func pruneContents(contents []Content, maxChars, keepRecentTurns int) {
 		total += len(raw)
 	}
 	if total <= maxChars {
-		return
+		return nil
 	}
 
+	// Pass 1: collapse superseded write_files payloads in older turns (< cutoff)
+	// when the exact same file was successfully overwritten in a later turn.
+	turnOf := make([]int, len(contents))
+	modelTurn := 0
+	for i := range contents {
+		if contents[i].Role == "model" {
+			modelTurn++
+		}
+		turnOf[i] = modelTurn
+	}
+
+	latestWrite := make(map[string]writeLoc)
+	for i := 1; i < len(contents); i++ {
+		if contents[i].Role != "model" {
+			continue
+		}
+		ordinal := 0
+		for j := range contents[i].Parts {
+			fc := contents[i].Parts[j].FunctionCall
+			if fc == nil || fc.Name != "write_files" {
+				continue
+			}
+			curOrd := ordinal
+			ordinal++
+			if len(fc.Args) == 0 {
+				continue
+			}
+			var args writeFilesArgs
+			if err := json.Unmarshal(fc.Args, &args); err != nil {
+				continue
+			}
+			for _, f := range args.Files {
+				canon := cleanToolPath(f.Path)
+				if canon == "" || writeCallPathFailed(contents, i, curOrd, f.Path) {
+					continue
+				}
+				latestWrite[canon] = writeLoc{contentIdx: i, turn: turnOf[i]}
+			}
+		}
+	}
+
+	for i := 1; i < cutoff; i++ {
+		if contents[i].Role != "model" {
+			continue
+		}
+		changed := false
+		for j := range contents[i].Parts {
+			fc := contents[i].Parts[j].FunctionCall
+			if fc == nil || fc.Name != "write_files" || len(fc.Args) == 0 {
+				continue
+			}
+			var args writeFilesArgs
+			if err := json.Unmarshal(fc.Args, &args); err != nil {
+				continue
+			}
+			fcChanged := false
+			for k := range args.Files {
+				f := &args.Files[k]
+				if len(f.Content) <= minPruneWriteBytes || strings.HasPrefix(f.Content, "[superseded by ") {
+					continue
+				}
+				canon := cleanToolPath(f.Path)
+				if latest, ok := latestWrite[canon]; ok && latest.contentIdx > i {
+					f.Content = fmt.Sprintf("[superseded by newer write in turn %d]", latest.turn)
+					fcChanged = true
+				}
+			}
+			if fcChanged {
+				if updated, err := json.Marshal(args); err == nil {
+					fc.Args = updated
+					changed = true
+				}
+			}
+		}
+		if changed {
+			raw, _ := json.Marshal(contents[i])
+			total -= sizes[i] - len(raw)
+			sizes[i] = len(raw)
+		}
+	}
+
+	// Pass 2: prune older large read_files/run_cmd tool responses while still
+	// above maxChars, preserving write/patch receipts and live board updates.
+	var prunedReadIndices []int
 	for i := 1; i < cutoff && total > maxChars; i++ {
 		if contents[i].Role != "user" {
 			continue
 		}
 		changed := false
+		prunedRead := false
 		for j := range contents[i].Parts {
 			fr := contents[i].Parts[j].FunctionResponse
 			if fr == nil || (fr.Name != "read_files" && fr.Name != "run_cmd") {
@@ -614,11 +799,18 @@ func pruneContents(contents []Content, maxChars, keepRecentTurns int) {
 			}
 			fr.Response = pruned
 			changed = true
+			if fr.Name == "read_files" {
+				prunedRead = true
+			}
 		}
 		if changed {
 			raw, _ := json.Marshal(contents[i])
 			total -= sizes[i] - len(raw)
 			sizes[i] = len(raw)
+			if prunedRead {
+				prunedReadIndices = append(prunedReadIndices, i)
+			}
 		}
 	}
+	return prunedReadIndices
 }

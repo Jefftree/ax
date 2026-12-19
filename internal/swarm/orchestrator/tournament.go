@@ -82,6 +82,7 @@ type tournamentBuilderSpec struct {
 	temp          float64
 	thinkingLevel string
 	model         string
+	agent         string
 }
 
 type crossPollinationHint struct {
@@ -316,7 +317,8 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			focus:         "Implement the complete Go package cleanly with simple, idiomatic, modular code, crystal-clear data flow, and zero unnecessary abstractions. Verify every exported API signature and requirement in PROMPT.md.",
 			temp:          0.0,
 			thinkingLevel: workerTL,
-			model:         primaryModel,
+			model:         o.builderModel(0, primaryModel),
+			agent:         o.builderAgent(0, "worker"),
 		},
 		{
 			id:            "b2",
@@ -324,7 +326,8 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			focus:         "Design lock hierarchy, lifecycle/shutdown ordering, boundary conditions, error semantics, and go test -race memory safety first, then implement every requirement in PROMPT.md defensively.",
 			temp:          0.2,
 			thinkingLevel: workerTL,
-			model:         primaryModel,
+			model:         o.builderModel(1, primaryModel),
+			agent:         o.builderAgent(1, "worker"),
 		},
 		{
 			id:            "b3",
@@ -332,7 +335,8 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			focus:         "Take an independent, pragmatic architectural approach using straightforward state structures and defensive input validation, and verify thoroughly under go test -race ./....",
 			temp:          0.3,
 			thinkingLevel: workerTL,
-			model:         workerModel,
+			model:         o.builderModel(2, workerModel),
+			agent:         o.builderAgent(2, "worker"),
 		},
 	}
 	return all[:n]
@@ -478,7 +482,7 @@ func (o *Orchestrator) runTournament(
 			wres, werr := o.cfg.Backend.RunWorker(phase1Ctx, WorkerTask{
 				WorkerID:       spec.id,
 				Role:           "builder",
-				Agent:          o.agentForRole("worker"),
+				Agent:          spec.agent,
 				Prompt:         prompt,
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
@@ -899,7 +903,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.primaryModel(),
+		Model:          o.modelForIntegrator(o.primaryModel()),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
