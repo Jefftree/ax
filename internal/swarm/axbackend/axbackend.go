@@ -47,13 +47,13 @@ const (
 	defaultReconnectBaseDelay = 200 * time.Millisecond
 	maxReconnectDelay         = 5 * time.Second
 
-	gitInitScript = `git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty`
+	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
-	gitDiffScript = `TMPIDX=$(mktemp) && (cp .git/index "$TMPIDX" 2>/dev/null || rm -f "$TMPIDX") && GIT_INDEX_FILE="$TMPIDX" git add -A -- . ':!.ax' ':!.uniharness' && GIT_INDEX_FILE="$TMPIDX" git diff --cached HEAD -- . ':!.ax' ':!.uniharness'; RC=$?; rm -f "$TMPIDX"; exit $RC`
+	gitDiffScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; TMPIDX=$(mktemp) && (cp .git/index "$TMPIDX" 2>/dev/null || rm -f "$TMPIDX") && GIT_INDEX_FILE="$TMPIDX" git add -A && GIT_INDEX_FILE="$TMPIDX" git diff --cached HEAD -- . ':!.ax' ':!.uniharness'; RC=$?; rm -f "$TMPIDX"; exit $RC`
 
-	gitResetScript = `git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness`
+	gitResetScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness`
 
-	gitSyncPatchScript = `set -e; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness && git apply --whitespace=nowarn - && git add -A -- . ':!.ax' ':!.uniharness' && git commit -q -m sync-base --allow-empty`
+	gitSyncPatchScript = `set -e; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness && git apply --whitespace=nowarn - && git add -A && git commit -q -m sync-base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
 	fastAgentExecScript = `if [ -x /ax/ax-swarm-agent ]; then BIN=/ax/ax-swarm-agent; elif [ -x /usr/local/bin/ax-swarm-agent ]; then BIN=/usr/local/bin/ax-swarm-agent; else BIN=ax-swarm-agent; fi; exec "$BIN" "$@"`
 )
@@ -646,7 +646,7 @@ func hashAndCollectFiles(root string) (string, []*v1alpha1.File, error) {
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
+		if !d.Type().IsRegular() || d.Name() == ".git" {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)
