@@ -21,8 +21,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -188,12 +190,14 @@ func runSwarm(ctx context.Context, args []string) error {
 	agentCoordinator := fs.String("agent-coordinator", "", "optional agent harness override for coordinator and spec auditor: fast, agy, claude, or codex")
 	agentWorker := fs.String("agent-worker", "", "optional agent harness override for workers, test-writer, and speculative attempts: fast, agy, claude, or codex")
 	agentIntegrator := fs.String("agent-integrator", "", "optional agent harness override for integrator and speculative synthesis turns: fast, agy, claude, or codex")
+	escalationAgent := fs.String("escalation-agent", "", "optional agent harness override for failure-aware synth-escalate pass: fast, agy, claude, or codex")
 	builderAgentsFlag := fs.String("builder-agents", "", "optional comma-separated round-robin agent harnesses for parallel tournament/speculative builders (e.g. fast,agy)")
 	modelName := fs.String("model", "", "optional model override (ax backend)")
 	modelCoordinator := fs.String("model-coordinator", "", "optional model override for coordinator turns")
 	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
 	modelIntegrator := fs.String("model-integrator", "", "optional model override for integrator and synthesis turns")
 	modelAuditor := fs.String("model-auditor", "", "optional model override for adversarial spec auditor (w-review)")
+	escalationModel := fs.String("escalation-model", "", "optional heavyweight model override for failure-aware synth-escalate pass (also accepts <agent>/<model>)")
 	builderModelsFlag := fs.String("builder-models", "", "optional comma-separated round-robin models for parallel tournament/speculative builders (e.g. gemini-3-flash-preview,gemini-4-neon)")
 	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
 	thinkingBudget := fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
@@ -217,6 +221,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	verifyCmd := fs.String("verify", "", "verify command (executed via bash -c; defaults to 'go test ./...' if go.mod exists)")
 	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
 	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
+	budgetUSD := fs.Float64("budget-usd", 0, "optional hard cumulative USD cost cap (0 = unlimited)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
 	wallBudget := fs.Duration("wall-budget", 0, "optional explicit wall-time budget for per-phase deadline partitioning (e.g. 460s; defaults to --timeout)")
 	stragglerGrace := fs.Duration("straggler-grace", orchestrator.DefaultStragglerGrace, "grace period before cancelling straggler builders once quorum (>=2 patches + w-test) is reached in 3+ builder tournaments (0 disables)")
@@ -289,6 +294,13 @@ func runSwarm(ctx context.Context, args []string) error {
 	}
 	if integAgent == "" {
 		integAgent = defaultAgent
+	}
+	escAgent, err := parseAgentFlag("--escalation-agent", *escalationAgent, true)
+	if err != nil {
+		return err
+	}
+	if math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) || *budgetUSD < 0 {
+		return errors.New("--budget-usd must be a finite non-negative number")
 	}
 	builderAgents, err := parseAgentListFlag("--builder-agents", *builderAgentsFlag)
 	if err != nil {
@@ -400,6 +412,7 @@ func runSwarm(ctx context.Context, args []string) error {
 			ThinkingLevel:  strings.TrimSpace(*thinkingLevel),
 			MaxTurns:       singleMaxTurns,
 			MaxRetries:     max(0, *maxRetries),
+			MaxCostUSD:     *budgetUSD,
 		})
 		emitRunJSON(resJSON)
 		if werr != nil {
@@ -442,6 +455,7 @@ func runSwarm(ctx context.Context, args []string) error {
 		VerifyCmd:           shellArgv(vCmd),
 		VerifyTimeout:       2 * time.Minute,
 		MaxTokens:           *maxTokens,
+		MaxCostUSD:          *budgetUSD,
 		MaxWallClock:        *timeout,
 		WallBudget:          *wallBudget,
 		StragglerGrace:      max(*stragglerGrace, 0),
@@ -455,11 +469,13 @@ func runSwarm(ctx context.Context, args []string) error {
 		AgentCoordinator:    coordAgent,
 		AgentWorker:         workerAgent,
 		AgentIntegrator:     integAgent,
+		EscalationAgent:     escAgent,
 		BuilderAgents:       builderAgents,
 		ModelCoordinator:    coordModel,
 		ModelWorker:         workerModel,
 		ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
 		ModelAuditor:        strings.TrimSpace(*modelAuditor),
+		EscalationModel:     strings.TrimSpace(*escalationModel),
 		BuilderModels:       builderModels,
 		Temperature:         tempPtr,
 		ThinkingBudget:      thinkingBudgetPtr,
@@ -476,15 +492,18 @@ func runSwarm(ctx context.Context, args []string) error {
 
 	res := orch.Run(ctx)
 	emitRunJSON(runJSON{
-		Tokens:            res.TokensUsed,
-		PromptTokens:      res.PromptTokens,
-		OutputTokens:      res.OutputTokens,
-		CachedTokens:      res.CachedTokens,
-		ThoughtTokens:     res.ThoughtTokens,
-		Error:             res.Error,
-		Strategy:          string(res.Strategy),
-		Merged:            res.Merged,
-		CancelledSiblings: res.CancelledSiblings,
+		Tokens:             res.TokensUsed,
+		PromptTokens:       res.PromptTokens,
+		OutputTokens:       res.OutputTokens,
+		CachedTokens:       res.CachedTokens,
+		ThoughtTokens:      res.ThoughtTokens,
+		EstimatedCostUSD:   res.EstimatedCostUSD,
+		Escalated:          res.Escalated,
+		EscalationImproved: res.EscalationImproved,
+		Error:              res.Error,
+		Strategy:           string(res.Strategy),
+		Merged:             res.Merged,
+		CancelledSiblings:  res.CancelledSiblings,
 	})
 	if !res.Success {
 		return fmt.Errorf("swarm did not succeed: %s", res.Error)
@@ -503,6 +522,7 @@ type singleModeConfig struct {
 	ThinkingLevel  string
 	MaxTurns       int
 	MaxRetries     int
+	MaxCostUSD     float64
 }
 
 func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
@@ -519,25 +539,33 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 	}
 
 	var (
-		totalTokens   int64
-		promptTokens  int64
-		outputTokens  int64
-		cachedTokens  int64
-		thoughtTokens int64
-		feedback      string
-		merged        int
-		errMsg        string
-		werr          error
+		totalTokens      int64
+		promptTokens     int64
+		outputTokens     int64
+		cachedTokens     int64
+		thoughtTokens    int64
+		estimatedCostUSD float64
+		feedback         string
+		merged           int
+		errMsg           string
+		werr             error
 	)
+	costModel := orchestrator.CostModelHint(cfg.Model, cfg.Agent)
 	addTokens := func(wres orchestrator.WorkerResult) {
 		totalTokens += wres.Tokens
 		promptTokens += wres.PromptTokens
 		outputTokens += wres.OutputTokens
 		cachedTokens += wres.CachedTokens
 		thoughtTokens += wres.ThoughtTokens
+		estimatedCostUSD += orchestrator.EstimateWorkerResultCostUSD(costModel, wres)
 	}
 
 	for attempt := 0; attempt <= retries; attempt++ {
+		if cfg.MaxCostUSD > 0 && estimatedCostUSD >= cfg.MaxCostUSD {
+			errMsg = fmt.Sprintf("USD budget exceeded ($%.4f/$%.4f)", estimatedCostUSD, cfg.MaxCostUSD)
+			werr = errors.New(errMsg)
+			break
+		}
 		prompt := basePrompt
 		if feedback != "" {
 			prompt += "\n\nPrevious attempt was rejected:\n" + feedback + "\nPlease fix it in place."
@@ -586,7 +614,7 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 
 	// Enforce starter exported API contract once on the resulting workspace;
 	// if drifted, run one targeted repair retry directly on the edited files.
-	if werr == nil && merged == 1 && ctx.Err() == nil {
+	if werr == nil && merged == 1 && ctx.Err() == nil && (cfg.MaxCostUSD <= 0 || estimatedCostUSD < cfg.MaxCostUSD) {
 		if violations := gate.CheckExportedAPI(origAPI, cfg.AbsDir); len(violations) > 0 {
 			driftMsg := gate.FormatAPIViolations(violations)
 			repairPrompt := cfg.Prompt + "\n\n" + orchestrator.InPlaceEditRule +
@@ -637,27 +665,31 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 
 	_, _ = gate.StripNewTestFilesFromDir(cfg.AbsDir, origTestFiles)
 	return runJSON{
-		Tokens:        totalTokens,
-		PromptTokens:  promptTokens,
-		OutputTokens:  outputTokens,
-		CachedTokens:  cachedTokens,
-		ThoughtTokens: thoughtTokens,
-		Error:         errMsg,
-		Strategy:      "single",
-		Merged:        merged,
+		Tokens:           totalTokens,
+		PromptTokens:     promptTokens,
+		OutputTokens:     outputTokens,
+		CachedTokens:     cachedTokens,
+		ThoughtTokens:    thoughtTokens,
+		EstimatedCostUSD: estimatedCostUSD,
+		Error:            errMsg,
+		Strategy:         "single",
+		Merged:           merged,
 	}, werr
 }
 
 type runJSON struct {
-	Tokens            int64  `json:"tokens"`
-	PromptTokens      int64  `json:"prompt_tokens,omitempty"`
-	OutputTokens      int64  `json:"output_tokens,omitempty"`
-	CachedTokens      int64  `json:"cached_tokens,omitempty"`
-	ThoughtTokens     int64  `json:"thought_tokens,omitempty"`
-	Error             string `json:"error,omitempty"`
-	Strategy          string `json:"strategy"`
-	Merged            int    `json:"merged"`
-	CancelledSiblings int    `json:"cancelled_siblings"`
+	Tokens             int64   `json:"tokens"`
+	PromptTokens       int64   `json:"prompt_tokens,omitempty"`
+	OutputTokens       int64   `json:"output_tokens,omitempty"`
+	CachedTokens       int64   `json:"cached_tokens,omitempty"`
+	ThoughtTokens      int64   `json:"thought_tokens,omitempty"`
+	EstimatedCostUSD   float64 `json:"estimated_cost_usd,omitempty"`
+	Escalated          bool    `json:"escalated,omitempty"`
+	EscalationImproved bool    `json:"escalation_improved,omitempty"`
+	Error              string  `json:"error,omitempty"`
+	Strategy           string  `json:"strategy"`
+	Merged             int     `json:"merged"`
+	CancelledSiblings  int     `json:"cancelled_siblings"`
 }
 
 func emitRunJSON(resp runJSON) {

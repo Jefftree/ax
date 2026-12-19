@@ -20,21 +20,22 @@ import (
 )
 
 const (
-	coordBudgetPercent            = 12
-	coordBudgetFloor              = 30 * time.Second
-	coordBudgetCap                = 60 * time.Second
-	waveBudgetPercent             = 45
-	waveBudgetFloor               = 60 * time.Second
-	waveBudgetCap                 = 210 * time.Second
-	specRound1BudgetPercent       = 55
-	tournamentPhase1BudgetPercent = 55
-	auditorMinRemainingPercent    = 15
-	auditorMinRemainingCap        = 60 * time.Second
-	auditorMinRemainingFloor      = 45 * time.Second
-	auditorBudgetFloor            = 30 * time.Second
-	auditorBudgetCap              = 90 * time.Second
-	minOptSynthR3Remaining        = 100 * time.Second
-	minBudgetForHardPhaseMin      = 120 * time.Second
+	coordBudgetPercent                      = 12
+	coordBudgetFloor                        = 30 * time.Second
+	coordBudgetCap                          = 60 * time.Second
+	waveBudgetPercent                       = 45
+	waveBudgetFloor                         = 60 * time.Second
+	waveBudgetCap                           = 210 * time.Second
+	specRound1BudgetPercent                 = 55
+	tournamentPhase1BudgetPercent           = 55
+	tournamentPhase1EscalationBudgetPercent = 48
+	auditorMinRemainingPercent              = 15
+	auditorMinRemainingCap                  = 60 * time.Second
+	auditorMinRemainingFloor                = 45 * time.Second
+	auditorBudgetFloor                      = 30 * time.Second
+	auditorBudgetCap                        = 90 * time.Second
+	minOptSynthR3Remaining                  = 100 * time.Second
+	minBudgetForHardPhaseMin                = 120 * time.Second
 )
 
 // phaseBudget partitions a run's total wall-clock budget across orchestrator
@@ -154,10 +155,10 @@ func (p phaseBudget) specRound1Timeout(now time.Time) time.Duration {
 	return d
 }
 
-// tournamentPhase1Timeout returns 55% of remaining budget for parallel full-package
-// builders + adversarial w-test, reserving 45% for Phase 2 matrix evaluation,
-// cross-pollination synthesis, and optional spec audit.
-func (p phaseBudget) tournamentPhase1Timeout(now time.Time) time.Duration {
+// tournamentPhase1Timeout returns 55% of remaining budget (or 48% when
+// escalation is configured so Phase 2 retains ~52% for synth-r2, w-review, and
+// synth-escalate) for parallel full-package builders + adversarial test writers.
+func (p phaseBudget) tournamentPhase1Timeout(now time.Time, hasEscalation bool) time.Duration {
 	if !p.enabled {
 		return 0
 	}
@@ -165,7 +166,11 @@ func (p phaseBudget) tournamentPhase1Timeout(now time.Time) time.Duration {
 	if rem <= 0 {
 		return 0
 	}
-	d := rem * tournamentPhase1BudgetPercent / 100
+	pct := time.Duration(tournamentPhase1BudgetPercent)
+	if hasEscalation {
+		pct = time.Duration(tournamentPhase1EscalationBudgetPercent)
+	}
+	d := rem * pct / 100
 	if d > rem {
 		d = rem
 	}

@@ -80,10 +80,11 @@ func (o *Orchestrator) planContractFirst(
 	files := listRepoFiles(o.cfg.RepoDir)
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	coordPrompt := buildCoordinatorPrompt(o.cfg.Prompt, files, starterSection, o.cfg.Workers)
+	coordAgent := o.agentForRole("coordinator")
 	wres, err := o.cfg.Backend.RunWorker(coordCtx, WorkerTask{
 		WorkerID:       "coordinator",
 		Role:           "coordinator",
-		Agent:          o.agentForRole("coordinator"),
+		Agent:          coordAgent,
 		AllowTextOnly:  true,
 		Prompt:         coordPrompt,
 		WorkDir:        wt,
@@ -96,7 +97,7 @@ func (o *Orchestrator) planContractFirst(
 		ThinkingLevel:  o.thinkingLevelForRole("coordinator"),
 		MaxTurns:       o.maxTurnsForRole("coordinator"),
 	})
-	budget.AddResult(wres)
+	budget.AddWorkerResult("coordinator", CostModelHint(o.cfg.ModelCoordinator, coordAgent), wres)
 	if err != nil {
 		postCoordinatorFallback(ctx, b, "coordinator error: "+err.Error())
 		return nil, "", ""

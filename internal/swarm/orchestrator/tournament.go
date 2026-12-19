@@ -336,6 +336,39 @@ func isTournamentImproved(prev, next testMatrix) bool {
 	return false
 }
 
+// isEscalationImproved enforces strict monotonic adoption for synth-escalate:
+// the escalated candidate must compile cleanly with zero exported API violations,
+// never introduce a data race, and either pass strictly more contract tests or
+// repair compilation, API drift, test compilation, data race, or test crash/timeout
+// with at least as many passing tests.
+func isEscalationImproved(prev, next testMatrix) bool {
+	if !next.compiles || len(next.apiViolations) > 0 {
+		return false
+	}
+	if !prev.compiles || len(prev.apiViolations) > 0 {
+		return true
+	}
+	if !prev.hasDataRace && next.hasDataRace {
+		return false
+	}
+	if next.passCount > prev.passCount {
+		return true
+	}
+	if next.passCount < prev.passCount {
+		return false
+	}
+	if prev.hasDataRace && !next.hasDataRace {
+		return true
+	}
+	if !prev.testCompiles && next.testCompiles {
+		return true
+	}
+	if !prev.testCmdOK && next.testCmdOK && !next.hasDataRace && next.totalCount >= prev.totalCount {
+		return true
+	}
+	return false
+}
+
 func rankTournamentCandidates(cands []tournamentCandidate) {
 	sort.SliceStable(cands, func(i, j int) bool {
 		a, b := cands[i].matrix, cands[j].matrix
@@ -496,7 +529,7 @@ func (o *Orchestrator) runTournament(
 	phase1Ctx := ctx
 	cancelPhase1 := func() {}
 	if pb.enabled {
-		phase1Ctx, cancelPhase1 = withPhaseTimeout(ctx, pb.tournamentPhase1Timeout(time.Now()))
+		phase1Ctx, cancelPhase1 = withPhaseTimeout(ctx, pb.tournamentPhase1Timeout(time.Now(), o.hasEscalation()))
 	}
 	defer cancelPhase1()
 
@@ -568,10 +601,11 @@ func (o *Orchestrator) runTournament(
 			} else {
 				prompt = buildDualTestWriterPrompt(j.Lens, o.cfg.Prompt, starterSection, "", "", nil, origTestFiles, true)
 			}
+			twAgent := o.agentForRole("test-writer")
 			wres, werr := o.cfg.Backend.RunWorker(phase1Ctx, WorkerTask{
 				WorkerID:       j.WorkerID,
 				Role:           "test-writer",
-				Agent:          o.agentForRole("test-writer"),
+				Agent:          twAgent,
 				Prompt:         prompt,
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
@@ -584,7 +618,7 @@ func (o *Orchestrator) runTournament(
 				ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
 				MaxTurns:       j.MaxTurns,
 			})
-			budget.AddResult(wres)
+			budget.AddWorkerResult(j.WorkerID, CostModelHint(o.cfg.ModelWorker, twAgent), wres)
 			if werr != nil && strings.TrimSpace(wres.Patch) == "" {
 				twErrs[idx] = fmt.Sprintf("tournament %s skipped: %v", j.WorkerID, werr)
 				return
@@ -668,7 +702,7 @@ func (o *Orchestrator) runTournament(
 				ThinkingLevel:  spec.thinkingLevel,
 				MaxTurns:       builderMaxTurns,
 			})
-			budget.AddResult(wres)
+			budget.AddWorkerResult(spec.id, CostModelHint(spec.model, spec.agent), wres)
 
 			salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
 			if werr != nil && !salvaged {
@@ -881,29 +915,64 @@ func (o *Orchestrator) runTournament(
 		}
 	} else {
 		// Case B: Run Round 2 Cross-Pollination Repair/Synthesis (synth-r2).
+		r2Adopted := false
 		if ctx.Err() == nil {
-			if exceeded, _ := budget.Exceeded(); !exceeded {
-				best = o.runTournamentSynthRound(
+			if exceeded, reason := budget.Exceeded(); !exceeded {
+				best, r2Adopted = o.runTournamentSynthRound(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
 					2, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
 				)
+			} else {
+				postBoardFinding(ctx, b, "tournament synth-r2 skipped: "+reason)
 			}
 		}
 
 		// Optional Round 3 (synth-r3) when >= 90s remains and failures or API drift persist.
+		// When failure-aware escalation is configured and synth-r2 already rolled back
+		// without improving, skip redundant cheap synth-r3 and escalate directly.
 		resolvedTestFree := !contractInstalled &&
 			best.matrix.compiles &&
 			len(best.matrix.apiViolations) == 0 &&
 			best.matrix.totalCount == 0 &&
 			best.matrix.testCmdOK
-		if !isTournamentAllPass(best.matrix) && !resolvedTestFree && ctx.Err() == nil {
-			if exceeded, _ := budget.Exceeded(); !exceeded {
+		skipR3ForEscalation := !r2Adopted && o.hasEscalation()
+		if !isTournamentAllPass(best.matrix) && !resolvedTestFree && !skipR3ForEscalation && ctx.Err() == nil {
+			if exceeded, reason := budget.Exceeded(); !exceeded {
 				if !pb.enabled || pb.remaining(time.Now()) >= minTournamentSynthR3Remaining {
-					best = o.runTournamentSynthRound(
+					best, _ = o.runTournamentSynthRound(
 						ctx, b, g, budget, boardURL, liveBoardURL, token,
 						3, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
 					)
 				}
+			} else {
+				postBoardFinding(ctx, b, "tournament synth-r3 skipped: "+reason)
+			}
+		}
+
+		// Failure-Aware Automatic Escalation Cascade: fire ONE focused synth-escalate
+		// pass ONLY when failures, non-compilation, race, or API drift persist (including
+		// after synth-r2 rollback), escalation is configured, >= 75s wall budget remains,
+		// and token/USD budgets allow.
+		resolvedTestFree = !contractInstalled &&
+			best.matrix.compiles &&
+			len(best.matrix.apiViolations) == 0 &&
+			best.matrix.totalCount == 0 &&
+			best.matrix.testCmdOK
+		needsEscalation := !isTournamentAllPass(best.matrix) && !resolvedTestFree &&
+			(len(best.matrix.failedTests) > 0 || !best.matrix.compiles || !best.matrix.testCmdOK || best.matrix.hasDataRace || len(best.matrix.apiViolations) > 0 || !r2Adopted)
+		if needsEscalation && o.hasEscalation() && ctx.Err() == nil {
+			if exceeded, reason := budget.Exceeded(); exceeded {
+				postBoardFinding(ctx, b, "tournament synth-escalate skipped: "+reason)
+			} else if !o.hasEscalationWallBudget(pb) {
+				postBoardFinding(ctx, b, fmt.Sprintf("tournament synth-escalate skipped: remaining wall budget below %s", minEscalationRemaining))
+			} else {
+				res.Escalated = true
+				var improved bool
+				best, improved = o.runTournamentEscalation(
+					ctx, b, g, budget, boardURL, liveBoardURL, token,
+					origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
+				)
+				res.EscalationImproved = improved
 			}
 		}
 
@@ -1301,14 +1370,91 @@ func (o *Orchestrator) runTournamentSynthRound(
 	installedFiles []string,
 	merged *atomic.Int64,
 	rejected *atomic.Int64,
-) tournamentCandidate {
+) (tournamentCandidate, bool) {
 	workerID := fmt.Sprintf("synth-r%d", round)
+	synthAgent := o.agentForRole("integrator")
+	synthModel := o.modelForIntegrator(o.primaryModel())
+	return o.runTournamentRepairPass(
+		ctx, b, g, budget, boardURL, liveBoardURL, token,
+		tournamentRepairSpec{
+			workerID:      workerID,
+			agent:         synthAgent,
+			model:         synthModel,
+			thinkingLevel: o.thinkingLevelForRole("integrator"),
+			maxTurns:      o.maxTurnsForRole("integrator"),
+			round:         round,
+			escalate:      false,
+		},
+		origSHA, origTestFiles, origAPI, best, allCandidates, installedFiles, merged, rejected,
+	)
+}
+
+func (o *Orchestrator) runTournamentEscalation(
+	ctx context.Context,
+	b board.Store,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	boardURL, liveBoardURL, token string,
+	origSHA string,
+	origTestFiles map[string]struct{},
+	origAPI gate.OrigAPISnapshot,
+	best tournamentCandidate,
+	allCandidates []tournamentCandidate,
+	installedFiles []string,
+	merged *atomic.Int64,
+	rejected *atomic.Int64,
+) (tournamentCandidate, bool) {
+	escAgent, escModel := o.escalationTarget(o.modelForIntegrator(o.primaryModel()))
+	postBoardFinding(ctx, b, fmt.Sprintf("escalating to synth-escalate (agent=%s model=%s) from %s (%d/%d, compiles=%v, race=%v)",
+		escAgent, escModel, best.worker, best.matrix.passCount, best.matrix.totalCount, best.matrix.compiles, best.matrix.hasDataRace))
+	return o.runTournamentRepairPass(
+		ctx, b, g, budget, boardURL, liveBoardURL, token,
+		tournamentRepairSpec{
+			workerID:      "synth-escalate",
+			agent:         escAgent,
+			model:         escModel,
+			thinkingLevel: strings.TrimSpace(o.cfg.ThinkingLevel),
+			maxTurns:      o.maxTurnsForEscalation(),
+			round:         0,
+			escalate:      true,
+		},
+		origSHA, origTestFiles, origAPI, best, allCandidates, installedFiles, merged, rejected,
+	)
+}
+
+type tournamentRepairSpec struct {
+	workerID      string
+	agent         string
+	model         string
+	thinkingLevel string
+	maxTurns      int
+	round         int
+	escalate      bool
+}
+
+func (o *Orchestrator) runTournamentRepairPass(
+	ctx context.Context,
+	b board.Store,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	boardURL, liveBoardURL, token string,
+	spec tournamentRepairSpec,
+	origSHA string,
+	origTestFiles map[string]struct{},
+	origAPI gate.OrigAPISnapshot,
+	best tournamentCandidate,
+	allCandidates []tournamentCandidate,
+	installedFiles []string,
+	merged *atomic.Int64,
+	rejected *atomic.Int64,
+) (tournamentCandidate, bool) {
+	workerID := spec.workerID
 	baseSHA := g.BaseSHA()
 	contractInstalled := len(installedFiles) > 0
 
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
-		return best
+		return best, false
 	}
 	var basePatch string
 	if baseSHA != origSHA {
@@ -1319,12 +1465,17 @@ func (o *Orchestrator) runTournamentSynthRound(
 
 	hints := collectCrossPollinationHints(best, allCandidates)
 	starterSection := FormatStarterFiles(wt)
-	prompt := buildTournamentSynthPrompt(o.cfg.Prompt, round, best, hints, starterSection, installedFiles)
+	var prompt string
+	if spec.escalate {
+		prompt = buildTournamentEscalationPrompt(o.cfg.Prompt, best, hints, starterSection, installedFiles)
+	} else {
+		prompt = buildTournamentSynthPrompt(o.cfg.Prompt, spec.round, best, hints, starterSection, installedFiles)
+	}
 
 	wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       workerID,
 		Role:           "integrator",
-		Agent:          o.agentForRole("integrator"),
+		Agent:          spec.agent,
 		Prompt:         prompt,
 		WorkDir:        wt,
 		BaseSHA:        baseSHA,
@@ -1332,13 +1483,13 @@ func (o *Orchestrator) runTournamentSynthRound(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.modelForIntegrator(o.primaryModel()),
+		Model:          spec.model,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
-		MaxTurns:       o.maxTurnsForRole("integrator"),
+		ThinkingLevel:  spec.thinkingLevel,
+		MaxTurns:       spec.maxTurns,
 	})
-	budget.AddResult(wres)
+	budget.AddWorkerResult(workerID, CostModelHint(spec.model, spec.agent), wres)
 
 	var patch string
 	salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
@@ -1357,7 +1508,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 			rejected.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("%s failed: %v; keeping %s (%d/%d)", workerID, werr, best.worker, best.matrix.passCount, best.matrix.totalCount))
 		}
-		return best
+		return best, false
 	}
 	if salvaged {
 		postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", workerID, len(patch), truncateError(werr.Error(), 160)))
@@ -1366,7 +1517,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 		if deletedFile, ok := patchDeletesAnyFile(patch, installedFiles); ok {
 			rejected.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: attempted to delete %s; keeping %s", workerID, deletedFile, best.worker))
-			return best
+			return best, false
 		}
 	}
 
@@ -1374,14 +1525,14 @@ func (o *Orchestrator) runTournamentSynthRound(
 	// so strict monotonic regression protection never mutates baseSHA on failure.
 	evalWT, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
-		return best
+		return best, false
 	}
 	defer removeWorktree(o.cfg.RepoDir, evalWT)
 
 	if out, aerr := applyPatchInDir(ctx, evalWT, patch); aerr != nil {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s patch apply failed (%s); keeping %s", workerID, truncateError(out, 200), best.worker))
-		return best
+		return best, false
 	}
 
 	if contractInstalled {
@@ -1389,7 +1540,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 		if badFile, ok := invalidContractTestFile(evalWT, installedFiles); ok {
 			rejected.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: removed all tests from %s; keeping %s", workerID, badFile, best.worker))
-			return best
+			return best, false
 		}
 	} else {
 		_, _ = gate.StripNewTestFilesFromDir(evalWT, origTestFiles)
@@ -1416,14 +1567,14 @@ func (o *Orchestrator) runTournamentSynthRound(
 	if !synthCompiles {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s broke compilation (%s); rejected to preserve %s (%d/%d)", workerID, truncateError(buildOut, 240), best.worker, best.matrix.passCount, best.matrix.totalCount))
-		return best
+		return best, false
 	}
 
 	synthAPIViolations := gate.CheckExportedAPI(origAPI, evalWT)
 	if len(synthAPIViolations) > 0 {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s violated exported API contract (%s); rejected to preserve %s", workerID, truncateError(gate.FormatAPIViolations(synthAPIViolations), 240), best.worker))
-		return best
+		return best, false
 	}
 
 	var synthMatrix testMatrix
@@ -1448,15 +1599,21 @@ func (o *Orchestrator) runTournamentSynthRound(
 		synthMatrix = testMatrix{compiles: true, testCompiles: true, testCmdOK: true, vetOK: true, passedTests: make(map[string]bool)}
 	}
 
-	if !isTournamentImproved(best.matrix, synthMatrix) {
+	improved := false
+	if spec.escalate {
+		improved = isEscalationImproved(best.matrix, synthMatrix)
+	} else {
+		improved = isTournamentImproved(best.matrix, synthMatrix)
+	}
+	if !improved {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s did not improve (%d/%d vs %s %d/%d); keeping %s", workerID, synthMatrix.passCount, synthMatrix.totalCount, best.worker, best.matrix.passCount, best.matrix.totalCount, best.worker))
-		return best
+		return best, false
 	}
 
 	cleanPatch, cerr := gate.CaptureDiff(ctx, evalWT)
 	if cerr != nil || strings.TrimSpace(cleanPatch) == "" {
-		return best
+		return best, false
 	}
 	gres := g.Submit(ctx, gate.Submission{
 		Worker:     workerID,
@@ -1468,7 +1625,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 	if !gres.Accepted {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s commit rejected (%s); keeping %s", workerID, gres.Error, best.worker))
-		return best
+		return best, false
 	}
 
 	merged.Add(1)
@@ -1481,7 +1638,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 		patch:   fullProdPatch,
 		summary: wres.Summary,
 		matrix:  synthMatrix,
-	}
+	}, true
 }
 
 func collectCrossPollinationHints(best tournamentCandidate, all []tournamentCandidate) []crossPollinationHint {
@@ -1616,6 +1773,65 @@ func buildTournamentSynthPrompt(
 		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
 	}
 	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", starterSection)
+	}
+	return sb.String()
+}
+
+func buildTournamentEscalationPrompt(
+	rootPrompt string,
+	best tournamentCandidate,
+	hints []crossPollinationHint,
+	starterSection string,
+	installedFiles []string,
+) string {
+	var sb strings.Builder
+	sb.WriteString(rootPrompt)
+	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
+
+	fmt.Fprintf(&sb, "\nFAILURE-AWARE ESCALATION REPAIR (synth-escalate): prior fast-tier builders and synthesis did not reach 100%% pass. The workspace currently holds best candidate %s (compiles=%v, passed %d/%d tests, race=%v).\n",
+		best.worker, best.matrix.compiles, best.matrix.passCount, best.matrix.totalCount, best.matrix.hasDataRace)
+	sb.WriteString("You have ONE focused escalation pass to diagnose and fix the root causes cleanly without breaking any passing tests or exported API signatures.\n")
+
+	if len(installedFiles) > 0 {
+		fmt.Fprintf(&sb, "\nActive contract test oracle files: %s\n", strings.Join(installedFiles, ", "))
+	}
+	if len(best.matrix.apiViolations) > 0 {
+		sb.WriteString("\nExported API contract violations (MUST fix first — restore exact starter signatures):\n")
+		for _, v := range best.matrix.apiViolations {
+			sb.WriteString("- " + v + "\n")
+		}
+	}
+	if len(best.matrix.failedTests) > 0 {
+		fmt.Fprintf(&sb, "\nExact failing tests to fix: %s\n", strings.Join(best.matrix.failedTests, ", "))
+	}
+	if best.matrix.hasDataRace {
+		sb.WriteString("Data race detected under `go test -race` — inspect all shared state locks and atomic accesses.\n")
+	}
+	if out := fastagent.DistillGoroutineDump(strings.TrimSpace(best.matrix.output)); out != "" {
+		fmt.Fprintf(&sb, "\nDistilled test / deadlock / race / compiler output:\n```\n%s\n```\n", truncateHeadTailError(out, maxRepairOutputBytes))
+	}
+
+	if len(hints) > 0 {
+		sb.WriteString("\nPassing sibling diff snippets (other builders that passed tests currently failing here):\n")
+		for _, h := range hints {
+			fmt.Fprintf(&sb, "\nSibling %s PASSED %s — inspect its diff (truncated to 24 KB) and graft only the verified fix:\n",
+				h.worker, strings.Join(h.solvedTests, ", "))
+			sb.WriteString("```diff\n")
+			sb.WriteString(truncateError(h.patch, maxCrossPollinationDiffBytes))
+			sb.WriteString("\n```\n")
+		}
+	}
+
+	sb.WriteString("\nEscalation rules:\n")
+	sb.WriteString("- Diagnose the exact root cause of every failing test, deadlock, race, or compile error before editing.\n")
+	sb.WriteString("- Preserve ALL currently passing tests and ALL starter exported function/type/method/field signatures (strict monotonic adoption: regressions or API drift are automatically rolled back).\n")
+	if len(installedFiles) > 0 {
+		filesLabel := strings.Join(installedFiles, ", ")
+		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
+	}
+	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until 100% of tests pass with zero races, then call done immediately.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}

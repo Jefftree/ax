@@ -18,6 +18,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -71,7 +75,8 @@ func (o *Orchestrator) runSpecAudit(
 	if ctx.Err() != nil {
 		return
 	}
-	if exceeded, _ := budget.Exceeded(); exceeded {
+	if exceeded, reason := budget.Exceeded(); exceeded {
+		postBoardFinding(ctx, b, "spec auditor (w-review) skipped: "+reason)
 		return
 	}
 	if !pb.hasSpecAuditorBudget(time.Now()) {
@@ -103,10 +108,12 @@ func (o *Orchestrator) runSpecAudit(
 
 	auditCtx, cancelAudit := withPhaseTimeout(ctx, pb.auditorTimeout(time.Now()))
 	auditPrompt := buildSpecAuditPrompt(o.cfg.Prompt, diff, contractTests)
+	auditAgent := o.agentForRole("auditor")
+	auditModel := o.modelForAuditor()
 	wres, werr := o.cfg.Backend.RunWorker(auditCtx, WorkerTask{
 		WorkerID:       "w-review",
 		Role:           "auditor",
-		Agent:          o.agentForRole("auditor"),
+		Agent:          auditAgent,
 		AllowTextOnly:  true,
 		Prompt:         auditPrompt,
 		WorkDir:        wt,
@@ -114,7 +121,7 @@ func (o *Orchestrator) runSpecAudit(
 		BasePatch:      basePatch,
 		BoardURL:       boardURL,
 		Token:          token,
-		Model:          o.modelForAuditor(),
+		Model:          auditModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.workerThinkingLevel(),
@@ -122,7 +129,7 @@ func (o *Orchestrator) runSpecAudit(
 	})
 	cancelAudit()
 	removeWorktree(o.cfg.RepoDir, wt)
-	budget.AddResult(wres)
+	budget.AddWorkerResult("w-review", CostModelHint(auditModel, auditAgent), wres)
 
 	if werr != nil {
 		postBoardFinding(ctx, b, "spec auditor (w-review) skipped: "+werr.Error())
@@ -142,20 +149,34 @@ func (o *Orchestrator) runSpecAudit(
 	if ctx.Err() != nil {
 		return
 	}
-	if exceeded, _ := budget.Exceeded(); exceeded {
+	if exceeded, reason := budget.Exceeded(); exceeded {
+		postBoardFinding(ctx, b, "integrator-audit skipped: "+reason)
 		return
 	}
 
 	preAuditSHA := g.BaseSHA()
+	preAuditTestCounts := make(map[string]int, len(contractTests))
+	for _, cf := range contractTests {
+		preAuditTestCounts[cf.Filename] = countGoTestFuncs(cf.Filename, cf.Content)
+	}
 	iwt, err := createWorktree(ctx, o.cfg.RepoDir, preAuditSHA)
 	if err != nil {
 		return
 	}
 	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatStarterFiles(iwt), contractFilenames)
-	ires, ierr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+	integAgent := o.agentForRole("integrator")
+	integModel := o.modelForIntegrator(o.cfg.ModelWorker)
+	repairCtx := ctx
+	cancelRepair := func() {}
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 30*time.Second {
+			repairCtx, cancelRepair = context.WithTimeout(ctx, rem-15*time.Second)
+		}
+	}
+	ires, ierr := o.cfg.Backend.RunWorker(repairCtx, WorkerTask{
 		WorkerID:       "integrator-audit",
 		Role:           "integrator",
-		Agent:          o.agentForRole("integrator"),
+		Agent:          integAgent,
 		Prompt:         repairPrompt,
 		WorkDir:        iwt,
 		BaseSHA:        preAuditSHA,
@@ -163,13 +184,14 @@ func (o *Orchestrator) runSpecAudit(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+		Model:          integModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
-	budget.AddResult(ires)
+	cancelRepair()
+	budget.AddWorkerResult("integrator-audit", CostModelHint(integModel, integAgent), ires)
 
 	patch := ires.Patch
 	salvaged := ierr != nil && ctx.Err() == nil && strings.TrimSpace(patch) != ""
@@ -205,24 +227,73 @@ func (o *Orchestrator) runSpecAudit(
 	if hasContractTest {
 		if badFile, ok := invalidContractTestFile(o.cfg.RepoDir, contractFilenames); ok {
 			_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-			postBoardFinding(ctx, b, "integrator-audit rolled back: removed all tests from "+badFile)
+			postBoardFinding(context.WithoutCancel(ctx), b, "integrator-audit rolled back: removed all tests from "+badFile)
 			return
+		}
+		for _, cf := range contractTests {
+			wantCount := preAuditTestCounts[cf.Filename]
+			if wantCount <= 0 {
+				continue
+			}
+			postData, rerr := os.ReadFile(filepath.Join(o.cfg.RepoDir, cf.Filename))
+			if rerr != nil || countGoTestFuncs(cf.Filename, string(postData)) < wantCount {
+				_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
+				postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("integrator-audit rolled back: reduced test coverage in %s", cf.Filename))
+				return
+			}
 		}
 	}
 	if builds, _ := g.CheckGoBuild(ctx); !builds {
 		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-		postBoardFinding(ctx, b, "integrator-audit failed go build ./...; rolled back to pre-audit passing commit")
+		postBoardFinding(context.WithoutCancel(ctx), b, "integrator-audit failed go build ./...; rolled back to pre-audit passing commit")
 		return
 	}
 
 	vres := g.VerifyWith(ctx, auditRaceVerifyCmd, "GOTOOLCHAIN=local")
-	if !vres.Accepted || strings.Contains(vres.Output, "WARNING: DATA RACE") {
+	if !vres.Accepted || hasRaceOutput(vres.Output) || (salvaged && strings.Contains(vres.Output, "[no test files]")) {
 		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-		postBoardFinding(ctx, b, "integrator-audit failed `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
+		postBoardFinding(context.WithoutCancel(ctx), b, "integrator-audit failed `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
 		return
+	}
+	if salvaged && vres.Duration < 10*time.Second && ctx.Err() == nil {
+		runSecond := true
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 2*vres.Duration+5*time.Second {
+			runSecond = false
+		}
+		if runSecond {
+			vres2 := g.VerifyWith(ctx, auditRaceVerifyCmd, "GOTOOLCHAIN=local")
+			if !vres2.Accepted || hasRaceOutput(vres2.Output) {
+				_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
+				postBoardFinding(context.WithoutCancel(ctx), b, "salvaged integrator-audit failed repeat `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
+				return
+			}
+		}
 	}
 	merged.Add(1)
 	postBoardFinding(ctx, b, fmt.Sprintf("integrator-audit resolved %d spec audit gap(s) and passed under -race -count=1", len(audit.Gaps)))
+}
+
+func hasRaceOutput(out string) bool {
+	return strings.Contains(out, "WARNING: DATA RACE") || strings.Contains(out, "DATA RACE")
+}
+
+func countGoTestFuncs(filename, src string) int {
+	if strings.TrimSpace(src) == "" {
+		return 0
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") && fn.Body != nil && len(fn.Body.List) > 0 {
+			count++
+		}
+	}
+	return count
 }
 
 func buildSpecAuditPrompt(rootPrompt, diff string, contractTests []contractTestFile) string {

@@ -20,7 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +50,7 @@ import (
 
 const (
 	defaultSwarmTimeout   = 15 * time.Minute
+	gitCloneTimeout       = 2 * time.Minute
 	defaultListPageSize   = 50
 	maxListPageSize       = 1000
 	eventSubBufferSize    = 256
@@ -54,7 +58,10 @@ const (
 	persistCleanupTimeout = 10 * time.Second
 )
 
-var validSwarmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var (
+	validSwarmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validGitRefRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@-]{0,255}$`)
+)
 
 // VerifyRunnerFactory builds an optional pluggable VerifyRunner (and cleanup
 // callback) for a single swarm execution. Returning (nil, nil, nil) uses local
@@ -244,7 +251,11 @@ func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 		Gateway:           strings.TrimSpace(req.GetGateway()),
 		WorkspaceName:     strings.TrimSpace(req.GetWorkspaceName()),
 		BudgetTokens:      req.GetBudgetTokens(),
+		BudgetUsd:         req.GetBudgetUsd(),
 		WallBudgetSeconds: req.GetWallBudgetSeconds(),
+		GitRepo:           strings.TrimSpace(req.GetGitRepo()),
+		GitRef:            strings.TrimSpace(req.GetGitRef()),
+		GitSubdir:         strings.TrimSpace(req.GetGitSubdir()),
 		CreateTime:        now,
 		UpdateTime:        now,
 	}
@@ -426,20 +437,23 @@ func (s *Service) GetSwarmDiff(ctx context.Context, req *v1alpha1.GetSwarmDiffRe
 		strategy = sw.GetMode()
 	}
 	return &v1alpha1.GetSwarmDiffResponse{
-		Diff:              rec.Diff,
-		Strategy:          strategy,
-		Merged:            sw.GetMerged(),
-		BestScore:         sw.GetBestScore(),
-		TotalTokens:       sw.GetTotalTokens(),
-		NonCachedTokens:   sw.GetNonCachedTokens(),
-		PromptTokens:      sw.GetPromptTokens(),
-		OutputTokens:      sw.GetOutputTokens(),
-		CachedTokens:      sw.GetCachedTokens(),
-		ThoughtTokens:     sw.GetThoughtTokens(),
-		CancelledSiblings: sw.GetCancelledSiblings(),
-		BestWorker:        sw.GetBestWorker(),
-		Error:             sw.GetError(),
-		State:             sw.GetState(),
+		Diff:               rec.Diff,
+		Strategy:           strategy,
+		Merged:             sw.GetMerged(),
+		BestScore:          sw.GetBestScore(),
+		TotalTokens:        sw.GetTotalTokens(),
+		NonCachedTokens:    sw.GetNonCachedTokens(),
+		PromptTokens:       sw.GetPromptTokens(),
+		OutputTokens:       sw.GetOutputTokens(),
+		CachedTokens:       sw.GetCachedTokens(),
+		ThoughtTokens:      sw.GetThoughtTokens(),
+		CancelledSiblings:  sw.GetCancelledSiblings(),
+		BestWorker:         sw.GetBestWorker(),
+		Error:              sw.GetError(),
+		State:              sw.GetState(),
+		EstimatedCostUsd:   sw.GetEstimatedCostUsd(),
+		Escalated:          sw.GetEscalated(),
+		EscalationImproved: sw.GetEscalationImproved(),
 	}, nil
 }
 
@@ -704,6 +718,9 @@ func (s *Service) executeSwarm(
 		sw.CachedTokens = max(sw.CachedTokens, res.CachedTokens)
 		sw.ThoughtTokens = max(sw.ThoughtTokens, res.ThoughtTokens)
 		sw.NonCachedTokens = max(sw.TotalTokens-sw.CachedTokens, 0)
+		sw.EstimatedCostUsd = max(sw.EstimatedCostUsd, res.EstimatedCostUSD)
+		sw.Escalated = res.Escalated
+		sw.EscalationImproved = res.EscalationImproved
 		sw.Merged = int32(res.Merged)
 		sw.Rejected = int32(res.Rejected)
 		sw.CancelledSiblings = int32(res.CancelledSiblings)
@@ -721,7 +738,10 @@ func (s *Service) executeSwarm(
 		if err := s.store.UpdateSwarm(pctx, sw, &finalDiff); err != nil {
 			slog.Warn("persisting terminal swarm state", "swarm_id", key.id, "error", err)
 		}
-		msg := fmt.Sprintf("swarm %s (strategy=%s merged=%d tokens=%d)", strings.ToLower(strings.TrimPrefix(state.String(), "SWARM_STATE_")), sw.ResolvedStrategy, sw.Merged, sw.TotalTokens)
+		msg := fmt.Sprintf("swarm %s (strategy=%s merged=%d tokens=%d cost=$%.4f)", strings.ToLower(strings.TrimPrefix(state.String(), "SWARM_STATE_")), sw.ResolvedStrategy, sw.Merged, sw.TotalTokens, sw.EstimatedCostUsd)
+		if sw.Escalated {
+			msg += fmt.Sprintf(" [escalated improved=%v]", sw.EscalationImproved)
+		}
 		if errMsg != "" {
 			msg += ": " + errMsg
 		}
@@ -771,26 +791,59 @@ func (s *Service) executeSwarm(
 	defer func() { _ = os.RemoveAll(repoDir) }()
 
 	files := req.GetFiles()
-	if len(files) == 0 && req.GetWorkspaceName() != "" && s.opts.InProc != nil && s.opts.InProc.AXClient != nil {
-		if ws, werr := s.opts.InProc.AXClient.GetWorkspace(execCtx, &v1alpha1.GetWorkspaceRequest{
-			Atespace: key.atespace,
-			Name:     req.GetWorkspaceName(),
-		}); werr == nil && ws.GetSpec().GetSetup() != nil {
-			files = ws.GetSpec().GetSetup().GetFiles()
-		}
-	}
-	if err := materializeFiles(repoDir, files); err != nil {
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("materialize files: %v", err))
-		return
-	}
-	origSHA, err := initGitBaseline(execCtx, repoDir)
-	if err != nil {
-		if run.cancelled.Load() {
-			persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+	gitRepo := strings.TrimSpace(req.GetGitRepo())
+	gitRef := strings.TrimSpace(req.GetGitRef())
+	gitSubdir := strings.TrimSpace(req.GetGitSubdir())
+	var origSHA string
+	if len(files) == 0 && strings.TrimSpace(req.GetWorkspaceName()) == "" && gitRepo != "" {
+		cloneCtx, cloneCancel := context.WithTimeout(execCtx, gitCloneTimeout)
+		var cerr error
+		origSHA, cerr = cloneGitRepoInto(cloneCtx, repoDir, gitRepo, gitRef, gitSubdir)
+		cloneCancel()
+		if cerr != nil {
+			if run.cancelled.Load() {
+				persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+				return
+			}
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("clone git repo: %v", cerr))
 			return
 		}
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init staging repo: %v", err))
-		return
+		cloneDesc := gitRepo
+		if gitRef != "" {
+			cloneDesc += "@" + gitRef
+		}
+		if gitSubdir != "" {
+			cloneDesc += " (subdir=" + gitSubdir + ")"
+		}
+		_, _ = s.publishEvent(execCtx, key.atespace, key.id, &v1alpha1.SwarmEvent{
+			Kind:     "phase",
+			WorkerId: "orchestrator",
+			Message:  fmt.Sprintf("cloned %s (base=%s)", cloneDesc, shortSHA(origSHA)),
+			State:    v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+		})
+	} else {
+		if len(files) == 0 && req.GetWorkspaceName() != "" && s.opts.InProc != nil && s.opts.InProc.AXClient != nil {
+			if ws, werr := s.opts.InProc.AXClient.GetWorkspace(execCtx, &v1alpha1.GetWorkspaceRequest{
+				Atespace: key.atespace,
+				Name:     req.GetWorkspaceName(),
+			}); werr == nil && ws.GetSpec().GetSetup() != nil {
+				files = ws.GetSpec().GetSetup().GetFiles()
+			}
+		}
+		if err := materializeFiles(repoDir, files); err != nil {
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("materialize files: %v", err))
+			return
+		}
+		var err error
+		origSHA, err = initGitBaseline(execCtx, repoDir)
+		if err != nil {
+			if run.cancelled.Load() {
+				persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+				return
+			}
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init staging repo: %v", err))
+			return
+		}
 	}
 
 	// Build worker backend and optional sandbox verify runner.
@@ -828,12 +881,13 @@ func (s *Service) executeSwarm(
 		}
 	}
 
-	// Track live token usage and enforce central hard token budget.
+	// Track live token usage, USD cost, and enforce central budget caps.
 	tracker := &liveTokenTracker{
 		service:      s,
 		key:          key,
 		swarm:        proto.Clone(sw).(*v1alpha1.Swarm),
 		budgetTokens: req.GetBudgetTokens(),
+		budgetUSD:    req.GetBudgetUsd(),
 		cancelBudget: func(reason string) {
 			if budgetHit.CompareAndSwap(false, true) {
 				budgetMsg.Store(reason)
@@ -968,6 +1022,7 @@ func (s *Service) executeSwarm(
 		VerifyTimeout:       2 * time.Minute,
 		VerifyRunner:        verifyRunner,
 		MaxTokens:           req.GetBudgetTokens(),
+		MaxCostUSD:          req.GetBudgetUsd(),
 		MaxWallClock:        maxWall,
 		WallBudget:          wallBudget,
 		StragglerGrace:      stragglerGrace,
@@ -981,11 +1036,13 @@ func (s *Service) executeSwarm(
 		AgentCoordinator:    coordAgent,
 		AgentWorker:         workerAgent,
 		AgentIntegrator:     integAgent,
+		EscalationAgent:     strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())),
 		BuilderAgents:       builderAgents,
 		ModelCoordinator:    coordModel,
 		ModelWorker:         workerModel,
 		ModelIntegrator:     integratorModel,
 		ModelAuditor:        auditorModel,
+		EscalationModel:     strings.TrimSpace(req.GetEscalationModel()),
 		BuilderModels:       builderModels,
 		Temperature:         tempPtr,
 		ThinkingBudget:      tbPtr,
@@ -1015,15 +1072,18 @@ func (s *Service) executeSwarm(
 	}
 	diffCancel()
 
-	// Merge tracked token counts with orchestrator result in case a cancelled
-	// turn bypassed budget.AddResult.
-	tTotal, tPrompt, tOut, tCached, tThought := tracker.snapshot()
+	// Merge tracked token counts and USD cost with orchestrator result in case
+	// a cancelled turn bypassed budget.AddWorkerResult.
+	tTotal, tPrompt, tOut, tCached, tThought, tCost := tracker.snapshot()
 	if tTotal > res.TokensUsed {
 		res.TokensUsed = tTotal
 		res.PromptTokens = tPrompt
 		res.OutputTokens = tOut
 		res.CachedTokens = tCached
 		res.ThoughtTokens = tThought
+	}
+	if tCost > res.EstimatedCostUSD {
+		res.EstimatedCostUSD = tCost
 	}
 
 	switch {
@@ -1155,14 +1215,17 @@ type liveTokenTracker struct {
 	key          swarmKey
 	swarm        *v1alpha1.Swarm
 	budgetTokens int64
+	budgetUSD    float64
 	cancelBudget func(reason string)
 
-	mu            sync.Mutex
-	totalTokens   int64
-	promptTokens  int64
-	outputTokens  int64
-	cachedTokens  int64
-	thoughtTokens int64
+	mu               sync.Mutex
+	totalTokens      int64
+	promptTokens     int64
+	outputTokens     int64
+	cachedTokens     int64
+	thoughtTokens    int64
+	estimatedCostUSD float64
+	usdEventSent     bool
 }
 
 func (t *liveTokenTracker) currentTotal() int64 {
@@ -1171,22 +1234,26 @@ func (t *liveTokenTracker) currentTotal() int64 {
 	return t.totalTokens
 }
 
-func (t *liveTokenTracker) snapshot() (total, prompt, output, cached, thought int64) {
+func (t *liveTokenTracker) snapshot() (total, prompt, output, cached, thought int64, costUSD float64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.totalTokens, t.promptTokens, t.outputTokens, t.cachedTokens, t.thoughtTokens
+	return t.totalTokens, t.promptTokens, t.outputTokens, t.cachedTokens, t.thoughtTokens, t.estimatedCostUSD
 }
 
-func (t *liveTokenTracker) exceeded() (bool, string) {
+func (t *liveTokenTracker) exceeded() (tokenOver bool, usdOver bool, reason string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.budgetTokens > 0 && t.totalTokens >= t.budgetTokens {
-		return true, fmt.Sprintf("token budget exceeded (%d/%d)", t.totalTokens, t.budgetTokens)
+		return true, false, fmt.Sprintf("token budget exceeded (%d/%d)", t.totalTokens, t.budgetTokens)
 	}
-	return false, ""
+	if t.budgetUSD > 0 && t.estimatedCostUSD >= t.budgetUSD {
+		return false, true, fmt.Sprintf("USD budget exceeded ($%.4f/$%.4f)", t.estimatedCostUSD, t.budgetUSD)
+	}
+	return false, false, ""
 }
 
-func (t *liveTokenTracker) record(wres orchestrator.WorkerResult) (int64, bool, string) {
+func (t *liveTokenTracker) record(model, agent string, wres orchestrator.WorkerResult) (total int64, turnCost float64, tokenOver bool, emitUSDEvent bool, reason string) {
+	turnCost = orchestrator.EstimateWorkerResultCostUSD(orchestrator.CostModelHint(model, agent), wres)
 	t.mu.Lock()
 	if wres.Tokens > 0 {
 		t.totalTokens += wres.Tokens
@@ -1203,15 +1270,22 @@ func (t *liveTokenTracker) record(wres orchestrator.WorkerResult) (int64, bool, 
 	if wres.ThoughtTokens > 0 {
 		t.thoughtTokens += wres.ThoughtTokens
 	}
-	total := t.totalTokens
+	if turnCost > 0 {
+		t.estimatedCostUSD += turnCost
+	}
+	total = t.totalTokens
 	prompt := t.promptTokens
 	output := t.outputTokens
 	cached := t.cachedTokens
 	thought := t.thoughtTokens
-	over := t.budgetTokens > 0 && total >= t.budgetTokens
-	reason := ""
-	if over {
+	cost := t.estimatedCostUSD
+	if t.budgetTokens > 0 && total >= t.budgetTokens {
+		tokenOver = true
 		reason = fmt.Sprintf("token budget exceeded (%d/%d)", total, t.budgetTokens)
+	} else if t.budgetUSD > 0 && cost >= t.budgetUSD && !t.usdEventSent {
+		t.usdEventSent = true
+		emitUSDEvent = true
+		reason = fmt.Sprintf("USD budget exceeded ($%.4f/$%.4f)", cost, t.budgetUSD)
 	}
 	t.swarm.TotalTokens = total
 	t.swarm.PromptTokens = prompt
@@ -1219,13 +1293,14 @@ func (t *liveTokenTracker) record(wres orchestrator.WorkerResult) (int64, bool, 
 	t.swarm.CachedTokens = cached
 	t.swarm.ThoughtTokens = thought
 	t.swarm.NonCachedTokens = max(total-cached, 0)
+	t.swarm.EstimatedCostUsd = cost
 	snap := proto.Clone(t.swarm).(*v1alpha1.Swarm)
 	t.mu.Unlock()
 
 	uctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	_ = t.service.store.UpdateSwarm(uctx, snap, nil)
 	cancel()
-	return total, over, reason
+	return total, turnCost, tokenOver, emitUSDEvent, reason
 }
 
 type trackingWorkerBackend struct {
@@ -1234,8 +1309,10 @@ type trackingWorkerBackend struct {
 }
 
 func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-	if over, reason := b.tracker.exceeded(); over {
-		b.tracker.cancelBudget(reason)
+	if tokenOver, usdOver, reason := b.tracker.exceeded(); tokenOver || usdOver {
+		if tokenOver {
+			b.tracker.cancelBudget(reason)
+		}
 		return orchestrator.WorkerResult{Error: reason}, errors.New(reason)
 	}
 
@@ -1257,14 +1334,18 @@ func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator
 	})
 
 	wres, err := b.inner.RunWorker(ctx, task)
-	total, over, reason := b.tracker.record(wres)
+	total, turnCost, tokenOver, emitUSDEvent, reason := b.tracker.record(task.Model, task.Agent, wres)
 
-	msg := fmt.Sprintf("finished (role=%s tokens=%d)", task.Role, wres.Tokens)
+	costTag := ""
+	if turnCost > 0 {
+		costTag = fmt.Sprintf(" cost=$%.4f", turnCost)
+	}
+	msg := fmt.Sprintf("finished (role=%s tokens=%d%s)", task.Role, wres.Tokens, costTag)
 	if err != nil {
 		if wres.Partial && strings.TrimSpace(wres.Patch) != "" {
-			msg = fmt.Sprintf("partial (role=%s tokens=%d salvaged=true patch_bytes=%d): %v", task.Role, wres.Tokens, len(wres.Patch), err)
+			msg = fmt.Sprintf("partial (role=%s tokens=%d%s salvaged=true patch_bytes=%d): %v", task.Role, wres.Tokens, costTag, len(wres.Patch), err)
 		} else {
-			msg = fmt.Sprintf("failed (role=%s tokens=%d): %v", task.Role, wres.Tokens, err)
+			msg = fmt.Sprintf("failed (role=%s tokens=%d%s): %v", task.Role, wres.Tokens, costTag, err)
 		}
 	} else if s := strings.TrimSpace(wres.Summary); s != "" {
 		if len(s) > 200 {
@@ -1279,7 +1360,7 @@ func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator
 		State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
 		TokensUsed: total,
 	})
-	if over {
+	if tokenOver || emitUSDEvent {
 		_, _ = b.tracker.service.publishEvent(evCtx, b.tracker.key.atespace, b.tracker.key.id, &v1alpha1.SwarmEvent{
 			Kind:       "budget",
 			WorkerId:   "orchestrator",
@@ -1287,7 +1368,9 @@ func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator
 			State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
 			TokensUsed: total,
 		})
-		b.tracker.cancelBudget(reason)
+		if tokenOver {
+			b.tracker.cancelBudget(reason)
+		}
 	}
 	return wres, err
 }
@@ -1362,6 +1445,7 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 		"agent_coordinator": req.GetAgentCoordinator(),
 		"agent_worker":      req.GetAgentWorker(),
 		"agent_integrator":  req.GetAgentIntegrator(),
+		"escalation_agent":  req.GetEscalationAgent(),
 	} {
 		v := strings.ToLower(strings.TrimSpace(val))
 		if v == "" {
@@ -1390,6 +1474,9 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 	if req.GetBudgetTokens() < 0 {
 		return errors.New("budget_tokens must be non-negative")
 	}
+	if bUSD := req.GetBudgetUsd(); math.IsNaN(bUSD) || math.IsInf(bUSD, 0) || bUSD < 0 {
+		return errors.New("budget_usd must be a finite non-negative number")
+	}
 	if req.GetWallBudgetSeconds() < 0 {
 		return errors.New("wall_budget_seconds must be non-negative")
 	}
@@ -1405,12 +1492,244 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 	if req.MaxRetries != nil && req.GetMaxRetries() < 0 {
 		return errors.New("max_retries must be non-negative")
 	}
+	gitRepo := strings.TrimSpace(req.GetGitRepo())
+	gitRef := strings.TrimSpace(req.GetGitRef())
+	gitSubdir := strings.TrimSpace(req.GetGitSubdir())
+	if gitRepo != "" {
+		if err := validateGitRepoURL(gitRepo); err != nil {
+			return fmt.Errorf("invalid git_repo: %w", err)
+		}
+	}
+	if gitRef != "" {
+		if gitRepo == "" {
+			return errors.New("git_ref requires git_repo")
+		}
+		if err := validateGitRef(gitRef); err != nil {
+			return fmt.Errorf("invalid git_ref: %w", err)
+		}
+	}
+	if gitSubdir != "" {
+		if gitRepo == "" {
+			return errors.New("git_subdir requires git_repo")
+		}
+		if containsShellMetachars(gitSubdir) {
+			return errors.New("invalid git_subdir: contains disallowed characters")
+		}
+		if _, err := cleanRelativeFilePath(gitSubdir); err != nil {
+			return fmt.Errorf("invalid git_subdir %q: %w", gitSubdir, err)
+		}
+	}
 	for _, f := range req.GetFiles() {
 		if _, err := cleanRelativeFilePath(f.GetPath()); err != nil {
 			return fmt.Errorf("invalid file path %q: %w", f.GetPath(), err)
 		}
 	}
 	return nil
+}
+
+const shellMetachars = ";|&`$()<>\\'\"*?!\n\r\t\x00"
+
+func containsShellMetachars(s string) bool {
+	return strings.ContainsAny(s, shellMetachars)
+}
+
+func validateGitRepoURL(raw string) error {
+	if raw == "" {
+		return errors.New("url is empty")
+	}
+	if strings.HasPrefix(raw, "-") {
+		return errors.New("url must not start with '-'")
+	}
+	if strings.ContainsAny(raw, " \t\n\r") || containsShellMetachars(raw) {
+		return errors.New("url contains whitespace or shell metacharacters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if strings.TrimSpace(u.Host) == "" {
+			return errors.New("https url requires a host")
+		}
+	case "file":
+		if strings.TrimSpace(u.Path) == "" {
+			return errors.New("file url requires a path")
+		}
+		if strings.Contains(u.Path, "..") {
+			return errors.New("file url must not contain '..'")
+		}
+	default:
+		return fmt.Errorf("unsupported scheme %q (want https:// or file://)", u.Scheme)
+	}
+	return nil
+}
+
+func validateGitRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	if strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".lock") {
+		return fmt.Errorf("disallowed ref format %q", ref)
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.Contains(ref, "//") {
+		return fmt.Errorf("disallowed ref sequence in %q", ref)
+	}
+	if containsShellMetachars(ref) || !validGitRefRe.MatchString(ref) {
+		return fmt.Errorf("ref %q contains disallowed characters", ref)
+	}
+	return nil
+}
+
+func cloneGitRepoInto(ctx context.Context, repoDir, gitRepo, gitRef, gitSubdir string) (string, error) {
+	cloneDir := repoDir
+	if gitSubdir != "" {
+		cloneDir = repoDir + ".clone"
+		if err := os.RemoveAll(cloneDir); err != nil {
+			return "", fmt.Errorf("reset clone dir: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(cloneDir) }()
+	} else {
+		if err := os.RemoveAll(cloneDir); err != nil {
+			return "", fmt.Errorf("reset repo dir: %w", err)
+		}
+	}
+
+	safeGitArgs := []string{"-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null"}
+	runGit := func(dir string, args ...string) (string, error) {
+		fullArgs := append(append([]string(nil), safeGitArgs...), args...)
+		cmd := exec.CommandContext(ctx, "git", fullArgs...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=true")
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	if gitRef == "" {
+		if out, err := runGit("", "clone", "--depth", "1", "--", gitRepo, cloneDir); err != nil {
+			return "", fmt.Errorf("git clone %s: %v (%s)", gitRepo, err, out)
+		}
+	} else {
+		// Fast path: shallow clone directly at branch or tag.
+		if _, err := runGit("", "clone", "--depth", "1", "--branch", gitRef, "--", gitRepo, cloneDir); err != nil {
+			// Fallback for commit SHAs or non-branch refs: clone default branch,
+			// then fetch and checkout the requested ref.
+			_ = os.RemoveAll(cloneDir)
+			if out, cerr := runGit("", "clone", "--depth", "1", "--", gitRepo, cloneDir); cerr != nil {
+				return "", fmt.Errorf("git clone %s: %v (%s)", gitRepo, cerr, out)
+			}
+			checkedOut := false
+			if _, ferr := runGit(cloneDir, "fetch", "--depth", "1", "origin", "--", gitRef); ferr == nil {
+				if _, coErr := runGit(cloneDir, "checkout", "-B", "ax-swarm-base", "FETCH_HEAD"); coErr == nil {
+					checkedOut = true
+				}
+			}
+			if !checkedOut {
+				if _, coErr := runGit(cloneDir, "checkout", "-B", "ax-swarm-base", gitRef); coErr == nil {
+					checkedOut = true
+				}
+			}
+			if !checkedOut {
+				_, _ = runGit(cloneDir, "fetch", "--unshallow")
+				_, _ = runGit(cloneDir, "fetch", "origin")
+				if out, coErr := runGit(cloneDir, "checkout", "-B", "ax-swarm-base", gitRef); coErr != nil {
+					return "", fmt.Errorf("git checkout ref %q: %v (%s)", gitRef, coErr, out)
+				}
+			}
+		}
+	}
+
+	if gitSubdir != "" {
+		cleanSub, err := cleanRelativeFilePath(gitSubdir)
+		if err != nil {
+			return "", fmt.Errorf("invalid git_subdir: %w", err)
+		}
+		srcDir := filepath.Join(cloneDir, cleanSub)
+		info, err := os.Stat(srcDir)
+		if err != nil || !info.IsDir() {
+			return "", fmt.Errorf("git_subdir %q not found in cloned repo", gitSubdir)
+		}
+		realClone, err := filepath.EvalSymlinks(cloneDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve clone dir: %w", err)
+		}
+		realSrc, err := filepath.EvalSymlinks(srcDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve git_subdir: %w", err)
+		}
+		if realSrc != realClone && !strings.HasPrefix(realSrc, realClone+string(filepath.Separator)) {
+			return "", fmt.Errorf("git_subdir %q escapes repository root via symlink", gitSubdir)
+		}
+		if err := copySubdirTree(realSrc, repoDir); err != nil {
+			return "", fmt.Errorf("extract git_subdir %q: %w", gitSubdir, err)
+		}
+		return initGitBaseline(ctx, repoDir)
+	}
+
+	// Ensure HEAD is on a local branch with author identity configured for gate commits.
+	if out, err := runGit(repoDir, "checkout", "-B", "ax-swarm-base"); err != nil {
+		return "", fmt.Errorf("git checkout base branch: %v (%s)", err, out)
+	}
+	if out, err := runGit(repoDir, "config", "user.name", "ax-swarm"); err != nil {
+		return "", fmt.Errorf("git config user.name: %v (%s)", err, out)
+	}
+	if out, err := runGit(repoDir, "config", "user.email", "ax-swarm@local"); err != nil {
+		return "", fmt.Errorf("git config user.email: %v (%s)", err, out)
+	}
+	sha, err := runGit(repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD: %v (%s)", err, sha)
+	}
+	return sha, nil
+}
+
+func copySubdirTree(srcRoot, dstRoot string) error {
+	return filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if p == srcRoot {
+			return nil
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstRoot, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, info.Mode().Perm())
+	})
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
 }
 
 func cleanRelativeFilePath(p string) (string, error) {

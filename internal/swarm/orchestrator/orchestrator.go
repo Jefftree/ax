@@ -60,8 +60,10 @@ const (
 	DefaultTournamentBuilderMaxTurns = 32
 	DefaultCoordinatorMaxTurns       = 3
 	DefaultIntegratorMaxTurns        = 30
+	DefaultEscalationMaxTurns        = 20
 	DefaultSingleMaxTurns            = 30
 	DefaultStragglerGrace            = 30 * time.Second
+	minEscalationRemaining           = 75 * time.Second
 )
 
 // InPlaceEditRule instructs workers to modify existing root files rather than
@@ -419,6 +421,7 @@ type Config struct {
 	VerifyTimeout       time.Duration
 	VerifyRunner        gate.VerifyRunner
 	MaxTokens           int64
+	MaxCostUSD          float64
 	MaxWallClock        time.Duration
 	WallBudget          time.Duration
 	StragglerGrace      time.Duration
@@ -437,11 +440,13 @@ type Config struct {
 	AgentCoordinator    string
 	AgentWorker         string
 	AgentIntegrator     string
+	EscalationAgent     string
 	BuilderAgents       []string
 	ModelCoordinator    string
 	ModelWorker         string
 	ModelIntegrator     string
 	ModelAuditor        string
+	EscalationModel     string
 	BuilderModels       []string
 	Temperature         *float64
 	ThinkingBudget      *int
@@ -461,23 +466,27 @@ type Config struct {
 
 // RunResult summarizes a completed swarm run.
 type RunResult struct {
-	Strategy          Strategy      `json:"strategy"`
-	Success           bool          `json:"success"`
-	BaseSHA           string        `json:"base_sha,omitempty"`
-	BestWorker        string        `json:"best_worker,omitempty"`
-	BestScore         float64       `json:"best_score,omitempty"`
-	TokensUsed        int64         `json:"tokens_used"`
-	PromptTokens      int64         `json:"prompt_tokens,omitempty"`
-	OutputTokens      int64         `json:"output_tokens,omitempty"`
-	CachedTokens      int64         `json:"cached_tokens,omitempty"`
-	ThoughtTokens     int64         `json:"thought_tokens,omitempty"`
-	Merged            int           `json:"merged"`
-	Rejected          int           `json:"rejected"`
-	CancelledSiblings int           `json:"cancelled_siblings"`
-	StalledWorkers    []string      `json:"stalled_workers,omitempty"`
-	Duration          time.Duration `json:"duration"`
-	BoardPersisted    bool          `json:"-"`
-	Error             string        `json:"error,omitempty"`
+	Strategy           Strategy           `json:"strategy"`
+	Success            bool               `json:"success"`
+	BaseSHA            string             `json:"base_sha,omitempty"`
+	BestWorker         string             `json:"best_worker,omitempty"`
+	BestScore          float64            `json:"best_score,omitempty"`
+	TokensUsed         int64              `json:"tokens_used"`
+	PromptTokens       int64              `json:"prompt_tokens,omitempty"`
+	OutputTokens       int64              `json:"output_tokens,omitempty"`
+	CachedTokens       int64              `json:"cached_tokens,omitempty"`
+	ThoughtTokens      int64              `json:"thought_tokens,omitempty"`
+	EstimatedCostUSD   float64            `json:"estimated_cost_usd,omitempty"`
+	WorkerCosts        map[string]float64 `json:"worker_costs,omitempty"`
+	Escalated          bool               `json:"escalated,omitempty"`
+	EscalationImproved bool               `json:"escalation_improved,omitempty"`
+	Merged             int                `json:"merged"`
+	Rejected           int                `json:"rejected"`
+	CancelledSiblings  int                `json:"cancelled_siblings"`
+	StalledWorkers     []string           `json:"stalled_workers,omitempty"`
+	Duration           time.Duration      `json:"duration"`
+	BoardPersisted     bool               `json:"-"`
+	Error              string             `json:"error,omitempty"`
 }
 
 // Orchestrator runs a swarm against a single git repository.
@@ -562,6 +571,55 @@ func (o *Orchestrator) modelForAuditor() string {
 		return m
 	}
 	return strings.TrimSpace(o.cfg.ModelCoordinator)
+}
+
+func (o *Orchestrator) hasEscalation() bool {
+	return strings.TrimSpace(o.cfg.EscalationModel) != "" || strings.TrimSpace(o.cfg.EscalationAgent) != ""
+}
+
+// ParseEscalationTarget resolves optional escalation agent/model overrides
+// (including "<agent>/<model>" shorthand such as "agy/gemini-3.1-pro-low")
+// against the integrator fallback. When escalation switches to a different
+// harness without an explicit model, model is left empty so the new harness
+// uses its native default instead of a foreign model identifier.
+func ParseEscalationTarget(rawAgent, rawModel, fallbackAgent, fallbackModel string) (agent, model string) {
+	agent = strings.ToLower(strings.TrimSpace(rawAgent))
+	model = strings.TrimSpace(rawModel)
+	if prefix, rest, ok := strings.Cut(model, "/"); ok {
+		switch p := strings.ToLower(strings.TrimSpace(prefix)); p {
+		case "fast", "agy", "claude", "codex":
+			if agent == "" {
+				agent = p
+			}
+			model = strings.TrimSpace(rest)
+		}
+	}
+	normFallbackAgent := strings.ToLower(strings.TrimSpace(fallbackAgent))
+	if agent == "" {
+		agent = normFallbackAgent
+	}
+	if model == "" && (agent == normFallbackAgent || normFallbackAgent == "") {
+		model = strings.TrimSpace(fallbackModel)
+	}
+	return agent, model
+}
+
+func (o *Orchestrator) escalationTarget(fallbackModel string) (agent, model string) {
+	return ParseEscalationTarget(o.cfg.EscalationAgent, o.cfg.EscalationModel, o.agentForRole("integrator"), fallbackModel)
+}
+
+func (o *Orchestrator) maxTurnsForEscalation() int {
+	if o.cfg.MaxTurns > 0 && o.cfg.MaxTurns < DefaultEscalationMaxTurns {
+		return o.cfg.MaxTurns
+	}
+	return DefaultEscalationMaxTurns
+}
+
+func (o *Orchestrator) hasEscalationWallBudget(pb phaseBudget) bool {
+	if !pb.enabled {
+		return true
+	}
+	return pb.remaining(time.Now()) >= minEscalationRemaining
 }
 
 func (o *Orchestrator) workerThinkingLevel() string {
@@ -754,7 +812,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		return res
 	}
 
-	budget := NewBudgetTracker(o.cfg.MaxTokens, o.cfg.MaxWallClock)
+	budget := NewBudgetTrackerWithCost(o.cfg.MaxTokens, o.cfg.MaxWallClock, o.cfg.MaxCostUSD)
 	stall := NewStallDetector(o.cfg.StallTimeout, o.cfg.StallMaxRepeats)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -800,6 +858,10 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	res.BaseSHA = g.BaseSHA()
 	res.TokensUsed = budget.TokensUsed()
 	res.PromptTokens, res.OutputTokens, res.CachedTokens, res.ThoughtTokens = budget.Breakdown()
+	res.EstimatedCostUSD = budget.EstimatedCostUSD()
+	if wc := budget.WorkerCosts(); len(wc) > 0 {
+		res.WorkerCosts = wc
+	}
 	res.StalledWorkers = stall.StalledWorkers()
 	res.Duration = time.Since(start)
 	return res
@@ -1000,7 +1062,7 @@ func (o *Orchestrator) runCollab(
 						MaxTurns:       o.maxTurnsForRole(workerRole),
 					}
 					wres, err := o.cfg.Backend.RunWorker(waveCtx, task)
-					budget.AddResult(wres)
+					budget.AddWorkerResult(task.WorkerID, CostModelHint(task.Model, task.Agent), wres)
 					if err != nil {
 						feedback = err.Error()
 						recordErr(spec.WorkerID, feedback)
@@ -1113,7 +1175,7 @@ func (o *Orchestrator) runCollab(
 				postBoardFinding(ctx, b, msg)
 			}
 			if len(twOut.files) > 0 {
-				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.files, allIncomplete, &merged)
+				contractPassed, fallbackErr := o.runContractTestBarrier(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, twOut.files, allIncomplete, &merged, res)
 				if fallbackErr != "" {
 					waveVerifyErr = fallbackErr
 				} else if contractPassed && lastWaveNeedsVerify && len(o.cfg.VerifyCmd) > 0 && !isPlainGoTestVerify(o.cfg.VerifyCmd) && ctx.Err() == nil {
@@ -1334,7 +1396,7 @@ func (o *Orchestrator) runSpeculative(
 				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
 				MaxTurns:       specMaxTurns,
 			})
-			budget.AddResult(wres)
+			budget.AddWorkerResult(id, CostModelHint(modelName, agentName), wres)
 			salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
 			if err != nil && !salvaged {
 				if specCtx.Err() != nil && ctx.Err() == nil {
@@ -1548,23 +1610,25 @@ func (o *Orchestrator) runSpeculative(
 			break
 		}
 		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt, testFreeDebug, equivTestContent)
+		synthAgent := o.agentForRole("integrator")
+		synthModel := o.modelForIntegrator(o.cfg.ModelWorker)
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       synthID,
 			Role:           "speculative",
-			Agent:          o.agentForRole("integrator"),
+			Agent:          synthAgent,
 			Prompt:         synthPrompt,
 			WorkDir:        wt,
 			BaseSHA:        origSHA,
 			BoardURL:       boardURL,
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
-			Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+			Model:          synthModel,
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 			MaxTurns:       o.maxTurnsForRole("speculative"),
 		})
-		budget.AddResult(wres)
+		budget.AddWorkerResult(synthID, CostModelHint(synthModel, synthAgent), wres)
 		var patch string
 		salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
 		if salvaged {
@@ -2205,10 +2269,12 @@ func (o *Orchestrator) runWaveIntegrator(
 	}
 	prompt := pb.String()
 
+	integAgent := o.agentForRole("integrator")
+	integModel := o.modelForIntegrator(o.cfg.ModelWorker)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       workerID,
 		Role:           "integrator",
-		Agent:          o.agentForRole("integrator"),
+		Agent:          integAgent,
 		Prompt:         prompt,
 		WorkDir:        wt,
 		BaseSHA:        baseSHA,
@@ -2216,13 +2282,13 @@ func (o *Orchestrator) runWaveIntegrator(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+		Model:          integModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
-	budget.AddResult(wres)
+	budget.AddWorkerResult(workerID, CostModelHint(integModel, integAgent), wres)
 	if err != nil {
 		return false
 	}

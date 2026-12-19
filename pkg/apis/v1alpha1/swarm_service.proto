@@ -105,6 +105,20 @@ message Swarm {
   google.protobuf.Timestamp start_time = 26;
   google.protobuf.Timestamp finish_time = 27;
   google.protobuf.Timestamp update_time = 28;
+  // Hard cumulative USD cost budget (0 means unlimited).
+  double budget_usd = 29;
+  // Cumulative estimated USD cost across all worker turns.
+  double estimated_cost_usd = 30;
+  // Whether failure-aware escalation (synth-escalate) fired during the run.
+  bool escalated = 31;
+  // Whether synth-escalate improved over the prior best candidate and was adopted.
+  bool escalation_improved = 32;
+  // Optional git repository URL cloned by ax-server when files/workspace are omitted.
+  string git_repo = 33;
+  // Optional git branch, tag, or commit ref checked out for git_repo.
+  string git_ref = 34;
+  // Optional repository subdirectory targeted inside git_repo.
+  string git_subdir = 35;
 }
 
 // SwarmEvent is a single ordered progress or lifecycle event for a swarm.
@@ -211,6 +225,22 @@ message CreateSwarmRequest {
   // (w-test-chaos) test writers instead of a single generic w-test
   // (default true in tournament mode when unset; false in collab unless set).
   optional bool with_dual_test_oracle = 42;
+  // Optional heavyweight model override for failure-aware synth-escalate pass
+  // (also accepts "<agent>/<model>" shorthand such as "agy/gemini-3.1-pro-low").
+  string escalation_model = 43;
+  // Optional agent harness override for failure-aware synth-escalate pass
+  // (fast, agy, claude, or codex; defaults to agent_integrator/agent).
+  string escalation_agent = 44;
+  // Hard cumulative USD cost cap (0 = unlimited). Stops extra rounds and skips
+  // optional phases (w-review, synth-r3, synth-escalate) once reached.
+  double budget_usd = 45;
+  // Optional git repository URL (https:// or file://) cloned shallowly into
+  // the swarm's staging directory when files and workspace_name are omitted.
+  string git_repo = 46;
+  // Optional git branch, tag, or commit ref to checkout when git_repo is set.
+  string git_ref = 47;
+  // Optional relative subdirectory within git_repo to use as the swarm root.
+  string git_subdir = 48;
 }
 
 message GetSwarmRequest {
@@ -262,6 +292,9 @@ message GetSwarmDiffResponse {
   string best_worker = 12;
   string error = 13;
   SwarmState state = 14;
+  double estimated_cost_usd = 15;
+  bool escalated = 16;
+  bool escalation_improved = 17;
 }
 
 message StreamSwarmEventsRequest {

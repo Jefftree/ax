@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -47,13 +48,13 @@ const swarmUsage = `Usage:
 Manage and run server-side multi-agent swarms on ax-server.
 
 Subcommands:
-  run [flags]             Submit a swarm from a directory, stream events, apply diff, and emit JSON summary
+  run [flags]             Submit a swarm from a directory or --repo, stream events, apply/output diff, and emit JSON summary
   get <id>                Show detailed status and metrics for a swarm
   list [--state <state>]  List swarms in the active atespace
   watch <id>              Stream real-time events for a swarm until completion
   diff <id>               Fetch (or --apply <dir>) the verified unified diff for a swarm
   board <id>              Inspect a swarm's coordination board entries and active file claims
-  metrics [<id>]          Show token, cache, and outcome metrics for a swarm or the atespace
+  metrics [<id>]          Show token, cache, USD cost, and outcome metrics for a swarm or the atespace
   cancel <id>             Cancel a pending or running swarm`
 
 const swarmMaxMsgBytes = 32 * 1024 * 1024
@@ -128,19 +129,22 @@ func executeSwarmSubcommand(ctx context.Context, sc v1alpha1.SwarmServiceClient,
 }
 
 type swarmRunJSON struct {
-	SwarmID           string  `json:"swarm_id,omitempty"`
-	Tokens            int64   `json:"tokens"`
-	PromptTokens      int64   `json:"prompt_tokens,omitempty"`
-	OutputTokens      int64   `json:"output_tokens,omitempty"`
-	CachedTokens      int64   `json:"cached_tokens,omitempty"`
-	ThoughtTokens     int64   `json:"thought_tokens,omitempty"`
-	NonCachedTokens   int64   `json:"non_cached_tokens,omitempty"`
-	Error             string  `json:"error,omitempty"`
-	Strategy          string  `json:"strategy"`
-	Merged            int     `json:"merged"`
-	CancelledSiblings int     `json:"cancelled_siblings"`
-	BestScore         float64 `json:"best_score,omitempty"`
-	State             string  `json:"state,omitempty"`
+	SwarmID            string  `json:"swarm_id,omitempty"`
+	Tokens             int64   `json:"tokens"`
+	PromptTokens       int64   `json:"prompt_tokens,omitempty"`
+	OutputTokens       int64   `json:"output_tokens,omitempty"`
+	CachedTokens       int64   `json:"cached_tokens,omitempty"`
+	ThoughtTokens      int64   `json:"thought_tokens,omitempty"`
+	NonCachedTokens    int64   `json:"non_cached_tokens,omitempty"`
+	EstimatedCostUSD   float64 `json:"estimated_cost_usd,omitempty"`
+	Escalated          bool    `json:"escalated,omitempty"`
+	EscalationImproved bool    `json:"escalation_improved,omitempty"`
+	Error              string  `json:"error,omitempty"`
+	Strategy           string  `json:"strategy"`
+	Merged             int     `json:"merged"`
+	CancelledSiblings  int     `json:"cancelled_siblings"`
+	BestScore          float64 `json:"best_score,omitempty"`
+	State              string  `json:"state,omitempty"`
 }
 
 func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout, stderr io.Writer) error {
@@ -148,7 +152,11 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 	fs.SetOutput(stderr)
 
 	var (
-		dir                 = fs.String("dir", ".", "target repository or task directory")
+		dir                 = fs.String("dir", ".", "target repository or task directory (optional when --repo is set)")
+		gitRepo             = fs.String("repo", "", "git repository URL (https:// or file://) cloned shallowly on ax-server")
+		gitRef              = fs.String("ref", "", "optional git branch, tag, or commit ref to checkout with --repo")
+		gitSubdir           = fs.String("subdir", "", "optional repository subdirectory to target with --repo")
+		outDiff             = fs.String("out-diff", "", "optional file path to write the final verified unified diff")
 		promptText          = fs.String("prompt", "", "task prompt text (if empty, reads --prompt-file or <dir>/PROMPT.md)")
 		promptFile          = fs.String("prompt-file", "", "path to prompt file (defaults to <dir>/PROMPT.md when --prompt is empty)")
 		swarmID             = fs.String("id", "", "optional client-chosen swarm ID")
@@ -161,16 +169,19 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		agentCoordinator    = fs.String("agent-coordinator", "", "agent harness override for coordinator/auditor")
 		agentWorker         = fs.String("agent-worker", "", "agent harness override for workers")
 		agentIntegrator     = fs.String("agent-integrator", "", "agent harness override for integrator/synthesizer")
+		escalationAgent     = fs.String("escalation-agent", "", "agent harness override for failure-aware synth-escalate pass (fast, agy, claude, codex)")
 		builderAgents       = fs.String("builder-agents", "", "comma-separated round-robin agent harnesses for parallel builders (e.g. fast,agy)")
 		modelName           = fs.String("model", "", "default model override")
 		modelCoordinator    = fs.String("model-coordinator", "", "model override for coordinator")
 		modelWorker         = fs.String("model-worker", "", "model override for workers")
 		modelIntegrator     = fs.String("model-integrator", "", "model override for integrator/synthesizer")
 		modelAuditor        = fs.String("model-auditor", "", "model override for adversarial spec auditor (w-review)")
+		escalationModel     = fs.String("escalation-model", "", "heavyweight model override for failure-aware synth-escalate pass (also accepts <agent>/<model>)")
 		builderModels       = fs.String("builder-models", "", "comma-separated round-robin models for parallel builders (e.g. gemini-3-flash-preview,gemini-4-neon)")
 		thinkingLevel       = fs.String("thinking-level", "", "Gemini thinking level (MINIMAL, LOW, MEDIUM, HIGH)")
 		thinkingLevelWorker = fs.String("thinking-level-worker", "", "Gemini thinking level for parallel workers")
 		budgetTokens        = fs.Int64("budget-tokens", 0, "hard cumulative token budget (0 = unlimited)")
+		budgetUSD           = fs.Float64("budget-usd", 0, "hard cumulative USD cost cap (0 = unlimited)")
 		wallBudget          = fs.Duration("wall-budget", 0, "wall-clock budget for phase partitioning (e.g. 460s)")
 		stragglerGrace      = fs.Duration("straggler-grace", 30*time.Second, "grace period before cancelling straggler builders once quorum is reached in 3+ builder tournaments (0 disables)")
 		timeout             = fs.Duration("timeout", 0, "hard wall-clock timeout (e.g. 15m)")
@@ -189,21 +200,45 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		liveBoardURL        = fs.String("live-board-url", "", "optional live board base URL override")
 		fidelity            = fs.String("fidelity", "", "snapshot fidelity: memory, rootfs, or volumes")
 		watch               = fs.Bool("watch", true, "stream events live until completion and fetch/apply diff")
-		apply               = fs.Bool("apply", true, "apply the verified diff back to --dir when --watch is true")
+		apply               = fs.Bool("apply", true, "apply the verified diff back to --dir when --watch is true (ignored by default when --repo is set)")
 	)
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	absDir, err := filepath.Abs(*dir)
-	if err != nil {
-		return err
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	if math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) || *budgetUSD < 0 {
+		return errors.New("--budget-usd must be a finite non-negative number")
 	}
+	repoURL := strings.TrimSpace(*gitRepo)
+	refStr := strings.TrimSpace(*gitRef)
+	subdirStr := strings.TrimSpace(*gitSubdir)
+	if repoURL == "" && (refStr != "" || subdirStr != "") {
+		return errors.New("--ref and --subdir require --repo")
+	}
+
+	var (
+		absDir string
+		files  []*v1alpha1.File
+	)
+	if repoURL == "" || visited["dir"] {
+		var err error
+		absDir, err = filepath.Abs(*dir)
+		if err != nil {
+			return err
+		}
+	}
+
 	prompt := strings.TrimSpace(*promptText)
 	if prompt == "" {
 		pp := strings.TrimSpace(*promptFile)
 		if pp == "" {
+			if absDir == "" {
+				return errors.New("prompt is required when using --repo (pass --prompt or --prompt-file)")
+			}
 			pp = filepath.Join(absDir, "PROMPT.md")
 		}
 		data, rerr := os.ReadFile(pp)
@@ -213,13 +248,13 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		prompt = string(data)
 	}
 
-	files, err := collectDirFiles(absDir)
-	if err != nil {
-		return err
+	if repoURL == "" {
+		var err error
+		files, err = collectDirFiles(absDir)
+		if err != nil {
+			return err
+		}
 	}
-
-	visited := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
 	req := &v1alpha1.CreateSwarmRequest{
 		Atespace:            atespace,
@@ -234,20 +269,26 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		AgentCoordinator:    strings.TrimSpace(*agentCoordinator),
 		AgentWorker:         strings.TrimSpace(*agentWorker),
 		AgentIntegrator:     strings.TrimSpace(*agentIntegrator),
+		EscalationAgent:     strings.TrimSpace(*escalationAgent),
 		BuilderAgents:       parseSwarmCSV(*builderAgents, true),
 		Model:               strings.TrimSpace(*modelName),
 		ModelCoordinator:    strings.TrimSpace(*modelCoordinator),
 		ModelWorker:         strings.TrimSpace(*modelWorker),
 		ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
 		ModelAuditor:        strings.TrimSpace(*modelAuditor),
+		EscalationModel:     strings.TrimSpace(*escalationModel),
 		BuilderModels:       parseSwarmCSV(*builderModels, false),
 		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
 		ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
 		BudgetTokens:        *budgetTokens,
+		BudgetUsd:           *budgetUSD,
 		WallBudgetSeconds:   int32(wallBudget.Seconds()),
 		TimeoutSeconds:      int32(timeout.Seconds()),
 		Files:               files,
 		WorkspaceName:       strings.TrimSpace(*workspaceName),
+		GitRepo:             repoURL,
+		GitRef:              refStr,
+		GitSubdir:           subdirStr,
 		VerifyCmd:           strings.TrimSpace(*verifyCmd),
 		FastCheck:           strings.TrimSpace(*fastCheck),
 		LiveBoardUrl:        strings.TrimSpace(*liveBoardURL),
@@ -318,8 +359,21 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 	}
 
 	var applyErr error
-	if *apply && strings.TrimSpace(diffResp.GetDiff()) != "" {
+	shouldApply := (repoURL == "" && *apply) || (repoURL != "" && visited["dir"] && visited["apply"] && *apply)
+	if outPath := strings.TrimSpace(*outDiff); outPath != "" {
+		if err := os.WriteFile(outPath, []byte(diffResp.GetDiff()), 0o644); err != nil {
+			applyErr = fmt.Errorf("write --out-diff %s: %w", outPath, err)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "wrote verified diff (%d bytes) to %s\n", len(diffResp.GetDiff()), outPath)
+		}
+	}
+	if applyErr == nil && shouldApply && absDir != "" && strings.TrimSpace(diffResp.GetDiff()) != "" {
 		applyErr = applyPatchToDir(ctx, absDir, diffResp.GetDiff())
+	} else if applyErr == nil && repoURL != "" && strings.TrimSpace(*outDiff) == "" && strings.TrimSpace(diffResp.GetDiff()) != "" {
+		_, _ = fmt.Fprintf(stderr, "\n--- Verified Diff ---\n%s", diffResp.GetDiff())
+		if !strings.HasSuffix(diffResp.GetDiff(), "\n") {
+			_, _ = fmt.Fprintln(stderr)
+		}
 	}
 
 	errMsg := diffResp.GetError()
@@ -335,33 +389,39 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		wall = streamElapsed
 	}
 	writeSwarmSummaryTable(stderr, swarmSummaryInfo{
-		SwarmID:         created.GetId(),
-		State:           formatSwarmState(diffResp.GetState()),
-		Strategy:        diffResp.GetStrategy(),
-		Merged:          diffResp.GetMerged(),
-		TotalTokens:     diffResp.GetTotalTokens(),
-		NonCachedTokens: diffResp.GetNonCachedTokens(),
-		Wall:            wall,
-		DiffBytes:       len(diffResp.GetDiff()),
-		BestWorker:      diffResp.GetBestWorker(),
-		BestScore:       diffResp.GetBestScore(),
-		Error:           errMsg,
+		SwarmID:            created.GetId(),
+		State:              formatSwarmState(diffResp.GetState()),
+		Strategy:           diffResp.GetStrategy(),
+		Merged:             diffResp.GetMerged(),
+		TotalTokens:        diffResp.GetTotalTokens(),
+		NonCachedTokens:    diffResp.GetNonCachedTokens(),
+		EstimatedCostUSD:   diffResp.GetEstimatedCostUsd(),
+		Escalated:          diffResp.GetEscalated(),
+		EscalationImproved: diffResp.GetEscalationImproved(),
+		Wall:               wall,
+		DiffBytes:          len(diffResp.GetDiff()),
+		BestWorker:         diffResp.GetBestWorker(),
+		BestScore:          diffResp.GetBestScore(),
+		Error:              errMsg,
 	})
 
 	summary := swarmRunJSON{
-		SwarmID:           created.GetId(),
-		Tokens:            diffResp.GetTotalTokens(),
-		PromptTokens:      diffResp.GetPromptTokens(),
-		OutputTokens:      diffResp.GetOutputTokens(),
-		CachedTokens:      diffResp.GetCachedTokens(),
-		ThoughtTokens:     diffResp.GetThoughtTokens(),
-		NonCachedTokens:   diffResp.GetNonCachedTokens(),
-		Error:             errMsg,
-		Strategy:          diffResp.GetStrategy(),
-		Merged:            int(diffResp.GetMerged()),
-		CancelledSiblings: int(diffResp.GetCancelledSiblings()),
-		BestScore:         diffResp.GetBestScore(),
-		State:             formatSwarmState(diffResp.GetState()),
+		SwarmID:            created.GetId(),
+		Tokens:             diffResp.GetTotalTokens(),
+		PromptTokens:       diffResp.GetPromptTokens(),
+		OutputTokens:       diffResp.GetOutputTokens(),
+		CachedTokens:       diffResp.GetCachedTokens(),
+		ThoughtTokens:      diffResp.GetThoughtTokens(),
+		NonCachedTokens:    diffResp.GetNonCachedTokens(),
+		EstimatedCostUSD:   diffResp.GetEstimatedCostUsd(),
+		Escalated:          diffResp.GetEscalated(),
+		EscalationImproved: diffResp.GetEscalationImproved(),
+		Error:              errMsg,
+		Strategy:           diffResp.GetStrategy(),
+		Merged:             int(diffResp.GetMerged()),
+		CancelledSiblings:  int(diffResp.GetCancelledSiblings()),
+		BestScore:          diffResp.GetBestScore(),
+		State:              formatSwarmState(diffResp.GetState()),
 	}
 	raw, _ := json.Marshal(summary)
 	_, _ = fmt.Fprintln(stdout, string(raw))
@@ -428,8 +488,25 @@ func runSwarmGet(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		}
 		_, _ = fmt.Fprintln(stdout)
 		_, _ = fmt.Fprintf(stdout, "Tokens:           %d total (%d non-cached, %d cached)\n", sw.GetTotalTokens(), sw.GetNonCachedTokens(), sw.GetCachedTokens())
+		_, _ = fmt.Fprintf(stdout, "Est. Cost USD:    $%.4f\n", sw.GetEstimatedCostUsd())
 		if sw.GetBudgetTokens() > 0 {
 			_, _ = fmt.Fprintf(stdout, "Budget Tokens:    %d\n", sw.GetBudgetTokens())
+		}
+		if sw.GetBudgetUsd() > 0 {
+			_, _ = fmt.Fprintf(stdout, "Budget USD:       $%.4f\n", sw.GetBudgetUsd())
+		}
+		if sw.GetEscalated() {
+			_, _ = fmt.Fprintf(stdout, "Escalated:        true (improved=%v)\n", sw.GetEscalationImproved())
+		}
+		if sw.GetGitRepo() != "" {
+			repoInfo := sw.GetGitRepo()
+			if sw.GetGitRef() != "" {
+				repoInfo += "@" + sw.GetGitRef()
+			}
+			if sw.GetGitSubdir() != "" {
+				repoInfo += " (" + sw.GetGitSubdir() + ")"
+			}
+			_, _ = fmt.Fprintf(stdout, "Git Repo:         %s\n", repoInfo)
 		}
 		if sw.GetCreateTime() != nil {
 			_, _ = fmt.Fprintf(stdout, "Created:          %s\n", sw.GetCreateTime().AsTime().Format(time.RFC3339))
@@ -471,7 +548,7 @@ func runSwarmList(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace 
 		return nil
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ID\tSTATE\tSTRATEGY\tWORKERS\tMERGED\tTOKENS\tSCORE\tAGE")
+	_, _ = fmt.Fprintln(tw, "ID\tSTATE\tSTRATEGY\tWORKERS\tMERGED\tTOKENS\tCOST\tSCORE\tAGE")
 	for _, sw := range resp.GetSwarms() {
 		strategy := sw.GetResolvedStrategy()
 		if strategy == "" {
@@ -481,13 +558,14 @@ func runSwarmList(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace 
 		if sw.GetCreateTime() != nil {
 			age = formatAge(time.Since(sw.GetCreateTime().AsTime()))
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%.3f\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t$%.4f\t%.3f\t%s\n",
 			sw.GetId(),
 			formatSwarmState(sw.GetState()),
 			strategy,
 			sw.GetWorkers(),
 			sw.GetMerged(),
 			sw.GetTotalTokens(),
+			sw.GetEstimatedCostUsd(),
 			sw.GetBestScore(),
 			age,
 		)
@@ -518,17 +596,20 @@ func runSwarmWatch(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace
 			}
 		}
 		writeSwarmSummaryTable(stdout, swarmSummaryInfo{
-			SwarmID:         id,
-			State:           formatSwarmState(diffResp.GetState()),
-			Strategy:        diffResp.GetStrategy(),
-			Merged:          diffResp.GetMerged(),
-			TotalTokens:     diffResp.GetTotalTokens(),
-			NonCachedTokens: diffResp.GetNonCachedTokens(),
-			Wall:            wall,
-			DiffBytes:       len(diffResp.GetDiff()),
-			BestWorker:      diffResp.GetBestWorker(),
-			BestScore:       diffResp.GetBestScore(),
-			Error:           diffResp.GetError(),
+			SwarmID:            id,
+			State:              formatSwarmState(diffResp.GetState()),
+			Strategy:           diffResp.GetStrategy(),
+			Merged:             diffResp.GetMerged(),
+			TotalTokens:        diffResp.GetTotalTokens(),
+			NonCachedTokens:    diffResp.GetNonCachedTokens(),
+			EstimatedCostUSD:   diffResp.GetEstimatedCostUsd(),
+			Escalated:          diffResp.GetEscalated(),
+			EscalationImproved: diffResp.GetEscalationImproved(),
+			Wall:               wall,
+			DiffBytes:          len(diffResp.GetDiff()),
+			BestWorker:         diffResp.GetBestWorker(),
+			BestScore:          diffResp.GetBestScore(),
+			Error:              diffResp.GetError(),
 		})
 	}
 	return nil
@@ -707,53 +788,64 @@ func runSwarmBoard(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace
 }
 
 type swarmSingleMetricsJSON struct {
-	SwarmID           string  `json:"swarm_id"`
-	State             string  `json:"state"`
-	Strategy          string  `json:"strategy"`
-	Workers           int32   `json:"workers"`
-	DurationSeconds   float64 `json:"duration_seconds"`
-	TotalTokens       int64   `json:"total_tokens"`
-	PromptTokens      int64   `json:"prompt_tokens"`
-	OutputTokens      int64   `json:"output_tokens"`
-	CachedTokens      int64   `json:"cached_tokens"`
-	ThoughtTokens     int64   `json:"thought_tokens"`
-	NonCachedTokens   int64   `json:"non_cached_tokens"`
-	CacheHitPercent   float64 `json:"cache_hit_percent"`
-	Merged            int32   `json:"merged"`
-	Rejected          int32   `json:"rejected"`
-	CancelledSiblings int32   `json:"cancelled_siblings"`
-	BestScore         float64 `json:"best_score"`
-	BestWorker        string  `json:"best_worker,omitempty"`
+	SwarmID            string  `json:"swarm_id"`
+	State              string  `json:"state"`
+	Strategy           string  `json:"strategy"`
+	Workers            int32   `json:"workers"`
+	DurationSeconds    float64 `json:"duration_seconds"`
+	TotalTokens        int64   `json:"total_tokens"`
+	PromptTokens       int64   `json:"prompt_tokens"`
+	OutputTokens       int64   `json:"output_tokens"`
+	CachedTokens       int64   `json:"cached_tokens"`
+	ThoughtTokens      int64   `json:"thought_tokens"`
+	NonCachedTokens    int64   `json:"non_cached_tokens"`
+	CacheHitPercent    float64 `json:"cache_hit_percent"`
+	EstimatedCostUSD   float64 `json:"estimated_cost_usd"`
+	Escalated          bool    `json:"escalated,omitempty"`
+	EscalationImproved bool    `json:"escalation_improved,omitempty"`
+	Merged             int32   `json:"merged"`
+	Rejected           int32   `json:"rejected"`
+	CancelledSiblings  int32   `json:"cancelled_siblings"`
+	BestScore          float64 `json:"best_score"`
+	BestWorker         string  `json:"best_worker,omitempty"`
 }
 
 type swarmStrategyMetricsJSON struct {
-	Strategy    string  `json:"strategy"`
-	Count       int     `json:"count"`
-	Succeeded   int     `json:"succeeded"`
-	Failed      int     `json:"failed"`
-	TotalTokens int64   `json:"total_tokens"`
-	AvgTokens   float64 `json:"avg_tokens"`
+	Strategy          string  `json:"strategy"`
+	Count             int     `json:"count"`
+	Succeeded         int     `json:"succeeded"`
+	Failed            int     `json:"failed"`
+	TotalTokens       int64   `json:"total_tokens"`
+	AvgTokens         float64 `json:"avg_tokens"`
+	TotalCostUSD      float64 `json:"total_cost_usd"`
+	AvgCostUSD        float64 `json:"avg_cost_usd"`
+	CostPerPassingUSD float64 `json:"cost_per_passing_usd"`
 }
 
 type swarmFleetMetricsJSON struct {
-	Atespace          string                     `json:"atespace"`
-	TotalSwarms       int                        `json:"total_swarms"`
-	Succeeded         int                        `json:"succeeded"`
-	Failed            int                        `json:"failed"`
-	Cancelled         int                        `json:"cancelled"`
-	Running           int                        `json:"running"`
-	Pending           int                        `json:"pending"`
-	PassRatePercent   float64                    `json:"pass_rate_percent"`
-	TotalTokens       int64                      `json:"total_tokens"`
-	NonCachedTokens   int64                      `json:"non_cached_tokens"`
-	CachedTokens      int64                      `json:"cached_tokens"`
-	CacheHitPercent   float64                    `json:"cache_hit_percent"`
-	AvgTokens         float64                    `json:"avg_tokens"`
-	AvgDurationSec    float64                    `json:"avg_duration_seconds"`
-	Merged            int64                      `json:"merged"`
-	Rejected          int64                      `json:"rejected"`
-	CancelledSiblings int64                      `json:"cancelled_siblings"`
-	Strategies        []swarmStrategyMetricsJSON `json:"strategies"`
+	Atespace           string                     `json:"atespace"`
+	TotalSwarms        int                        `json:"total_swarms"`
+	Succeeded          int                        `json:"succeeded"`
+	Failed             int                        `json:"failed"`
+	Cancelled          int                        `json:"cancelled"`
+	Running            int                        `json:"running"`
+	Pending            int                        `json:"pending"`
+	PassRatePercent    float64                    `json:"pass_rate_percent"`
+	TotalTokens        int64                      `json:"total_tokens"`
+	NonCachedTokens    int64                      `json:"non_cached_tokens"`
+	CachedTokens       int64                      `json:"cached_tokens"`
+	CacheHitPercent    float64                    `json:"cache_hit_percent"`
+	AvgTokens          float64                    `json:"avg_tokens"`
+	TotalCostUSD       float64                    `json:"total_cost_usd"`
+	AvgCostUSD         float64                    `json:"avg_cost_usd"`
+	CostPerPassingUSD  float64                    `json:"cost_per_passing_usd"`
+	Escalated          int                        `json:"escalated,omitempty"`
+	EscalationImproved int                        `json:"escalation_improved,omitempty"`
+	AvgDurationSec     float64                    `json:"avg_duration_seconds"`
+	Merged             int64                      `json:"merged"`
+	Rejected           int64                      `json:"rejected"`
+	CancelledSiblings  int64                      `json:"cancelled_siblings"`
+	Strategies         []swarmStrategyMetricsJSON `json:"strategies"`
 }
 
 func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout io.Writer) error {
@@ -787,23 +879,26 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 			cachePct = float64(sw.GetCachedTokens()) * 100.0 / float64(sw.GetTotalTokens())
 		}
 		m := swarmSingleMetricsJSON{
-			SwarmID:           sw.GetId(),
-			State:             formatSwarmState(sw.GetState()),
-			Strategy:          strategy,
-			Workers:           sw.GetWorkers(),
-			DurationSeconds:   durSec,
-			TotalTokens:       sw.GetTotalTokens(),
-			PromptTokens:      sw.GetPromptTokens(),
-			OutputTokens:      sw.GetOutputTokens(),
-			CachedTokens:      sw.GetCachedTokens(),
-			ThoughtTokens:     sw.GetThoughtTokens(),
-			NonCachedTokens:   sw.GetNonCachedTokens(),
-			CacheHitPercent:   cachePct,
-			Merged:            sw.GetMerged(),
-			Rejected:          sw.GetRejected(),
-			CancelledSiblings: sw.GetCancelledSiblings(),
-			BestScore:         sw.GetBestScore(),
-			BestWorker:        sw.GetBestWorker(),
+			SwarmID:            sw.GetId(),
+			State:              formatSwarmState(sw.GetState()),
+			Strategy:           strategy,
+			Workers:            sw.GetWorkers(),
+			DurationSeconds:    durSec,
+			TotalTokens:        sw.GetTotalTokens(),
+			PromptTokens:       sw.GetPromptTokens(),
+			OutputTokens:       sw.GetOutputTokens(),
+			CachedTokens:       sw.GetCachedTokens(),
+			ThoughtTokens:      sw.GetThoughtTokens(),
+			NonCachedTokens:    sw.GetNonCachedTokens(),
+			CacheHitPercent:    cachePct,
+			EstimatedCostUSD:   sw.GetEstimatedCostUsd(),
+			Escalated:          sw.GetEscalated(),
+			EscalationImproved: sw.GetEscalationImproved(),
+			Merged:             sw.GetMerged(),
+			Rejected:           sw.GetRejected(),
+			CancelledSiblings:  sw.GetCancelledSiblings(),
+			BestScore:          sw.GetBestScore(),
+			BestWorker:         sw.GetBestWorker(),
 		}
 		if *asJSON {
 			raw, err := json.MarshalIndent(m, "", "  ")
@@ -820,6 +915,10 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 			m.TotalTokens, m.NonCachedTokens, m.CachedTokens, m.CacheHitPercent)
 		_, _ = fmt.Fprintf(stdout, "Token Breakdown:   prompt=%d output=%d thought=%d\n",
 			m.PromptTokens, m.OutputTokens, m.ThoughtTokens)
+		_, _ = fmt.Fprintf(stdout, "Est. Cost USD:     $%.4f\n", m.EstimatedCostUSD)
+		if m.Escalated {
+			_, _ = fmt.Fprintf(stdout, "Escalated:         true (improved=%v)\n", m.EscalationImproved)
+		}
 		_, _ = fmt.Fprintf(stdout, "Patches:           merged=%d rejected=%d cancelled_siblings=%d\n",
 			m.Merged, m.Rejected, m.CancelledSiblings)
 		_, _ = fmt.Fprintf(stdout, "Best Score:        %.4f", m.BestScore)
@@ -869,6 +968,13 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 		fleet.TotalTokens += sw.GetTotalTokens()
 		fleet.NonCachedTokens += sw.GetNonCachedTokens()
 		fleet.CachedTokens += sw.GetCachedTokens()
+		fleet.TotalCostUSD += sw.GetEstimatedCostUsd()
+		if sw.GetEscalated() {
+			fleet.Escalated++
+			if sw.GetEscalationImproved() {
+				fleet.EscalationImproved++
+			}
+		}
 		totalPrompt += sw.GetPromptTokens()
 		fleet.Merged += int64(sw.GetMerged())
 		fleet.Rejected += int64(sw.GetRejected())
@@ -891,6 +997,7 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 		}
 		sm.Count++
 		sm.TotalTokens += sw.GetTotalTokens()
+		sm.TotalCostUSD += sw.GetEstimatedCostUsd()
 		if sw.GetState() == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
 			sm.Succeeded++
 		} else if sw.GetState() == v1alpha1.SwarmState_SWARM_STATE_FAILED {
@@ -903,6 +1010,10 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 	}
 	if fleet.TotalSwarms > 0 {
 		fleet.AvgTokens = float64(fleet.TotalTokens) / float64(fleet.TotalSwarms)
+		fleet.AvgCostUSD = fleet.TotalCostUSD / float64(fleet.TotalSwarms)
+	}
+	if fleet.Succeeded > 0 {
+		fleet.CostPerPassingUSD = fleet.TotalCostUSD / float64(fleet.Succeeded)
 	}
 	if totalPrompt > 0 {
 		fleet.CacheHitPercent = float64(fleet.CachedTokens) * 100.0 / float64(totalPrompt)
@@ -922,6 +1033,10 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 		sm := byStrategy[name]
 		if sm.Count > 0 {
 			sm.AvgTokens = float64(sm.TotalTokens) / float64(sm.Count)
+			sm.AvgCostUSD = sm.TotalCostUSD / float64(sm.Count)
+		}
+		if sm.Succeeded > 0 {
+			sm.CostPerPassingUSD = sm.TotalCostUSD / float64(sm.Succeeded)
 		}
 		fleet.Strategies = append(fleet.Strategies, *sm)
 	}
@@ -943,16 +1058,25 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 		fleet.TotalSwarms, fleet.Succeeded, fleet.Failed, fleet.Cancelled, fleet.Running, fleet.Pending, fleet.PassRatePercent)
 	_, _ = fmt.Fprintf(stdout, "Tokens:            %d total (avg=%.0f/swarm, non_cached=%d, cached=%d, cache_hit=%.1f%%)\n",
 		fleet.TotalTokens, fleet.AvgTokens, fleet.NonCachedTokens, fleet.CachedTokens, fleet.CacheHitPercent)
+	perPassing := "n/a"
+	if fleet.Succeeded > 0 {
+		perPassing = fmt.Sprintf("$%.4f/passing-swarm", fleet.CostPerPassingUSD)
+	}
+	_, _ = fmt.Fprintf(stdout, "Cost (USD):        $%.4f total (avg=$%.4f/swarm, %s)\n",
+		fleet.TotalCostUSD, fleet.AvgCostUSD, perPassing)
+	if fleet.Escalated > 0 {
+		_, _ = fmt.Fprintf(stdout, "Escalations:       %d fired (%d improved)\n", fleet.Escalated, fleet.EscalationImproved)
+	}
 	_, _ = fmt.Fprintf(stdout, "Avg Duration:      %.1fs\n", fleet.AvgDurationSec)
 	_, _ = fmt.Fprintf(stdout, "Patches:           merged=%d rejected=%d cancelled_siblings=%d\n",
 		fleet.Merged, fleet.Rejected, fleet.CancelledSiblings)
 	if len(fleet.Strategies) > 0 {
 		_, _ = fmt.Fprintln(stdout, "\nBy Strategy:")
 		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(tw, "  STRATEGY\tCOUNT\tSUCCEEDED\tFAILED\tTOTAL_TOKENS\tAVG_TOKENS")
+		_, _ = fmt.Fprintln(tw, "  STRATEGY\tCOUNT\tSUCCEEDED\tFAILED\tTOTAL_TOKENS\tAVG_TOKENS\tTOTAL_USD\tAVG_USD")
 		for _, sm := range fleet.Strategies {
-			_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%d\t%d\t%.0f\n",
-				sm.Strategy, sm.Count, sm.Succeeded, sm.Failed, sm.TotalTokens, sm.AvgTokens)
+			_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%d\t%d\t%.0f\t$%.4f\t$%.4f\n",
+				sm.Strategy, sm.Count, sm.Succeeded, sm.Failed, sm.TotalTokens, sm.AvgTokens, sm.TotalCostUSD, sm.AvgCostUSD)
 		}
 		return tw.Flush()
 	}
@@ -960,17 +1084,20 @@ func runSwarmMetrics(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespa
 }
 
 type swarmSummaryInfo struct {
-	SwarmID         string
-	State           string
-	Strategy        string
-	Merged          int32
-	TotalTokens     int64
-	NonCachedTokens int64
-	Wall            time.Duration
-	DiffBytes       int
-	BestWorker      string
-	BestScore       float64
-	Error           string
+	SwarmID            string
+	State              string
+	Strategy           string
+	Merged             int32
+	TotalTokens        int64
+	NonCachedTokens    int64
+	EstimatedCostUSD   float64
+	Escalated          bool
+	EscalationImproved bool
+	Wall               time.Duration
+	DiffBytes          int
+	BestWorker         string
+	BestScore          float64
+	Error              string
 }
 
 func writeSwarmSummaryTable(w io.Writer, info swarmSummaryInfo) {
@@ -983,6 +1110,10 @@ func writeSwarmSummaryTable(w io.Writer, info swarmSummaryInfo) {
 	_, _ = fmt.Fprintf(tw, "Total/NC Tokens:\t%d / %d (%s / %s)\n",
 		info.TotalTokens, info.NonCachedTokens,
 		formatCompactTokens(info.TotalTokens), formatCompactTokens(info.NonCachedTokens))
+	_, _ = fmt.Fprintf(tw, "Est. Cost USD:\t$%.4f\n", info.EstimatedCostUSD)
+	if info.Escalated {
+		_, _ = fmt.Fprintf(tw, "Escalated:\ttrue (improved=%v)\n", info.EscalationImproved)
+	}
 	_, _ = fmt.Fprintf(tw, "Wall:\t%.1fs\n", max(info.Wall.Seconds(), 0))
 	_, _ = fmt.Fprintf(tw, "Diff Bytes:\t%d\n", info.DiffBytes)
 	if info.BestWorker != "" {
@@ -1007,6 +1138,8 @@ func formatSwarmPhaseBadge(ev *v1alpha1.SwarmEvent) string {
 		return "ERROR"
 	case strings.Contains(msg, "tournament round 1 matrix"):
 		return "MATRIX"
+	case worker == "synth-escalate" || strings.Contains(msg, "escalating to synth-escalate"):
+		return "ESCAL"
 	case worker == "w-test" || strings.HasPrefix(worker, "w-test-") || worker == "w-equiv":
 		return "ORACLE"
 	case worker == "w-review" || worker == "integrator-audit" || strings.Contains(msg, "spec auditor"):

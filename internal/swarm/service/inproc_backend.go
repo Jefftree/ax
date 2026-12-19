@@ -246,11 +246,15 @@ func allSwarmAgentsFast(req *v1alpha1.CreateSwarmRequest, defaultAgent string) b
 		req.GetAgentCoordinator(),
 		req.GetAgentWorker(),
 		req.GetAgentIntegrator(),
+		req.GetEscalationAgent(),
 	} {
 		v := strings.ToLower(strings.TrimSpace(roleAgent))
 		if v != "" && v != "fast" {
 			return false
 		}
+	}
+	if escAgent, _ := orchestrator.ParseEscalationTarget(req.GetEscalationAgent(), req.GetEscalationModel(), defaultAgent, ""); escAgent != "" && escAgent != "fast" {
+		return false
 	}
 	for _, ba := range req.GetBuilderAgents() {
 		v := strings.ToLower(strings.TrimSpace(ba))

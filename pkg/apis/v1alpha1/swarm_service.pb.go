@@ -136,11 +136,25 @@ type Swarm struct {
 	// Terminal error message, if any.
 	Error string `protobuf:"bytes,23,opt,name=error,proto3" json:"error,omitempty"`
 	// Highest event sequence number appended to this swarm's event stream.
-	LastSeq       int64                  `protobuf:"varint,24,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
-	CreateTime    *timestamppb.Timestamp `protobuf:"bytes,25,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
-	StartTime     *timestamppb.Timestamp `protobuf:"bytes,26,opt,name=start_time,json=startTime,proto3" json:"start_time,omitempty"`
-	FinishTime    *timestamppb.Timestamp `protobuf:"bytes,27,opt,name=finish_time,json=finishTime,proto3" json:"finish_time,omitempty"`
-	UpdateTime    *timestamppb.Timestamp `protobuf:"bytes,28,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
+	LastSeq    int64                  `protobuf:"varint,24,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
+	CreateTime *timestamppb.Timestamp `protobuf:"bytes,25,opt,name=create_time,json=createTime,proto3" json:"create_time,omitempty"`
+	StartTime  *timestamppb.Timestamp `protobuf:"bytes,26,opt,name=start_time,json=startTime,proto3" json:"start_time,omitempty"`
+	FinishTime *timestamppb.Timestamp `protobuf:"bytes,27,opt,name=finish_time,json=finishTime,proto3" json:"finish_time,omitempty"`
+	UpdateTime *timestamppb.Timestamp `protobuf:"bytes,28,opt,name=update_time,json=updateTime,proto3" json:"update_time,omitempty"`
+	// Hard cumulative USD cost budget (0 means unlimited).
+	BudgetUsd float64 `protobuf:"fixed64,29,opt,name=budget_usd,json=budgetUsd,proto3" json:"budget_usd,omitempty"`
+	// Cumulative estimated USD cost across all worker turns.
+	EstimatedCostUsd float64 `protobuf:"fixed64,30,opt,name=estimated_cost_usd,json=estimatedCostUsd,proto3" json:"estimated_cost_usd,omitempty"`
+	// Whether failure-aware escalation (synth-escalate) fired during the run.
+	Escalated bool `protobuf:"varint,31,opt,name=escalated,proto3" json:"escalated,omitempty"`
+	// Whether synth-escalate improved over the prior best candidate and was adopted.
+	EscalationImproved bool `protobuf:"varint,32,opt,name=escalation_improved,json=escalationImproved,proto3" json:"escalation_improved,omitempty"`
+	// Optional git repository URL cloned by ax-server when files/workspace are omitted.
+	GitRepo string `protobuf:"bytes,33,opt,name=git_repo,json=gitRepo,proto3" json:"git_repo,omitempty"`
+	// Optional git branch, tag, or commit ref checked out for git_repo.
+	GitRef string `protobuf:"bytes,34,opt,name=git_ref,json=gitRef,proto3" json:"git_ref,omitempty"`
+	// Optional repository subdirectory targeted inside git_repo.
+	GitSubdir     string `protobuf:"bytes,35,opt,name=git_subdir,json=gitSubdir,proto3" json:"git_subdir,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -371,6 +385,55 @@ func (x *Swarm) GetUpdateTime() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Swarm) GetBudgetUsd() float64 {
+	if x != nil {
+		return x.BudgetUsd
+	}
+	return 0
+}
+
+func (x *Swarm) GetEstimatedCostUsd() float64 {
+	if x != nil {
+		return x.EstimatedCostUsd
+	}
+	return 0
+}
+
+func (x *Swarm) GetEscalated() bool {
+	if x != nil {
+		return x.Escalated
+	}
+	return false
+}
+
+func (x *Swarm) GetEscalationImproved() bool {
+	if x != nil {
+		return x.EscalationImproved
+	}
+	return false
+}
+
+func (x *Swarm) GetGitRepo() string {
+	if x != nil {
+		return x.GitRepo
+	}
+	return ""
+}
+
+func (x *Swarm) GetGitRef() string {
+	if x != nil {
+		return x.GitRef
+	}
+	return ""
+}
+
+func (x *Swarm) GetGitSubdir() string {
+	if x != nil {
+		return x.GitSubdir
+	}
+	return ""
+}
+
 // SwarmEvent is a single ordered progress or lifecycle event for a swarm.
 type SwarmEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -556,8 +619,24 @@ type CreateSwarmRequest struct {
 	// (w-test-chaos) test writers instead of a single generic w-test
 	// (default true in tournament mode when unset; false in collab unless set).
 	WithDualTestOracle *bool `protobuf:"varint,42,opt,name=with_dual_test_oracle,json=withDualTestOracle,proto3,oneof" json:"with_dual_test_oracle,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Optional heavyweight model override for failure-aware synth-escalate pass
+	// (also accepts "<agent>/<model>" shorthand such as "agy/gemini-3.1-pro-low").
+	EscalationModel string `protobuf:"bytes,43,opt,name=escalation_model,json=escalationModel,proto3" json:"escalation_model,omitempty"`
+	// Optional agent harness override for failure-aware synth-escalate pass
+	// (fast, agy, claude, or codex; defaults to agent_integrator/agent).
+	EscalationAgent string `protobuf:"bytes,44,opt,name=escalation_agent,json=escalationAgent,proto3" json:"escalation_agent,omitempty"`
+	// Hard cumulative USD cost cap (0 = unlimited). Stops extra rounds and skips
+	// optional phases (w-review, synth-r3, synth-escalate) once reached.
+	BudgetUsd float64 `protobuf:"fixed64,45,opt,name=budget_usd,json=budgetUsd,proto3" json:"budget_usd,omitempty"`
+	// Optional git repository URL (https:// or file://) cloned shallowly into
+	// the swarm's staging directory when files and workspace_name are omitted.
+	GitRepo string `protobuf:"bytes,46,opt,name=git_repo,json=gitRepo,proto3" json:"git_repo,omitempty"`
+	// Optional git branch, tag, or commit ref to checkout when git_repo is set.
+	GitRef string `protobuf:"bytes,47,opt,name=git_ref,json=gitRef,proto3" json:"git_ref,omitempty"`
+	// Optional relative subdirectory within git_repo to use as the swarm root.
+	GitSubdir     string `protobuf:"bytes,48,opt,name=git_subdir,json=gitSubdir,proto3" json:"git_subdir,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -884,6 +963,48 @@ func (x *CreateSwarmRequest) GetWithDualTestOracle() bool {
 	return false
 }
 
+func (x *CreateSwarmRequest) GetEscalationModel() string {
+	if x != nil {
+		return x.EscalationModel
+	}
+	return ""
+}
+
+func (x *CreateSwarmRequest) GetEscalationAgent() string {
+	if x != nil {
+		return x.EscalationAgent
+	}
+	return ""
+}
+
+func (x *CreateSwarmRequest) GetBudgetUsd() float64 {
+	if x != nil {
+		return x.BudgetUsd
+	}
+	return 0
+}
+
+func (x *CreateSwarmRequest) GetGitRepo() string {
+	if x != nil {
+		return x.GitRepo
+	}
+	return ""
+}
+
+func (x *CreateSwarmRequest) GetGitRef() string {
+	if x != nil {
+		return x.GitRef
+	}
+	return ""
+}
+
+func (x *CreateSwarmRequest) GetGitSubdir() string {
+	if x != nil {
+		return x.GitSubdir
+	}
+	return ""
+}
+
 type GetSwarmRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Atespace      string                 `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
@@ -1172,19 +1293,22 @@ type GetSwarmDiffResponse struct {
 	// Number of merged worker/integrator patches.
 	Merged int32 `protobuf:"varint,3,opt,name=merged,proto3" json:"merged,omitempty"`
 	// Highest score achieved (1.0 for passing collab/single/tournament all-pass).
-	BestScore         float64    `protobuf:"fixed64,4,opt,name=best_score,json=bestScore,proto3" json:"best_score,omitempty"`
-	TotalTokens       int64      `protobuf:"varint,5,opt,name=total_tokens,json=totalTokens,proto3" json:"total_tokens,omitempty"`
-	NonCachedTokens   int64      `protobuf:"varint,6,opt,name=non_cached_tokens,json=nonCachedTokens,proto3" json:"non_cached_tokens,omitempty"`
-	PromptTokens      int64      `protobuf:"varint,7,opt,name=prompt_tokens,json=promptTokens,proto3" json:"prompt_tokens,omitempty"`
-	OutputTokens      int64      `protobuf:"varint,8,opt,name=output_tokens,json=outputTokens,proto3" json:"output_tokens,omitempty"`
-	CachedTokens      int64      `protobuf:"varint,9,opt,name=cached_tokens,json=cachedTokens,proto3" json:"cached_tokens,omitempty"`
-	ThoughtTokens     int64      `protobuf:"varint,10,opt,name=thought_tokens,json=thoughtTokens,proto3" json:"thought_tokens,omitempty"`
-	CancelledSiblings int32      `protobuf:"varint,11,opt,name=cancelled_siblings,json=cancelledSiblings,proto3" json:"cancelled_siblings,omitempty"`
-	BestWorker        string     `protobuf:"bytes,12,opt,name=best_worker,json=bestWorker,proto3" json:"best_worker,omitempty"`
-	Error             string     `protobuf:"bytes,13,opt,name=error,proto3" json:"error,omitempty"`
-	State             SwarmState `protobuf:"varint,14,opt,name=state,proto3,enum=ax.v1alpha1.SwarmState" json:"state,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	BestScore          float64    `protobuf:"fixed64,4,opt,name=best_score,json=bestScore,proto3" json:"best_score,omitempty"`
+	TotalTokens        int64      `protobuf:"varint,5,opt,name=total_tokens,json=totalTokens,proto3" json:"total_tokens,omitempty"`
+	NonCachedTokens    int64      `protobuf:"varint,6,opt,name=non_cached_tokens,json=nonCachedTokens,proto3" json:"non_cached_tokens,omitempty"`
+	PromptTokens       int64      `protobuf:"varint,7,opt,name=prompt_tokens,json=promptTokens,proto3" json:"prompt_tokens,omitempty"`
+	OutputTokens       int64      `protobuf:"varint,8,opt,name=output_tokens,json=outputTokens,proto3" json:"output_tokens,omitempty"`
+	CachedTokens       int64      `protobuf:"varint,9,opt,name=cached_tokens,json=cachedTokens,proto3" json:"cached_tokens,omitempty"`
+	ThoughtTokens      int64      `protobuf:"varint,10,opt,name=thought_tokens,json=thoughtTokens,proto3" json:"thought_tokens,omitempty"`
+	CancelledSiblings  int32      `protobuf:"varint,11,opt,name=cancelled_siblings,json=cancelledSiblings,proto3" json:"cancelled_siblings,omitempty"`
+	BestWorker         string     `protobuf:"bytes,12,opt,name=best_worker,json=bestWorker,proto3" json:"best_worker,omitempty"`
+	Error              string     `protobuf:"bytes,13,opt,name=error,proto3" json:"error,omitempty"`
+	State              SwarmState `protobuf:"varint,14,opt,name=state,proto3,enum=ax.v1alpha1.SwarmState" json:"state,omitempty"`
+	EstimatedCostUsd   float64    `protobuf:"fixed64,15,opt,name=estimated_cost_usd,json=estimatedCostUsd,proto3" json:"estimated_cost_usd,omitempty"`
+	Escalated          bool       `protobuf:"varint,16,opt,name=escalated,proto3" json:"escalated,omitempty"`
+	EscalationImproved bool       `protobuf:"varint,17,opt,name=escalation_improved,json=escalationImproved,proto3" json:"escalation_improved,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *GetSwarmDiffResponse) Reset() {
@@ -1313,6 +1437,27 @@ func (x *GetSwarmDiffResponse) GetState() SwarmState {
 		return x.State
 	}
 	return SwarmState_SWARM_STATE_UNSPECIFIED
+}
+
+func (x *GetSwarmDiffResponse) GetEstimatedCostUsd() float64 {
+	if x != nil {
+		return x.EstimatedCostUsd
+	}
+	return 0
+}
+
+func (x *GetSwarmDiffResponse) GetEscalated() bool {
+	if x != nil {
+		return x.Escalated
+	}
+	return false
+}
+
+func (x *GetSwarmDiffResponse) GetEscalationImproved() bool {
+	if x != nil {
+		return x.EscalationImproved
+	}
+	return false
 }
 
 type StreamSwarmEventsRequest struct {
@@ -1680,7 +1825,8 @@ var File_pkg_apis_v1alpha1_swarm_service_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\n" +
-	"%pkg/apis/v1alpha1/swarm_service.proto\x12\vax.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\x96\b\n" +
+	"%pkg/apis/v1alpha1/swarm_service.proto\x12\vax.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\x85\n" +
+	"\n" +
 	"\x05Swarm\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\batespace\x18\x02 \x01(\tR\batespace\x12-\n" +
@@ -1716,7 +1862,16 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\vfinish_time\x18\x1b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"finishTime\x12;\n" +
 	"\vupdate_time\x18\x1c \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"updateTime\"\xf3\x01\n" +
+	"updateTime\x12\x1d\n" +
+	"\n" +
+	"budget_usd\x18\x1d \x01(\x01R\tbudgetUsd\x12,\n" +
+	"\x12estimated_cost_usd\x18\x1e \x01(\x01R\x10estimatedCostUsd\x12\x1c\n" +
+	"\tescalated\x18\x1f \x01(\bR\tescalated\x12/\n" +
+	"\x13escalation_improved\x18  \x01(\bR\x12escalationImproved\x12\x19\n" +
+	"\bgit_repo\x18! \x01(\tR\agitRepo\x12\x17\n" +
+	"\agit_ref\x18\" \x01(\tR\x06gitRef\x12\x1d\n" +
+	"\n" +
+	"git_subdir\x18# \x01(\tR\tgitSubdir\"\xf3\x01\n" +
 	"\n" +
 	"SwarmEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x128\n" +
@@ -1726,7 +1881,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\xda\r\n" +
+	"tokensUsed\"\xa2\x0f\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1773,7 +1928,15 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x0ebuilder_models\x18' \x03(\tR\rbuilderModels\x12%\n" +
 	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgents\x12;\n" +
 	"\x17straggler_grace_seconds\x18) \x01(\x05H\aR\x15stragglerGraceSeconds\x88\x01\x01\x126\n" +
-	"\x15with_dual_test_oracle\x18* \x01(\bH\bR\x12withDualTestOracle\x88\x01\x01B\x13\n" +
+	"\x15with_dual_test_oracle\x18* \x01(\bH\bR\x12withDualTestOracle\x88\x01\x01\x12)\n" +
+	"\x10escalation_model\x18+ \x01(\tR\x0fescalationModel\x12)\n" +
+	"\x10escalation_agent\x18, \x01(\tR\x0fescalationAgent\x12\x1d\n" +
+	"\n" +
+	"budget_usd\x18- \x01(\x01R\tbudgetUsd\x12\x19\n" +
+	"\bgit_repo\x18. \x01(\tR\agitRepo\x12\x17\n" +
+	"\agit_ref\x18/ \x01(\tR\x06gitRef\x12\x1d\n" +
+	"\n" +
+	"git_subdir\x180 \x01(\tR\tgitSubdirB\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
@@ -1800,7 +1963,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x02id\x18\x02 \x01(\tR\x02id\"A\n" +
 	"\x13GetSwarmDiffRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\tR\x02id\"\xf7\x03\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\xf4\x04\n" +
 	"\x14GetSwarmDiffResponse\x12\x12\n" +
 	"\x04diff\x18\x01 \x01(\tR\x04diff\x12\x1a\n" +
 	"\bstrategy\x18\x02 \x01(\tR\bstrategy\x12\x16\n" +
@@ -1818,7 +1981,10 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\vbest_worker\x18\f \x01(\tR\n" +
 	"bestWorker\x12\x14\n" +
 	"\x05error\x18\r \x01(\tR\x05error\x12-\n" +
-	"\x05state\x18\x0e \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\"c\n" +
+	"\x05state\x18\x0e \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12,\n" +
+	"\x12estimated_cost_usd\x18\x0f \x01(\x01R\x10estimatedCostUsd\x12\x1c\n" +
+	"\tescalated\x18\x10 \x01(\bR\tescalated\x12/\n" +
+	"\x13escalation_improved\x18\x11 \x01(\bR\x12escalationImproved\"c\n" +
 	"\x18StreamSwarmEventsRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x1b\n" +
