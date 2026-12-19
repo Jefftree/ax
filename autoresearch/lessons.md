@@ -99,3 +99,20 @@ Durable findings recorded across iterations.
 1. **Non-streaming 120s `generateContent` timeout**: Unary `generateContent` with `--req-timeout=120s` (+ 1 retry = `~240s`) timed out Turn 1 on both `gemini-4-neon` smoke tasks (`h01` `243.0s`, `h06` `243.8s`, `0` tokens) and heavy `gemini-3-flash-preview` MEDIUM collab workers (`h02` `w2` `240.4s`, `h04` `w-test` `240.5s` and `w1` `240.5s`). Streaming SSE (`streamGenerateContent`) with idle-chunk heartbeats is needed so active generation is never killed by a fixed unary wall timeout.
 2. **Multi-wave `collab` time-budget starvation**: On `h02-lsm-engine` (`2/10`, `merged=1`) and `h04-sql-mvcc` (`1/10`, `merged=1`), Turn-1 `240s` timeouts and retries in earlier waves consumed nearly the entire `480s` task budget, starving downstream Wave 2 (`w3` received only `~5s` per attempt before `context deadline exceeded`). Per-wave time caps or overlapping/flatter wave scheduling are required to keep one slow worker from starving dependent waves.
 3. **429 `RESOURCE_EXHAUSTED` burst retries**: Under 3-way parallel `h8-hard-single` Batch 1, `h01-raft-kv` (turn 21, `1687ms`, `432,744` tokens) and `h02-lsm-engine` (turn 10, `1404ms`, `238,796` tokens) both aborted on `429 RESOURCE_EXHAUSTED` after minimal backoff instead of jittered exponential retry/pacing, discarding deep progress.
+
+## 2026-12-19: H10 Substrate `v1.1.0` Infra Patches (`0cd565e5`) A/B Evaluation — Discarded & Rolled Back
+
+### Controlled 3-rep A/B (+ Stock A-B-A & `w15` saturation check)
+- **Primary `w10` (`10/16` workers, `ax-fast-worker:ax-swarm-h8`, 1 warm-up + 3 measured reps)**:
+  - `burst10_create_ready_ms`: Stock A1 `411-482 ms` (med `470`), Stock A2 `436-467 ms` (med `450`) vs H10 `449-554 ms` (med `475`, +5 to +25 ms).
+  - `fork10_wall_ms`: Stock A1 `467-513 ms` (med `478`), Stock A2 `468-646 ms` (med `491`) vs H10 `441-539 ms` (med `462`; warm run 2 `417-452 ms`, med `424`).
+  - `fork10_ready_ms`: Stock A1 `893-983 ms` (med `897`), Stock A2 `882-1068 ms` (med `994`) vs H10 `864-1063 ms` (med `936`; warm run 2 `830-883 ms`).
+  - `suspend10_wall_ms`: Stock A1 `100-116 ms` (med `115`), Stock A2 `106-126 ms` (med `114`) vs H10 `114-126 ms` (med `116`).
+  - `resume10_ready_ms`: Stock A1 `314-350 ms` (med `349`), Stock A2 `313-379 ms` (med `329`) vs H10 `340-392 ms` (med `371`, +22 to +42 ms).
+- **Saturation `w15` (`15/16` workers = `94%` pool fill, 1 warm-up + 3 measured reps)**:
+  - H10 beat Stock on 5/5 metrics: `burst15_create_ready_ms` `595-615` -> `568-579 ms` (med `599 -> 571`, -4.7%, non-overlapping), `fork15_wall_ms` `489-573` -> `473-507 ms` (med `522 -> 476`, -8.8%), `fork15_ready_ms` `974-1093` -> `912-1048 ms` (med `1014 -> 960`, -5.3%), `suspend15_wall_ms` `133-146` -> `118-150 ms` (med `137 -> 135`), `resume15_ready_ms` `438-498` -> `381-456 ms` (med `454 -> 415`, -8.6%).
+
+### Why H10 was rolled back to Stock `v1.1.0`
+1. **No win on primary `w10` benchmark**: 4/5 medians regressed slightly (`+1 to +22 ms` vs Stock A1, confirmed by Stock A-B-A) while only `fork10_wall_ms` improved (driven by `objectstore-plugin` `CopyPrefix 8 -> 32` cutting `CreateTag` RPC p50 by `-27.6%`, `158.2 -> 114.5 ms`).
+2. **Topology mismatch for `checkpointWriteSlots` (`2 -> 8`)**: `ax-workers` pods have `2 CPU / 6Gi` limits and default `ax-swarm` sessions book `2 CPU / 4Gi`, so each worker hosts at most 1 actor (`checkpointWriteSlots` never queues >1 checkpoint per pod, while raising `memoryReservedBytes` from `64 MiB` to `160 MiB` reduces reported worker capacity from `6.44 GiB` to `6.27 GiB`).
+3. **Sub-second infra is not the bottleneck**: Stock Substrate `v1.1.0` already completes 10-worker burst/suspend/resume/fork in `0.1-0.9s` vs `100-480s` LLM turns in `bench_hard`, so maintaining 3 custom forked Substrate images for a `-28 to -54 ms` saturation-only win is not worth the drift. If upstreamed selectively, `objectstore-plugin` `CopyPrefix 8 -> 32` and `workercache` stale-cache retry at >90% pool saturation are the two pieces with verified live signal.
