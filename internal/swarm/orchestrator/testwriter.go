@@ -132,6 +132,7 @@ func (o *Orchestrator) startTestWriter(
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       "w-test",
 			Role:           "test-writer",
+			Agent:          o.agentForRole("test-writer"),
 			Prompt:         prompt,
 			WorkDir:        wt,
 			BaseSHA:        baseSHA,
@@ -233,6 +234,7 @@ func extractContractTest(ctx context.Context, wt, patch string) (string, error) 
 // swarm_contract_test.go is unconditionally removed from the repo and diff.
 func (o *Orchestrator) runContractTestBarrier(
 	ctx context.Context,
+	pb phaseBudget,
 	b board.Store,
 	g *gate.Gate,
 	budget *BudgetTracker,
@@ -258,6 +260,7 @@ func (o *Orchestrator) runContractTestBarrier(
 	vres := g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
 	if vres.Accepted && !needTakeover {
 		postBoardFinding(ctx, b, "contract tests (swarm_contract_test.go) passed under -race")
+		o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
 		cleanup()
 		return true, ""
 	}
@@ -291,6 +294,7 @@ func (o *Orchestrator) runContractTestBarrier(
 		wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       workerID,
 			Role:           "integrator",
+			Agent:          o.agentForRole("integrator"),
 			Prompt:         prompt,
 			WorkDir:        wt,
 			BaseSHA:        baseSHA,
@@ -350,6 +354,7 @@ func (o *Orchestrator) runContractTestBarrier(
 		vres = g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
 		if vres.Accepted {
 			postBoardFinding(ctx, b, fmt.Sprintf("contract tests passed under -race after %s", workerID))
+			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
 			cleanup()
 			return true, ""
 		}

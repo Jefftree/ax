@@ -299,3 +299,91 @@ func BenchmarkWork(b *testing.B) {
 		}
 	})
 }
+
+func TestGateProfileSummaryCapture(t *testing.T) {
+	repo := initTestRepo(t, map[string]string{
+		"go.mod": "module example.com/prof\n\ngo 1.22\n",
+		"work.go": `package prof
+
+func Work(n int) int {
+	buf := make([]int, n)
+	sum := 0
+	for i := range buf {
+		buf[i] = i
+		sum += buf[i]
+	}
+	return sum
+}
+`,
+		"work_test.go": `package prof
+
+import "testing"
+
+func TestWork(t *testing.T) {
+	if Work(10) != 45 {
+		t.Fatal("wrong sum")
+	}
+}
+
+func BenchmarkWork(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = Work(4096)
+	}
+}
+`,
+	})
+	b := board.NewMemoryStore()
+	defer b.Close()
+
+	g, err := New(context.Background(), Config{
+		RepoDir:     repo,
+		Mode:        ModeSpeculative,
+		RankBySpeed: true,
+		VerifyCmd:   []string{"go", "test", "./..."},
+		Env:         []string{"GOTOOLCHAIN=local"},
+		Board:       b,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	patch := makePatch(t, repo, "work.go", `package prof
+
+func Work(n int) int {
+	buf := make([]int, n)
+	sum := 0
+	for i := range buf {
+		buf[i] = i
+		sum += buf[i]
+	}
+	return sum
+}
+// touched
+`)
+	res := g.Submit(context.Background(), Submission{Worker: "spec-1", Patch: patch, Summary: "alloc impl"})
+	if !res.Accepted {
+		t.Fatalf("expected accepted, got %+v", res)
+	}
+	for _, want := range []string{"BenchmarkWork", "ns/op", "B/op", "allocs/op"} {
+		if !strings.Contains(res.ProfileSummary, want) {
+			t.Fatalf("ProfileSummary missing %q:\n%s", want, res.ProfileSummary)
+		}
+	}
+	findings, err := b.Read(context.Background(), 0, board.Filter{Kind: board.KindFinding})
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %+v (err=%v)", findings, err)
+	}
+	if !strings.Contains(findings[0].Body, "B/op") || findings[0].Metadata["profile_summary"] == "" {
+		t.Fatalf("board finding missing profile summary: body=%q meta=%v", findings[0].Body, findings[0].Metadata)
+	}
+
+	// Verify pprof top table extraction handles both populated and empty outputs.
+	sample := "File: t.test\nType: cpu\n      flat  flat%   sum%        cum   cum%\n     250ms   100%   100%      250ms   100%  example.com/prof.Work\n"
+	got := extractPprofTopTable(sample)
+	if !strings.Contains(got, "example.com/prof.Work") || strings.Contains(got, "File:") {
+		t.Fatalf("unexpected extracted pprof table:\n%s", got)
+	}
+	if empty := extractPprofTopTable("Showing nodes accounting for 0, 0% of 0 total\n"); empty != "" {
+		t.Fatalf("expected empty table for 0 samples, got %q", empty)
+	}
+}

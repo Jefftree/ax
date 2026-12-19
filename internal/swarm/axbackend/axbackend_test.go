@@ -799,3 +799,164 @@ func TestAXBackendH11ChunkTimeoutAndWorkerThinkingLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestAXBackendPerRoleAgentRouting(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"fast ok\",\"tokens\":50}\n"
+
+	dir := makeStarterDir(t)
+	b, err := New(Config{
+		AXClient:            axClient,
+		AgentClient:         agentClient,
+		Gateway:             "gemini-gw",
+		Agent:               "fast",
+		Model:               "gemini-2.5-flash",
+		ModelCoordinator:    "gemini-2.5-pro",
+		ModelWorker:         "gemini-2.5-flash",
+		ThinkingLevel:       "MEDIUM",
+		ThinkingLevelWorker: "LOW",
+		FastPreflight:       "go test ./...",
+		Image:               "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		UseFork:             true,
+		ReconnectBaseDelay:  time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Coordinator explicitly routed to agy -> runs via runSessionWorker (SendEvents + StreamEvents).
+	resCoord, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID:      "coordinator",
+		Role:          "coordinator",
+		Agent:         "agy",
+		AllowTextOnly: true,
+		Prompt:        "plan",
+		WorkDir:       dir,
+	})
+	if err != nil {
+		t.Fatalf("coordinator agy: %v", err)
+	}
+	if resCoord.Summary != "part1-part2" || resCoord.Tokens != 1234 {
+		t.Fatalf("unexpected agy coordinator result: %+v", resCoord)
+	}
+
+	// 2. Worker routed to fast (explicit or default) -> runs via runFastWorker (ExecSession).
+	resW1, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "w1",
+		Role:     "worker",
+		Agent:    "fast",
+		Prompt:   "code",
+		WorkDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("w1 fast: %v", err)
+	}
+	if resW1.Summary != "fast ok" || resW1.Tokens != 50 {
+		t.Fatalf("unexpected fast worker result: %+v", resW1)
+	}
+
+	// 3. Spec auditor routed to agy -> reuses agy base session and runs via runSessionWorker.
+	resRevAgy, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID:      "w-review",
+		Role:          "auditor",
+		Agent:         "agy",
+		AllowTextOnly: true,
+		MaxTurns:      4,
+		Prompt:        "audit",
+		WorkDir:       dir,
+	})
+	if err != nil {
+		t.Fatalf("w-review agy: %v", err)
+	}
+	if resRevAgy.Summary != "part1-part2" {
+		t.Fatalf("unexpected agy w-review result: %+v", resRevAgy)
+	}
+
+	// 4. Spec auditor routed to fast -> runs via runFastWorker with --allow-text-only, --max-turns 4, ModelCoordinator, no --preflight.
+	resRevFast, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID:      "w-review-fast",
+		Role:          "auditor",
+		Agent:         "fast",
+		AllowTextOnly: true,
+		MaxTurns:      4,
+		Prompt:        "audit fast",
+		WorkDir:       dir,
+	})
+	if err != nil {
+		t.Fatalf("w-review-fast: %v", err)
+	}
+	if resRevFast.Summary != "fast ok" {
+		t.Fatalf("unexpected fast w-review result: %+v", resRevFast)
+	}
+
+	// 5. Integrator routed to claude -> creates claude base session and runs via runSessionWorker.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "integrator-r1",
+		Role:     "integrator",
+		Agent:    "claude",
+		Prompt:   "integrate",
+		WorkDir:  dir,
+	}); err != nil {
+		t.Fatalf("integrator claude: %v", err)
+	}
+
+	// Expect 3 distinct base sessions (agy, fast, claude) and 5 forks (one per worker).
+	if len(mock.createReqs) != 3 {
+		t.Fatalf("createReqs = %d, want 3 base sessions (agy, fast, claude)", len(mock.createReqs))
+	}
+	baseAgents := map[string]*v1alpha1.CreateSessionRequest{}
+	for _, req := range mock.createReqs {
+		baseAgents[req.GetAgent()] = req
+	}
+	for _, a := range []string{"agy", "fast", "claude"} {
+		if _, ok := baseAgents[a]; !ok {
+			t.Fatalf("missing base session for agent %q; got %v", a, baseAgents)
+		}
+	}
+	// Verify agy base session received ModelCoordinator and AGY_MODEL env.
+	agyBase := baseAgents["agy"]
+	if agyBase.GetModel() != "gemini-2.5-pro" {
+		t.Fatalf("agy base model = %q, want gemini-2.5-pro", agyBase.GetModel())
+	}
+	sawAgyEnv := false
+	for _, e := range agyBase.GetEnv() {
+		if e.GetName() == "AGY_MODEL" && e.GetValue() == "gemini-2.5-pro" {
+			sawAgyEnv = true
+		}
+	}
+	if !sawAgyEnv {
+		t.Fatalf("agy base session missing AGY_MODEL=gemini-2.5-pro, got env=%v", agyBase.GetEnv())
+	}
+	if len(mock.forkReqs) != 5 {
+		t.Fatalf("forkReqs = %d, want 5", len(mock.forkReqs))
+	}
+	// SendEvents should have been called exactly 3 times (coordinator agy, w-review agy, integrator claude), never for fast.
+	if len(mock.sendReqs) != 3 {
+		t.Fatalf("sendReqs = %d, want 3 (only non-fast roles)", len(mock.sendReqs))
+	}
+	// Verify fast auditor ExecSession received --allow-text-only, --max-turns 4, --model gemini-2.5-pro, --thinking-level MEDIUM, and no --preflight.
+	var fastAuditorCmd string
+	for _, ec := range mock.execCalls {
+		if ec.stdin == "audit fast" {
+			fastAuditorCmd = strings.Join(ec.command, " ")
+		}
+	}
+	for _, want := range []string{"--allow-text-only", "--max-turns 4", "--model gemini-2.5-pro", "--thinking-level MEDIUM"} {
+		if !strings.Contains(fastAuditorCmd, want) {
+			t.Errorf("fast auditor cmd missing %q: %s", want, fastAuditorCmd)
+		}
+	}
+	if strings.Contains(fastAuditorCmd, "--preflight") {
+		t.Errorf("fast auditor should not receive --preflight: %s", fastAuditorCmd)
+	}
+
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// 5 worker sessions + 3 base sessions deleted.
+	if len(mock.deletedSessions) != 8 {
+		t.Fatalf("deletedSessions = %d, want 8", len(mock.deletedSessions))
+	}
+}

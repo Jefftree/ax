@@ -79,25 +79,27 @@ type Submission struct {
 // Result describes the outcome of verifying and (if collaborative) merging a
 // submission.
 type Result struct {
-	Accepted    bool          `json:"accepted"`
-	NewBaseSHA  string        `json:"new_base_sha,omitempty"`
-	Score       float64       `json:"score"`
-	Runtime     time.Duration `json:"runtime,omitempty"`
-	Stage       string        `json:"stage"`
-	Output      string        `json:"output,omitempty"`
-	Error       string        `json:"error,omitempty"`
-	Duration    time.Duration `json:"duration"`
-	SubmittedAt time.Time     `json:"submitted_at"`
+	Accepted       bool          `json:"accepted"`
+	NewBaseSHA     string        `json:"new_base_sha,omitempty"`
+	Score          float64       `json:"score"`
+	Runtime        time.Duration `json:"runtime,omitempty"`
+	ProfileSummary string        `json:"profile_summary,omitempty"`
+	Stage          string        `json:"stage"`
+	Output         string        `json:"output,omitempty"`
+	Error          string        `json:"error,omitempty"`
+	Duration       time.Duration `json:"duration"`
+	SubmittedAt    time.Time     `json:"submitted_at"`
 }
 
 // LeaderEntry records a passing speculative submission.
 type LeaderEntry struct {
-	Worker      string    `json:"worker"`
-	Summary     string    `json:"summary,omitempty"`
-	Score       float64   `json:"score"`
-	Patch       string    `json:"-"`
-	BaseSHA     string    `json:"base_sha"`
-	SubmittedAt time.Time `json:"submitted_at"`
+	Worker         string    `json:"worker"`
+	Summary        string    `json:"summary,omitempty"`
+	Score          float64   `json:"score"`
+	ProfileSummary string    `json:"profile_summary,omitempty"`
+	Patch          string    `json:"-"`
+	BaseSHA        string    `json:"base_sha"`
+	SubmittedAt    time.Time `json:"submitted_at"`
 }
 
 // Gate serializes patch verification and integration against a git repository.
@@ -323,8 +325,9 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 			return res
 		}
 		if g.cfg.RankBySpeed && !hasExplicitScore {
-			measuredDur, benchOut := g.measureSpeed(ctx, tmpDir, verifyDur)
+			measuredDur, benchOut, profileSummary := g.measureSpeed(ctx, tmpDir, verifyDur)
 			res.Runtime = measuredDur
+			res.ProfileSummary = profileSummary
 			if benchOut != "" {
 				if res.Output != "" && !strings.HasSuffix(res.Output, "\n") {
 					res.Output += "\n"
@@ -332,6 +335,10 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 				res.Output += benchOut
 			}
 			res.Score = ScoreFromElapsed(measuredDur)
+		} else if g.cfg.RankBySpeed && res.ProfileSummary == "" {
+			if benchLines := extractBenchLines(res.Output); benchLines != "" {
+				res.ProfileSummary = truncate(benchLines, maxProfileSummaryBytes)
+			}
 		}
 	}
 	if res.Score == 0 {
@@ -360,12 +367,13 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 
 	// Speculative mode: record on leaderboard.
 	entry := LeaderEntry{
-		Worker:      sub.Worker,
-		Summary:     sub.Summary,
-		Score:       res.Score,
-		Patch:       sub.Patch,
-		BaseSHA:     targetSHA,
-		SubmittedAt: start,
+		Worker:         sub.Worker,
+		Summary:        sub.Summary,
+		Score:          res.Score,
+		ProfileSummary: res.ProfileSummary,
+		Patch:          sub.Patch,
+		BaseSHA:        targetSHA,
+		SubmittedAt:    start,
 	}
 	prevBest := -1e308
 	if len(g.leaderboard) > 0 {
@@ -632,6 +640,10 @@ func (g *Gate) postSpeculativeResult(ctx context.Context, sub Submission, res Re
 		meta["runtime_ms"] = strconv.FormatFloat(float64(res.Runtime)/float64(time.Millisecond), 'f', 2, 64)
 		body = fmt.Sprintf("%s: PASS in %s (SCORE=%.4f)%s (%s)", sub.Worker, rt, res.Score, tag, fallbackSummary(sub.Summary))
 	}
+	if summary := strings.TrimSpace(res.ProfileSummary); summary != "" {
+		meta["profile_summary"] = summary
+		body += "\n" + truncate(summary, 1024)
+	}
 	_, _ = g.cfg.Board.Post(ctx, board.Entry{
 		Kind:     board.KindFinding,
 		From:     "gate",
@@ -780,30 +792,163 @@ func FormatRuntime(d time.Duration) string {
 	return "0ms"
 }
 
-func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.Duration) (time.Duration, string) {
+const (
+	maxProfileSummaryBytes = 2048
+	pprofTimeout           = 5 * time.Second
+)
+
+func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.Duration) (time.Duration, string, string) {
 	if isGoTestCmd(g.cfg.VerifyCmd) && hasGoMod(tmpDir) {
 		env := withLocalToolchain(g.cfg.Env)
 		timeout := min(g.cfg.VerifyTimeout, 30*time.Second)
-		if hasGoBenchmarks(tmpDir) {
+		benchPkgs := findBenchmarkPackages(tmpDir)
+		if len(benchPkgs) > 0 {
+			if len(benchPkgs) == 1 {
+				if profDir, derr := os.MkdirTemp("", "ax-swarm-prof-*"); derr == nil {
+					cpuProf := filepath.Join(profDir, "cpu.prof")
+					memProf := filepath.Join(profDir, "mem.prof")
+					testBin := filepath.Join(profDir, "bench.test")
+					bctx, cancel := context.WithTimeout(ctx, timeout)
+					out, err := runCmd(bctx, tmpDir, env, []string{
+						"go", "test", "-bench=.", "-benchmem", "-run=^$", "-benchtime=500ms",
+						"-cpuprofile=" + cpuProf, "-memprofile=" + memProf, "-o", testBin, benchPkgs[0],
+					})
+					cancel()
+					if err == nil {
+						if dur, ok := parseGoBenchDuration(out); ok {
+							summary := buildProfileSummary(ctx, tmpDir, env, out, cpuProf, memProf)
+							_ = os.RemoveAll(profDir)
+							return dur, out, summary
+						}
+					}
+					_ = os.RemoveAll(profDir)
+				}
+			}
 			bctx, cancel := context.WithTimeout(ctx, timeout)
-			out, err := runCmd(bctx, tmpDir, env, []string{"go", "test", "-bench=.", "-run=^$", "-benchtime=500ms", "./..."})
+			out, err := runCmd(bctx, tmpDir, env, []string{"go", "test", "-bench=.", "-benchmem", "-run=^$", "-benchtime=500ms", "./..."})
 			cancel()
 			if err == nil {
 				if dur, ok := parseGoBenchDuration(out); ok {
-					return dur, out
+					summary := buildProfileSummary(ctx, tmpDir, env, out, "", "")
+					return dur, out, summary
 				}
 			}
 		}
+
+		testPkgs := findGoTestPackages(tmpDir)
+		if len(testPkgs) == 1 {
+			if profDir, derr := os.MkdirTemp("", "ax-swarm-prof-*"); derr == nil {
+				cpuProf := filepath.Join(profDir, "cpu.prof")
+				memProf := filepath.Join(profDir, "mem.prof")
+				testBin := filepath.Join(profDir, "pkg.test")
+				tctx, cancel := context.WithTimeout(ctx, timeout)
+				t0 := time.Now()
+				_, err := runCmd(tctx, tmpDir, env, []string{
+					"go", "test", "-count=1",
+					"-cpuprofile=" + cpuProf, "-memprofile=" + memProf, "-o", testBin, testPkgs[0],
+				})
+				dur := time.Since(t0)
+				cancel()
+				if err == nil {
+					summary := buildProfileSummary(ctx, tmpDir, env, "", cpuProf, memProf)
+					_ = os.RemoveAll(profDir)
+					return dur, "", summary
+				}
+				_ = os.RemoveAll(profDir)
+			}
+		}
+
 		tctx, cancel := context.WithTimeout(ctx, timeout)
 		t0 := time.Now()
 		_, err := runCmd(tctx, tmpDir, env, []string{"go", "test", "-count=1", "./..."})
 		dur := time.Since(t0)
 		cancel()
 		if err == nil {
-			return dur, ""
+			return dur, "", ""
 		}
 	}
-	return verifyDur, ""
+	return verifyDur, "", ""
+}
+
+func buildProfileSummary(ctx context.Context, tmpDir string, env []string, benchOut, cpuProf, memProf string) string {
+	var sections []string
+	if benchLines := extractBenchLines(benchOut); benchLines != "" {
+		sections = append(sections, "Benchmark:\n"+benchLines)
+	}
+	if cpuTop := runPprofTop(ctx, tmpDir, env, cpuProf, false); cpuTop != "" {
+		sections = append(sections, "CPU top:\n"+cpuTop)
+	}
+	if memTop := runPprofTop(ctx, tmpDir, env, memProf, true); memTop != "" {
+		sections = append(sections, "Alloc top:\n"+memTop)
+	}
+	if len(sections) == 0 {
+		return ""
+	}
+	return truncate(strings.Join(sections, "\n"), maxProfileSummaryBytes)
+}
+
+func extractBenchLines(output string) string {
+	var lines []string
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if goBenchNsRe.MatchString(trimmed) {
+			lines = append(lines, trimmed)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func runPprofTop(ctx context.Context, tmpDir string, env []string, profPath string, allocSpace bool) string {
+	if profPath == "" {
+		return ""
+	}
+	info, err := os.Stat(profPath)
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	args := []string{"go", "tool", "pprof", "-top", "-nodecount=8"}
+	if allocSpace {
+		args = append(args, "-alloc_space")
+	}
+	args = append(args, profPath)
+
+	pctx, cancel := context.WithTimeout(ctx, pprofTimeout)
+	out, err := runCmd(pctx, tmpDir, env, args)
+	cancel()
+	if err != nil {
+		return ""
+	}
+	return extractPprofTopTable(out)
+}
+
+func extractPprofTopTable(out string) string {
+	lines := strings.Split(out, "\n")
+	headerIdx := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "flat") && strings.Contains(trimmed, "flat%") && strings.Contains(trimmed, "cum%") {
+			headerIdx = i
+			break
+		}
+	}
+	if headerIdx == -1 {
+		return ""
+	}
+	var kept []string
+	for _, line := range lines[headerIdx:] {
+		trimmed := strings.TrimRight(line, " \t\r")
+		if strings.TrimSpace(trimmed) == "" {
+			continue
+		}
+		kept = append(kept, trimmed)
+		if len(kept) >= 9 { // header + up to 8 nodes
+			break
+		}
+	}
+	if len(kept) <= 1 {
+		return ""
+	}
+	return strings.Join(kept, "\n")
 }
 
 func parseGoBenchDuration(output string) (time.Duration, bool) {
@@ -845,8 +990,8 @@ func withLocalToolchain(env []string) []string {
 	return out
 }
 
-func hasGoBenchmarks(dir string) bool {
-	found := false
+func findBenchmarkPackages(dir string) []string {
+	pkgSet := make(map[string]struct{})
 	fset := token.NewFileSet()
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -876,13 +1021,59 @@ func hasGoBenchmarks(dir string) bool {
 				continue
 			}
 			if len(fn.Type.Params.List) == 1 {
-				found = true
-				return filepath.SkipAll
+				pkgSet[relGoPkg(dir, filepath.Dir(p))] = struct{}{}
+				break
 			}
 		}
 		return nil
 	})
-	return found
+	return sortedKeys(pkgSet)
+}
+
+func findGoTestPackages(dir string) []string {
+	pkgSet := make(map[string]struct{})
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == ".ax" || name == ".uniharness" || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			if p != dir && strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		pkgSet[relGoPkg(dir, filepath.Dir(p))] = struct{}{}
+		return nil
+	})
+	return sortedKeys(pkgSet)
+}
+
+func relGoPkg(root, pkgDir string) string {
+	rel, err := filepath.Rel(root, pkgDir)
+	if err != nil || rel == "." {
+		return "."
+	}
+	return "./" + filepath.ToSlash(rel)
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ParseScore extracts the last numeric SCORE=<float> line from command output.
