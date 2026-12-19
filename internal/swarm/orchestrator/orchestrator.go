@@ -161,12 +161,29 @@ func isOptimizationPrompt(prompt string) bool {
 	return optPromptRe.MatchString(cleaned)
 }
 
+func isTrivialStubFunc(fn *ast.FuncDecl) bool {
+	if fn.Body == nil {
+		return false
+	}
+	if len(fn.Body.List) == 0 {
+		return true
+	}
+	if len(fn.Body.List) == 1 {
+		if _, ok := fn.Body.List[0].(*ast.ReturnStmt); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func hasNonStubGoFiles(repoDir string) bool {
 	var (
-		hasGoMod    bool
-		goFiles     int
-		hasRealFunc bool
-		fset        = token.NewFileSet()
+		hasGoMod       bool
+		goFiles        int
+		realFuncs      int
+		filesWithFuncs int
+		stubOnlyFiles  int
+		fset           = token.NewFileSet()
 	)
 	hasStub := false
 	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
@@ -207,9 +224,23 @@ func hasNonStubGoFiles(repoDir string) bool {
 				return filepath.SkipAll
 			}
 		}
+		fileFuncs := 0
+		fileReal := 0
 		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && len(fn.Body.List) >= 2 {
-				hasRealFunc = true
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			fileFuncs++
+			if !isTrivialStubFunc(fn) {
+				fileReal++
+				realFuncs++
+			}
+		}
+		if fileFuncs > 0 {
+			filesWithFuncs++
+			if fileReal == 0 {
+				stubOnlyFiles++
 			}
 		}
 		return nil
@@ -220,7 +251,13 @@ func hasNonStubGoFiles(repoDir string) bool {
 	if goFiles == 0 {
 		return !hasGoMod
 	}
-	return hasRealFunc
+	if realFuncs == 0 {
+		return false
+	}
+	// Greenfield packages often include a helper-only types.go (e.g. CompareValues)
+	// alongside pure-stub implementation files; treat the repo as stubs whenever
+	// at least half of its function-bearing Go files contain only trivial stubs.
+	return stubOnlyFiles*2 < filesWithFuncs
 }
 
 // WorkerTask describes a single worker execution unit.
@@ -612,7 +649,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	gateMode := gate.ModeCollaborative
 	rankBySpeed := false
-	isTournamentOpt := strat == StrategyTournament && isOptimizationPrompt(o.cfg.Prompt)
+	isTournamentOpt := strat == StrategyTournament && isOptimizationPrompt(o.cfg.Prompt) && hasNonStubGoFiles(o.cfg.RepoDir)
 	if strat == StrategySpeculative || isTournamentOpt {
 		gateMode = gate.ModeSpeculative
 		rankBySpeed = isOptimizationPrompt(o.cfg.Prompt)

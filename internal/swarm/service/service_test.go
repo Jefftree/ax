@@ -554,7 +554,10 @@ type fakeInProcAgentServer struct {
 	v1alpha1.UnimplementedAgentServiceServer
 	mu          sync.Mutex
 	createdIDs  []string
+	createdReqs []*v1alpha1.CreateSessionRequest
 	deletedIDs  []string
+	execCount   int
+	execSessIDs []string
 	lastExecReq *v1alpha1.ExecSessionRequest
 	execFiles   map[string]string
 	exitCode    int32
@@ -567,6 +570,7 @@ func (f *fakeInProcAgentServer) CreateSession(_ context.Context, req *v1alpha1.C
 	defer f.mu.Unlock()
 	id := req.GetSessionId()
 	f.createdIDs = append(f.createdIDs, id)
+	f.createdReqs = append(f.createdReqs, req)
 	return &v1alpha1.Session{Id: id, Atespace: req.GetAtespace()}, nil
 }
 
@@ -580,6 +584,8 @@ func (f *fakeInProcAgentServer) DeleteSession(_ context.Context, req *v1alpha1.D
 func (f *fakeInProcAgentServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.execCount++
+	f.execSessIDs = append(f.execSessIDs, req.GetSessionId())
 	f.lastExecReq = req
 	f.execFiles = make(map[string]string)
 	gz, err := gzip.NewReader(bytes.NewReader(req.GetStdin()))
@@ -665,15 +671,39 @@ func TestInProcClientsAndSandboxVerifyRunner(t *testing.T) {
 	if err == nil || !strings.Contains(out, "FAIL") {
 		t.Fatalf("expected failure output, got out=%q err=%v", out, err)
 	}
+
+	// Third sequential Verify call also reuses the single warm fast verifier session.
+	fakeAgent.exitCode = 0
+	fakeAgent.stdout = []byte("ok example.com/calc 0.02s\n")
+	out, err = runner.Run(ctx, dir, []string{"GOTOOLCHAIN=local"}, []string{"go", "vet", "./..."})
+	if err != nil || !strings.Contains(out, "ok example.com/calc") {
+		t.Fatalf("third verify call failed: out=%q err=%v", out, err)
+	}
 	if len(fakeAgent.createdIDs) != 1 {
-		t.Fatalf("expected 1 reused verifier session, got %d", len(fakeAgent.createdIDs))
+		t.Fatalf("expected 3 sequential Verify calls to create only 1 verifier session, got %d", len(fakeAgent.createdIDs))
+	}
+	if fakeAgent.execCount != 3 {
+		t.Fatalf("expected 3 ExecSession calls, got %d", fakeAgent.execCount)
+	}
+	for i, sid := range fakeAgent.execSessIDs {
+		if sid != fakeAgent.createdIDs[0] {
+			t.Fatalf("exec[%d] used session %q, want pooled session %q", i, sid, fakeAgent.createdIDs[0])
+		}
+	}
+	if fakeAgent.createdReqs[0].GetAgent() != "fast" {
+		t.Fatalf("verifier session agent = %q, want fast", fakeAgent.createdReqs[0].GetAgent())
+	}
+	// Verify script cleans /tmp/verify-* between calls without exec bypassing trap EXIT.
+	joinedCmd := strings.Join(fakeAgent.lastExecReq.GetCommand(), " ")
+	if !strings.Contains(joinedCmd, "rm -rf /tmp/verify-*") || strings.Contains(joinedCmd, `exec "$@"`) {
+		t.Fatalf("unexpected sandbox verify cleanup script: %s", joinedCmd)
 	}
 
 	if err := runner.Close(ctx); err != nil {
 		t.Fatalf("runner.Close: %v", err)
 	}
 	if len(fakeAgent.deletedIDs) != 1 || fakeAgent.deletedIDs[0] != fakeAgent.createdIDs[0] {
-		t.Fatalf("expected verifier session deleted, got %v", fakeAgent.deletedIDs)
+		t.Fatalf("expected verifier session deleted once, got %v", fakeAgent.deletedIDs)
 	}
 }
 

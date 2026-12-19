@@ -481,7 +481,7 @@ func TestWork(t *testing.T) { Work() }
 			switch task.WorkerID {
 			case "spec-1":
 				return WorkerResult{Summary: "medium", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "work.go"),
-					[]byte("package topt\n\nimport \"time\"\n\nfunc Work() { time.Sleep(15 * time.Millisecond) }\n"), 0o644)
+					[]byte("package topt\n\nimport \"time\"\n\nfunc Work() { time.Sleep(250 * time.Millisecond) }\n"), 0o644)
 			case "spec-2":
 				return WorkerResult{Summary: "fast", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "work.go"),
 					[]byte("package topt\n\nfunc Work() {}\n"), 0o644)
@@ -523,18 +523,26 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 		tasks[task.WorkerID] = task
 		mu.Unlock()
 		switch task.WorkerID {
-		case "b1", "b2", "b3":
+		case "b1":
 			return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "main.go"),
-				[]byte("package div\n\nfunc X() int { return 1 }\n"), 0o644)
+				[]byte("package div\n\nfunc X() int { return 2 }\n"), 0o644)
+		case "b2", "b3":
+			return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "main.go"),
+				[]byte("package div\n\nfunc X() int { return 3 }\n"), 0o644)
 		case "w-test":
 			return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
 				[]byte("package div\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { if X() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+		case "synth-r2":
+			return WorkerResult{Summary: "fixed X", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "main.go"),
+				[]byte("package div\n\nfunc X() int { return 1 }\n"), 0o644)
+		case "w-review":
+			return WorkerResult{Summary: `{"verdict":"PASS","gaps":[]}`, Tokens: 10}, nil
 		default:
 			return WorkerResult{}, nil
 		}
 	}}
 
-	withAudit := false
+	withAudit := true
 	orch, err := New(Config{
 		RepoDir:             repo,
 		Prompt:              "Implement X()=1.",
@@ -574,8 +582,356 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 		if tk.Temperature == nil || *tk.Temperature != wantTemp {
 			t.Errorf("%s temp = %v, want %v", id, tk.Temperature, wantTemp)
 		}
+		if !strings.Contains(tk.Prompt, "Write 1-2 files per tool call") {
+			t.Errorf("%s prompt missing incremental-write instruction", id)
+		}
 	}
-	check("b1", "gemini-4-neon", "MEDIUM", 0.0)
-	check("b2", "gemini-4-neon", "MEDIUM", 0.2)
+	// Phase-1 builders (b1, b2, b3) and w-test use ThinkingLevelWorker (LOW) to prevent
+	// Turn-1 MAX_TOKENS stalls, while Phase-2 synth-r2 and w-review keep ThinkingLevel (MEDIUM).
+	check("b1", "gemini-4-neon", "LOW", 0.0)
+	check("b2", "gemini-4-neon", "LOW", 0.2)
 	check("b3", "gemini-3-flash-preview", "LOW", 0.3)
+
+	if tw, ok := tasks["w-test"]; !ok || tw.ThinkingLevel != "LOW" || !strings.Contains(tw.Prompt, "Write 1-2 files per tool call") {
+		t.Fatalf("w-test expected ThinkingLevel=LOW + incremental-write rule, got ok=%v tl=%q", ok, tw.ThinkingLevel)
+	}
+	if sr, ok := tasks["synth-r2"]; !ok || sr.ThinkingLevel != "MEDIUM" {
+		t.Fatalf("synth-r2 expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, sr.ThinkingLevel)
+	}
+	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "MEDIUM" {
+		t.Fatalf("w-review expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, wr.ThinkingLevel)
+	}
+}
+
+func TestTournamentOptFalsePositiveGuard(t *testing.T) {
+	t.Run("h04-sql-mvcc-like starter stubs with < 500ms in prompt stay in tournament", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/sqlmvcc\n\ngo 1.22\n",
+			"types.go": `package sqlmvcc
+
+type Value struct{ Int int64 }
+
+func CompareValues(a, b Value) int {
+	if a.Int < b.Int {
+		return -1
+	}
+	if a.Int > b.Int {
+		return 1
+	}
+	return 0
+}
+`,
+			"btree.go":  "package sqlmvcc\n\ntype BTree struct{}\n\nfunc NewBTree(degree int) *BTree { return &BTree{} }\nfunc (b *BTree) Get(k Value) []uint64 { return nil }\n",
+			"engine.go": "package sqlmvcc\n\ntype Engine struct{}\n\nfunc NewEngine() *Engine { return &Engine{} }\n",
+			"lexer.go":  "package sqlmvcc\n\nfunc Tokenize(sql string) ([]string, error) { return nil, nil }\n",
+			"mvcc.go":   "package sqlmvcc\n\ntype Tx struct{}\n\nfunc (tx *Tx) Commit() error { return nil }\n",
+			"parser.go": "package sqlmvcc\n\nfunc Parse(sql string) error { return nil }\n",
+		})
+
+		var (
+			mu      sync.Mutex
+			workers []string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			workers = append(workers, task.WorkerID)
+			mu.Unlock()
+			switch task.WorkerID {
+			case "b1", "b2":
+				return WorkerResult{Summary: task.WorkerID, Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "engine.go"),
+					[]byte("package sqlmvcc\n\ntype Engine struct{ ready bool }\n\nfunc NewEngine() *Engine { return &Engine{ready: true} }\n"), 0o644)
+			case "w-test":
+				return WorkerResult{Summary: "tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
+					[]byte("package sqlmvcc\n\nimport \"testing\"\n\nfunc TestEngine(t *testing.T) { if NewEngine() == nil { t.Fatal(\"nil\") } }\n"), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := false
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement SQL engine with BTree index (500 lookups on 20,000 rows in < 500ms under -race).",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected tournament success on starter stubs, got %+v (workers=%v)", res, workers)
+		}
+		mu.Lock()
+		gotWorkers := append([]string(nil), workers...)
+		mu.Unlock()
+		joined := strings.Join(gotWorkers, ",")
+		if strings.Contains(joined, "spec-") {
+			t.Fatalf("greenfield starter stubs with < 500ms were misrouted to speculative: workers=%v", gotWorkers)
+		}
+		if !strings.Contains(joined, "b1") || !strings.Contains(joined, "w-test") {
+			t.Fatalf("expected tournament builders b1/b2 + w-test, got workers=%v", gotWorkers)
+		}
+	})
+
+	t.Run("h05-opt-columnar-like non-stub baseline routes to speculative", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/col\n\ngo 1.22\n",
+			"engine.go": `package col
+
+type Engine struct{ items []int }
+
+func NewEngine(n int) *Engine {
+	items := make([]int, n)
+	for i := range items {
+		items[i] = i
+	}
+	return &Engine{items: items}
+}
+
+func (e *Engine) Sum() int {
+	total := 0
+	for _, v := range e.items {
+		total += v
+	}
+	return total
+}
+`,
+			"engine_test.go": `package col
+
+import "testing"
+
+func TestSum(t *testing.T) {
+	if got := NewEngine(5).Sum(); got != 10 {
+		t.Fatalf("got %d want 10", got)
+	}
+}
+`,
+		})
+
+		var (
+			mu      sync.Mutex
+			workers []string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			workers = append(workers, task.WorkerID)
+			mu.Unlock()
+			switch task.WorkerID {
+			case "spec-1", "spec-2":
+				fast := `package col
+
+type Engine struct{ n int }
+
+func NewEngine(n int) *Engine { return &Engine{n: n} }
+func (e *Engine) Sum() int { return e.n * (e.n - 1) / 2 }
+`
+				return WorkerResult{Summary: "closed form", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "engine.go"), []byte(fast), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		orch, err := New(Config{
+			RepoDir:   repo,
+			Prompt:    "Optimize Engine.Sum to run in < 35ms.",
+			Strategy:  StrategyTournament,
+			Workers:   2,
+			Rounds:    1,
+			VerifyCmd: []string{"go", "test", "./..."},
+			Env:       []string{"GOTOOLCHAIN=local"},
+			Backend:   backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected speculative optimization success, got %+v (workers=%v)", res, workers)
+		}
+		mu.Lock()
+		gotWorkers := append([]string(nil), workers...)
+		mu.Unlock()
+		joined := strings.Join(gotWorkers, ",")
+		if !strings.Contains(joined, "spec-1") || strings.Contains(joined, "b1") {
+			t.Fatalf("expected non-stub optimization repo to route to speculative, got workers=%v", gotWorkers)
+		}
+	})
+}
+
+func TestTournamentWTestFailureFallbackAndAPIDrift(t *testing.T) {
+	t.Run("when w-test fails, ranks builders by API+build+vet and runs w-review+integrator-audit instead of 0/0 synth", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/fb\n\ngo 1.22\n",
+			"stream.go": `package fb
+
+type Stream struct{ ID uint32 }
+
+func NewStream(id uint32) *Stream { return &Stream{ID: id} }
+`,
+		})
+
+		var (
+			mu         sync.Mutex
+			sawReview  bool
+			sawAudit   bool
+			sawSynthR2 bool
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1":
+				// Compiles, but drifts NewStream signature!
+				drifted := `package fb
+
+type Stream struct{ ID uint32 }
+
+func NewStream(id uint32, extra int) *Stream { return &Stream{ID: id} }
+`
+				return WorkerResult{Summary: "b1 drifted", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(drifted), 0o644)
+			case "b2":
+				// Compiles, preserves NewStream signature, and passes go vet!
+				clean := `package fb
+
+type Stream struct{ ID uint32; active bool }
+
+func NewStream(id uint32) *Stream { return &Stream{ID: id, active: true} }
+`
+				return WorkerResult{Summary: "b2 clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(clean), 0o644)
+			case "w-test":
+				return WorkerResult{Tokens: 10}, context.DeadlineExceeded
+			case "synth-r2":
+				mu.Lock()
+				sawSynthR2 = true
+				mu.Unlock()
+				return WorkerResult{}, nil
+			case "w-review":
+				mu.Lock()
+				sawReview = true
+				mu.Unlock()
+				return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Add exported IsActive helper"]}`, Tokens: 15}, nil
+			case "integrator-audit":
+				mu.Lock()
+				sawAudit = true
+				mu.Unlock()
+				audited := `package fb
+
+type Stream struct{ ID uint32; active bool }
+
+func NewStream(id uint32) *Stream { return &Stream{ID: id, active: true} }
+func (s *Stream) IsActive() bool { return s.active }
+`
+				return WorkerResult{Summary: "added IsActive", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(audited), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := true
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement Stream with NewStream(id uint32) *Stream.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WallBudget:      180 * time.Second,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected fallback tournament success, got %+v", res)
+		}
+		if res.BestWorker != "b2" {
+			t.Fatalf("BestWorker = %q, want b2 (API-clean over drifted b1)", res.BestWorker)
+		}
+		mu.Lock()
+		gotReview, gotAudit, gotSynth := sawReview, sawAudit, sawSynthR2
+		mu.Unlock()
+		if !gotReview || !gotAudit || gotSynth {
+			t.Fatalf("got review=%v audit=%v synth=%v, want true/true/false", gotReview, gotAudit, gotSynth)
+		}
+		raw, _ := os.ReadFile(filepath.Join(repo, "stream.go"))
+		if !strings.Contains(string(raw), "IsActive()") {
+			t.Fatalf("expected integrator-audit fix persisted, got:\n%s", string(raw))
+		}
+	})
+
+	t.Run("when all Phase-1 builders drift API, synth-r2 receives API DRIFT and repairs it", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/drift\n\ngo 1.22\n",
+			"stream.go": `package drift
+
+type Stream struct{ ID uint32 }
+
+func NewStream(id uint32) *Stream { return &Stream{ID: id} }
+`,
+		})
+
+		var (
+			mu          sync.Mutex
+			synthPrompt string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			switch task.WorkerID {
+			case "b1", "b2":
+				drifted := `package drift
+
+type Stream struct{ ID uint32 }
+
+func NewStream(id uint32, win int64) *Stream { return &Stream{ID: id} }
+`
+				return WorkerResult{Summary: "drifted", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(drifted), 0o644)
+			case "w-test":
+				return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
+					[]byte("package drift\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) { if NewStream(1).ID != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+			case "synth-r2":
+				mu.Lock()
+				synthPrompt = task.Prompt
+				mu.Unlock()
+				repaired := `package drift
+
+type Stream struct{ ID uint32; win int64 }
+
+func NewStream(id uint32) *Stream { return newStreamInternal(id, 65535) }
+func newStreamInternal(id uint32, win int64) *Stream { return &Stream{ID: id, win: win} }
+`
+				return WorkerResult{Summary: "repaired API drift", Tokens: 30}, os.WriteFile(filepath.Join(task.WorkDir, "stream.go"), []byte(repaired), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := false
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Implement NewStream.",
+			Strategy:        StrategyTournament,
+			Workers:         2,
+			WithSpecAuditor: &withAudit,
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "synth-r2" {
+			t.Fatalf("expected synth-r2 to repair API drift and succeed, got %+v", res)
+		}
+		mu.Lock()
+		gotPrompt := synthPrompt
+		mu.Unlock()
+		if !strings.Contains(gotPrompt, "API DRIFT: exported func NewStream changed") {
+			t.Fatalf("synth-r2 prompt missing API DRIFT diagnostic:\n%s", gotPrompt)
+		}
+	})
 }

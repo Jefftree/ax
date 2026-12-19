@@ -38,6 +38,9 @@ const (
 	maxCrossPollinationDiffBytes  = 24 * 1024
 	minTournamentSynthR3Remaining = 90 * time.Second
 	tournamentEvalCmdTimeout      = 60 * time.Second
+	tournamentVetCmdTimeout       = 20 * time.Second
+
+	tournamentIncrementalWriteRule = "Write 1-2 files per tool call (starting with core types and data structures, then remaining modules) and run go build incrementally. NEVER attempt to write the entire 6-file package in a single Turn-1 response."
 )
 
 var (
@@ -47,16 +50,21 @@ var (
 
 // testMatrix captures the per-test pass/fail results for one candidate build.
 type testMatrix struct {
-	compiles     bool
-	testCompiles bool
-	testCmdOK    bool
-	hasDataRace  bool
-	passedTests  map[string]bool
-	failedTests  []string
-	passCount    int
-	totalCount   int
-	output       string
-	errMsg       string
+	compiles      bool
+	testCompiles  bool
+	testCmdOK     bool
+	hasDataRace   bool
+	apiViolations []string
+	vetOK         bool
+	vetIssues     int
+	vetOutput     string
+	diffIssues    int
+	passedTests   map[string]bool
+	failedTests   []string
+	passCount     int
+	totalCount    int
+	output        string
+	errMsg        string
 }
 
 type tournamentCandidate struct {
@@ -172,6 +180,7 @@ func looksLikeGoCompileError(output string) bool {
 
 func isTournamentAllPass(m testMatrix) bool {
 	return m.compiles &&
+		len(m.apiViolations) == 0 &&
 		m.testCompiles &&
 		m.testCmdOK &&
 		!m.hasDataRace &&
@@ -181,13 +190,19 @@ func isTournamentAllPass(m testMatrix) bool {
 }
 
 // isTournamentImproved returns true strictly when next improves over prev
-// without ever degrading compilation.
+// without ever degrading compilation or exported API cleanliness.
 func isTournamentImproved(prev, next testMatrix) bool {
 	if prev.compiles && !next.compiles {
 		return false
 	}
 	if !prev.compiles && next.compiles {
 		return true
+	}
+	if len(prev.apiViolations) == 0 && len(next.apiViolations) > 0 {
+		return false
+	}
+	if len(next.apiViolations) != len(prev.apiViolations) {
+		return len(next.apiViolations) < len(prev.apiViolations)
 	}
 	if next.passCount != prev.passCount {
 		return next.passCount > prev.passCount
@@ -204,6 +219,12 @@ func isTournamentImproved(prev, next testMatrix) bool {
 	if len(next.failedTests) != len(prev.failedTests) {
 		return len(next.failedTests) < len(prev.failedTests)
 	}
+	if next.vetOK != prev.vetOK {
+		return next.vetOK
+	}
+	if next.vetIssues != prev.vetIssues {
+		return next.vetIssues < prev.vetIssues
+	}
 	return false
 }
 
@@ -212,6 +233,14 @@ func rankTournamentCandidates(cands []tournamentCandidate) {
 		a, b := cands[i].matrix, cands[j].matrix
 		if a.compiles != b.compiles {
 			return a.compiles
+		}
+		aCleanAPI := len(a.apiViolations) == 0
+		bCleanAPI := len(b.apiViolations) == 0
+		if aCleanAPI != bCleanAPI {
+			return aCleanAPI
+		}
+		if len(a.apiViolations) != len(b.apiViolations) {
+			return len(a.apiViolations) < len(b.apiViolations)
 		}
 		if a.passCount != b.passCount {
 			return a.passCount > b.passCount
@@ -228,12 +257,21 @@ func rankTournamentCandidates(cands []tournamentCandidate) {
 		if len(a.failedTests) != len(b.failedTests) {
 			return len(a.failedTests) < len(b.failedTests)
 		}
+		if a.vetOK != b.vetOK {
+			return a.vetOK
+		}
+		if a.vetIssues != b.vetIssues {
+			return a.vetIssues < b.vetIssues
+		}
+		if a.diffIssues != b.diffIssues {
+			return a.diffIssues < b.diffIssues
+		}
 		return cands[i].order < cands[j].order
 	})
 }
 
 func tournamentScore(m testMatrix) float64 {
-	if !m.compiles {
+	if !m.compiles || len(m.apiViolations) > 0 {
 		return 0.0
 	}
 	if m.totalCount > 0 {
@@ -262,11 +300,13 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 		n = maxTournamentBuilders
 	}
 	primaryModel := o.primaryModel()
-	primaryTL := strings.TrimSpace(o.cfg.ThinkingLevel)
 	workerModel := strings.TrimSpace(o.cfg.ModelWorker)
 	if workerModel == "" {
 		workerModel = primaryModel
 	}
+	// Phase-1 builders run with ThinkingLevelWorker (when set, e.g. LOW) to avoid
+	// 180s+ Turn-1 MAX_TOKENS stalls, reserving ThinkingLevel (MEDIUM) for Phase-2
+	// synthesis (synth-r2/synth-r3) and adversarial spec audit (w-review).
 	workerTL := o.thinkingLevelForRole("worker")
 
 	all := []tournamentBuilderSpec{
@@ -275,7 +315,7 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			name:          "Clean Minimal Modular",
 			focus:         "Implement the complete Go package cleanly with simple, idiomatic, modular code, crystal-clear data flow, and zero unnecessary abstractions. Verify every exported API signature and requirement in PROMPT.md.",
 			temp:          0.0,
-			thinkingLevel: primaryTL,
+			thinkingLevel: workerTL,
 			model:         primaryModel,
 		},
 		{
@@ -283,7 +323,7 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			name:          "Concurrency-First & Defensive Edge-Cases",
 			focus:         "Design lock hierarchy, lifecycle/shutdown ordering, boundary conditions, error semantics, and go test -race memory safety first, then implement every requirement in PROMPT.md defensively.",
 			temp:          0.2,
-			thinkingLevel: primaryTL,
+			thinkingLevel: workerTL,
 			model:         primaryModel,
 		},
 		{
@@ -317,6 +357,7 @@ func (o *Orchestrator) runTournament(
 ) {
 	origSHA := g.OrigBaseSHA()
 	origTestFiles := g.OrigTestFiles()
+	origAPI := g.OrigAPI()
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	specs := o.tournamentBuilderSpecs()
 
@@ -522,7 +563,7 @@ func (o *Orchestrator) runTournament(
 			defer evalWG.Done()
 			evalCtx, cancel := context.WithTimeout(evalBaseCtx, tournamentEvalCmdTimeout*2)
 			defer cancel()
-			prodPatch, cleanedTest, mat, ok := o.evaluateTournamentBuilder(evalCtx, origSHA, origTestFiles, contractTestContent, r.patch)
+			prodPatch, cleanedTest, mat, ok := o.evaluateTournamentBuilder(evalCtx, origSHA, origTestFiles, origAPI, contractTestContent, r.patch)
 			if !ok {
 				recordErr(r.spec.id, mat.errMsg)
 				rejected.Add(1)
@@ -565,16 +606,20 @@ func (o *Orchestrator) runTournament(
 	postBoardFinding(ctx, b, formatTournamentMatrixSummary(candidates))
 
 	// Commit Round-1 winner's clean production patch onto staging branch.
+	// If every Round-1 candidate drifted the starter API, allow seeding the
+	// best compiling candidate here so synth-r2 gets a chance to repair the
+	// exported API contract (strictly enforced in synth-r2 and final Verify).
 	commitCtx := ctx
 	if commitCtx.Err() != nil {
 		commitCtx = context.WithoutCancel(ctx)
 	}
 	gres := g.Submit(commitCtx, gate.Submission{
-		Worker:     best.worker,
-		BaseSHA:    origSHA,
-		Patch:      best.patch,
-		Summary:    best.summary,
-		SkipVerify: true,
+		Worker:       best.worker,
+		BaseSHA:      origSHA,
+		Patch:        best.patch,
+		Summary:      best.summary,
+		SkipVerify:   true,
+		SkipAPICheck: len(best.matrix.apiViolations) > 0,
 	})
 	if !gres.Accepted {
 		res.Rejected = int(rejected.Load()) + 1
@@ -602,10 +647,24 @@ func (o *Orchestrator) runTournament(
 		}
 	}
 
+	testFreeNoContract := !contractInstalled &&
+		best.matrix.compiles &&
+		len(best.matrix.apiViolations) == 0 &&
+		best.matrix.totalCount == 0 &&
+		best.matrix.testCmdOK
+
 	if isTournamentAllPass(best.matrix) {
-		// Case A: Round-1 winner compiles and passes 100% of contract tests.
+		// Case A1: Round-1 winner compiles cleanly with 0 API drift and passes 100% of tests.
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament winner %s passed %d/%d tests under -race", best.worker, best.matrix.passCount, best.matrix.totalCount))
-		if contractInstalled && o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
+		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
+			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
+		}
+	} else if testFreeNoContract {
+		// Case A2: w-test failed/timed out on a test-free repo. Avoid wasting Phase 2
+		// on a 0/0 synth round; run w-review + integrator-audit directly against the
+		// best compiling, API-clean builder ranked via build + API + vet + diff heuristics.
+		postBoardFinding(ctx, b, fmt.Sprintf("tournament w-test unavailable; running w-review + integrator-audit directly on top compiling builder %s (vet_ok=%v)", best.worker, best.matrix.vetOK))
+		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
 			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
 		}
 	} else {
@@ -614,24 +673,32 @@ func (o *Orchestrator) runTournament(
 			if exceeded, _ := budget.Exceeded(); !exceeded {
 				best, contractTestContent = o.runTournamentSynthRound(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
-					2, origSHA, origTestFiles, best, candidates, contractTestContent, contractInstalled, &merged, &rejected,
+					2, origSHA, origTestFiles, origAPI, best, candidates, contractTestContent, contractInstalled, &merged, &rejected,
 				)
 			}
 		}
 
-		// Optional Round 3 (synth-r3) when >= 90s remains and failures persist.
-		if !isTournamentAllPass(best.matrix) && ctx.Err() == nil {
+		// Optional Round 3 (synth-r3) when >= 90s remains and failures or API drift persist.
+		resolvedTestFree := !contractInstalled &&
+			best.matrix.compiles &&
+			len(best.matrix.apiViolations) == 0 &&
+			best.matrix.totalCount == 0 &&
+			best.matrix.testCmdOK
+		if !isTournamentAllPass(best.matrix) && !resolvedTestFree && ctx.Err() == nil {
 			if exceeded, _ := budget.Exceeded(); !exceeded {
 				if !pb.enabled || pb.remaining(time.Now()) >= minTournamentSynthR3Remaining {
 					best, contractTestContent = o.runTournamentSynthRound(
 						ctx, b, g, budget, boardURL, liveBoardURL, token,
-						3, origSHA, origTestFiles, best, candidates, contractTestContent, contractInstalled, &merged, &rejected,
+						3, origSHA, origTestFiles, origAPI, best, candidates, contractTestContent, contractInstalled, &merged, &rejected,
 					)
 				}
 			}
 		}
 
-		if isTournamentAllPass(best.matrix) && contractInstalled && o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
+		readyForAudit := best.matrix.compiles &&
+			len(best.matrix.apiViolations) == 0 &&
+			(isTournamentAllPass(best.matrix) || (!contractInstalled && best.matrix.totalCount == 0 && best.matrix.testCmdOK))
+		if readyForAudit && o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
 			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged)
 		}
 	}
@@ -653,11 +720,15 @@ func (o *Orchestrator) runTournament(
 		res.Success = true
 		return
 	}
-	if best.matrix.compiles || len(o.cfg.VerifyCmd) == 0 {
+	if (best.matrix.compiles && len(best.matrix.apiViolations) == 0) || len(o.cfg.VerifyCmd) == 0 {
 		res.Success = true
 		return
 	}
 	res.Success = false
+	if len(best.matrix.apiViolations) > 0 {
+		res.Error = "tournament best candidate violated exported API contract: " + truncateError(gate.FormatAPIViolations(best.matrix.apiViolations), 1024)
+		return
+	}
 	res.Error = "tournament best candidate failed to compile: " + truncateError(best.matrix.output, 1024)
 }
 
@@ -665,6 +736,7 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	ctx context.Context,
 	origSHA string,
 	origTestFiles map[string]struct{},
+	origAPI gate.OrigAPISnapshot,
 	contractTestContent string,
 	rawPatch string,
 ) (prodPatch string, cleanedContractTest string, mat testMatrix, ok bool) {
@@ -700,27 +772,48 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 		}
 	}
 
+	apiViolations := gate.CheckExportedAPI(origAPI, wt)
+
 	prodPatch, perr := gate.CaptureDiff(ctx, wt)
 	if perr != nil || strings.TrimSpace(prodPatch) == "" {
 		return "", "", testMatrix{errMsg: "empty production patch after stripping test files"}, false
 	}
+	diffIssues := countDiffLintIssues(prodPatch)
 
 	if !prodCompiles {
+		out := buildOut
+		if len(apiViolations) > 0 {
+			out = gate.FormatAPIViolations(apiViolations) + "\n\n" + out
+		}
 		return prodPatch, "", testMatrix{
-			compiles:    false,
-			passedTests: make(map[string]bool),
-			output:      buildOut,
-			errMsg:      "go build ./... failed",
+			compiles:      false,
+			apiViolations: apiViolations,
+			diffIssues:    diffIssues,
+			passedTests:   make(map[string]bool),
+			output:        out,
+			errMsg:        "go build ./... failed",
 		}, true
 	}
 
 	if !hasGo {
 		return prodPatch, "", testMatrix{
-			compiles:     true,
-			testCompiles: true,
-			testCmdOK:    true,
-			passedTests:  make(map[string]bool),
+			compiles:      true,
+			testCompiles:  true,
+			testCmdOK:     true,
+			vetOK:         true,
+			apiViolations: apiViolations,
+			diffIssues:    diffIssues,
+			passedTests:   make(map[string]bool),
 		}, true
+	}
+
+	// Run go vet ./... before installing w-test so compiling builders can be
+	// ranked cleanly even when w-test fails or times out.
+	vetOut, vetErr := o.runEvalCmd(ctx, wt, env, tournamentVetCmdTimeout, "go", "vet", "./...")
+	vetOK := vetErr == nil
+	vetIssues := 0
+	if !vetOK {
+		vetIssues = countVetIssues(vetOut)
 	}
 
 	wroteContract := false
@@ -749,6 +842,14 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	}
 
 	mat = parseGoTestMatrix(testOut, true, testErr)
+	mat.apiViolations = apiViolations
+	mat.vetOK = vetOK
+	mat.vetIssues = vetIssues
+	mat.vetOutput = strings.TrimSpace(vetOut)
+	mat.diffIssues = diffIssues
+	if len(apiViolations) > 0 {
+		mat.output = gate.FormatAPIViolations(apiViolations) + "\n\n" + mat.output
+	}
 	return prodPatch, cleanedContractTest, mat, true
 }
 
@@ -761,6 +862,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 	round int,
 	origSHA string,
 	origTestFiles map[string]struct{},
+	origAPI gate.OrigAPISnapshot,
 	best tournamentCandidate,
 	allCandidates []tournamentCandidate,
 	contractTestContent string,
@@ -876,8 +978,16 @@ func (o *Orchestrator) runTournamentSynthRound(
 		return best, contractTestContent
 	}
 
+	synthAPIViolations := gate.CheckExportedAPI(origAPI, evalWT)
+	if len(synthAPIViolations) > 0 {
+		rejected.Add(1)
+		postBoardFinding(ctx, b, fmt.Sprintf("%s violated exported API contract (%s); rejected to preserve %s", workerID, truncateError(gate.FormatAPIViolations(synthAPIViolations), 240), best.worker))
+		return best, contractTestContent
+	}
+
 	var synthMatrix testMatrix
 	if hasGo {
+		vetOut, vetErr := o.runEvalCmd(ctx, evalWT, env, tournamentVetCmdTimeout, "go", "vet", "./...")
 		testOut, testErr := o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 		if testErr != nil {
 			if cleaned, cerr := gate.CleanUnusedImports(evalWT, testOut); cerr == nil && cleaned {
@@ -885,8 +995,13 @@ func (o *Orchestrator) runTournamentSynthRound(
 			}
 		}
 		synthMatrix = parseGoTestMatrix(testOut, true, testErr)
+		synthMatrix.vetOK = vetErr == nil
+		if !synthMatrix.vetOK {
+			synthMatrix.vetIssues = countVetIssues(vetOut)
+			synthMatrix.vetOutput = strings.TrimSpace(vetOut)
+		}
 	} else {
-		synthMatrix = testMatrix{compiles: true, testCompiles: true, testCmdOK: true, passedTests: make(map[string]bool)}
+		synthMatrix = testMatrix{compiles: true, testCompiles: true, testCmdOK: true, vetOK: true, passedTests: make(map[string]bool)}
 	}
 
 	if !isTournamentImproved(best.matrix, synthMatrix) {
@@ -959,6 +1074,8 @@ func buildTournamentBuilderPrompt(rootPrompt, starterSection string, spec tourna
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
 	fmt.Fprintf(&sb, "\nTournament builder role (%s — %s): implement the ENTIRE cohesive Go package yourself in this isolated workspace.\nFocus: %s\n", spec.id, spec.name, spec.focus)
+	fmt.Fprintf(&sb, "\nIncremental implementation rule: %s\n", tournamentIncrementalWriteRule)
+	sb.WriteString("Exported API rule: NEVER remove or alter the signature of any starter exported function, method, struct field, interface, type, const, or var (use unexported helpers if extra parameters are needed).\n")
 	if withLiveBoard {
 		fmt.Fprintf(&sb, "\n%s\n", liveBoardWorkerPromptHint)
 	}
@@ -974,6 +1091,7 @@ func buildTournamentTestWriterPrompt(rootPrompt, starterSection string, origTest
 	sb.WriteString("Your ONLY deliverable is a single thorough, self-contained Go test file at /workspace/swarm_contract_test.go.\n\n")
 	sb.WriteString("Strict rules:\n")
 	sb.WriteString("- Write ONLY /workspace/swarm_contract_test.go. Do NOT edit or create any non-test .go file, and NEVER create a nested go.mod.\n")
+	sb.WriteString("- " + tournamentIncrementalWriteRule + "\n")
 	sb.WriteString("- Use ONLY the exported API from PROMPT.md / starter files and the Go standard library (no third-party imports).\n")
 	sb.WriteString("- Match the exact package name declared in the starter .go files in /workspace.\n")
 	sb.WriteString("- Test every exported function, requirement, edge case, failure mode, and -race concurrency invariant in PROMPT.md.\n")
@@ -1009,6 +1127,12 @@ func buildTournamentSynthPrompt(
 	fmt.Fprintf(&sb, "\nTournament Round %d Cross-Pollination Synthesis: the current workspace contains winner %s (compiles=%v, passed %d/%d tests).\n",
 		round, best.worker, best.matrix.compiles, best.matrix.passCount, best.matrix.totalCount)
 
+	if len(best.matrix.apiViolations) > 0 {
+		sb.WriteString("\nExported API contract violations (MUST fix first — restore exact starter signatures):\n")
+		for _, v := range best.matrix.apiViolations {
+			sb.WriteString("- " + v + "\n")
+		}
+	}
 	if len(best.matrix.failedTests) > 0 {
 		fmt.Fprintf(&sb, "\nFailing tests: %s\n", strings.Join(best.matrix.failedTests, ", "))
 	}
@@ -1054,9 +1178,41 @@ func buildTournamentSynthPrompt(
 func formatTournamentMatrixSummary(cands []tournamentCandidate) string {
 	parts := make([]string, 0, len(cands))
 	for _, c := range cands {
-		parts = append(parts, fmt.Sprintf("%s=%d/%d(compiles=%v,race=%v)", c.worker, c.matrix.passCount, c.matrix.totalCount, c.matrix.compiles, c.matrix.hasDataRace))
+		parts = append(parts, fmt.Sprintf("%s=%d/%d(compiles=%v,api_drift=%d,vet=%v,race=%v)", c.worker, c.matrix.passCount, c.matrix.totalCount, c.matrix.compiles, len(c.matrix.apiViolations), c.matrix.vetOK, c.matrix.hasDataRace))
 	}
 	return fmt.Sprintf("tournament Round 1 matrix: %s; winner=%s", strings.Join(parts, ", "), cands[0].worker)
+}
+
+func countVetIssues(vetOut string) int {
+	count := 0
+	for _, line := range strings.Split(vetOut, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "vet:") {
+			continue
+		}
+		count++
+	}
+	if count == 0 {
+		return 1
+	}
+	return count
+}
+
+func countDiffLintIssues(patch string) int {
+	issues := 0
+	for _, line := range strings.Split(patch, "\n") {
+		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		lower := strings.ToLower(line[1:])
+		if strings.Contains(lower, "todo") ||
+			strings.Contains(lower, "fixme") ||
+			strings.Contains(lower, "not implemented") ||
+			strings.Contains(lower, "errnotimplemented") {
+			issues++
+		}
+	}
+	return issues
 }
 
 func applyPatchInDir(ctx context.Context, dir, patch string) (string, error) {

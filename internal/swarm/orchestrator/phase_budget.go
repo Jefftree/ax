@@ -28,6 +28,9 @@ const (
 	waveBudgetCap                 = 210 * time.Second
 	specRound1BudgetPercent       = 55
 	tournamentPhase1BudgetPercent = 55
+	auditorMinRemainingPercent    = 15
+	auditorMinRemainingCap        = 60 * time.Second
+	auditorMinRemainingFloor      = 45 * time.Second
 	auditorBudgetFloor            = 30 * time.Second
 	auditorBudgetCap              = 90 * time.Second
 	minBudgetForHardPhaseMin      = 120 * time.Second
@@ -168,14 +171,28 @@ func (p phaseBudget) tournamentPhase1Timeout(now time.Time) time.Duration {
 	return d
 }
 
-// hasSpecAuditorBudget reports whether at least 25% of the total wall budget
-// remains for running the adversarial spec auditor and optional repair pass.
+// specAuditorMinRemaining returns the minimum remaining wall budget required
+// to launch w-review: min(60s, 15% of total budget), floored at 45s on real
+// (>=120s) budgets.
+func (p phaseBudget) specAuditorMinRemaining() time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	threshold := min(auditorMinRemainingCap, p.total*auditorMinRemainingPercent/100)
+	if p.total >= minBudgetForHardPhaseMin && threshold < auditorMinRemainingFloor {
+		threshold = auditorMinRemainingFloor
+	}
+	return threshold
+}
+
+// hasSpecAuditorBudget reports whether enough wall budget remains to run the
+// adversarial spec auditor (w-review) and optional repair pass.
 func (p phaseBudget) hasSpecAuditorBudget(now time.Time) bool {
 	if !p.enabled {
 		return true
 	}
 	rem := p.remaining(now)
-	return rem > 0 && rem*4 >= p.total
+	return rem > 0 && rem >= p.specAuditorMinRemaining()
 }
 
 // auditorTimeout bounds w-review itself so it cannot starve integrator-audit,

@@ -74,13 +74,14 @@ type Config struct {
 
 // Submission is a single worker patch submitted to the gate.
 type Submission struct {
-	Worker     string            `json:"worker"`
-	BaseSHA    string            `json:"base_sha,omitempty"`
-	Patch      string            `json:"patch"`
-	Summary    string            `json:"summary,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
-	SkipVerify bool              `json:"skip_verify,omitempty"`
-	Priority   int               `json:"priority,omitempty"`
+	Worker       string            `json:"worker"`
+	BaseSHA      string            `json:"base_sha,omitempty"`
+	Patch        string            `json:"patch"`
+	Summary      string            `json:"summary,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	SkipVerify   bool              `json:"skip_verify,omitempty"`
+	SkipAPICheck bool              `json:"skip_api_check,omitempty"`
+	Priority     int               `json:"priority,omitempty"`
 }
 
 // Result describes the outcome of verifying and (if collaborative) merging a
@@ -118,6 +119,7 @@ type Gate struct {
 	origBaseSHA   string
 	baseSHA       string
 	origTestFiles map[string]struct{}
+	origAPI       OrigAPISnapshot
 	leaderboard   []LeaderEntry
 }
 
@@ -155,6 +157,7 @@ func New(ctx context.Context, cfg Config) (*Gate, error) {
 		origBaseSHA:   sha,
 		baseSHA:       sha,
 		origTestFiles: snapshotTestFilesAtCommit(ctx, cfg.RepoDir, sha),
+		origAPI:       snapshotExportedAPIAtCommit(ctx, cfg.RepoDir, sha),
 	}, nil
 }
 
@@ -184,6 +187,7 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 	}
 	g.mu.Lock()
 	targetSHA := g.baseSHA
+	origAPI := g.origAPI
 	g.mu.Unlock()
 
 	tmpDir, err := CreateWorktree(ctx, g.cfg.RepoDir, targetSHA)
@@ -193,6 +197,15 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 		return res
 	}
 	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
+
+	if violations := CheckExportedAPI(origAPI, tmpDir); len(violations) > 0 {
+		msg := FormatAPIViolations(violations)
+		res.Stage = "api_check"
+		res.Output = msg
+		res.Error = msg
+		res.Duration = time.Since(start)
+		return res
+	}
 
 	env := make([]string, 0, len(defaultEnv)+len(g.cfg.Env))
 	env = append(env, defaultEnv...)
@@ -260,6 +273,22 @@ func (g *Gate) OrigBaseSHA() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.origBaseSHA
+}
+
+// OrigAPI returns the exported Go API snapshot recorded at OrigBaseSHA.
+func (g *Gate) OrigAPI() OrigAPISnapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.origAPI
+}
+
+// CheckExportedAPI verifies worktreeDir against the exported Go API snapshot
+// recorded at OrigBaseSHA.
+func (g *Gate) CheckExportedAPI(worktreeDir string) []string {
+	g.mu.Lock()
+	orig := g.origAPI
+	g.mu.Unlock()
+	return CheckExportedAPI(orig, worktreeDir)
 }
 
 // Leaderboard returns a snapshot of passing speculative submissions ordered by
@@ -331,6 +360,17 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		res.Duration = time.Since(start)
 		g.postRejection(ctx, sub, res)
 		return res
+	}
+
+	// Stage 1b: enforce starter exported Go API contract.
+	if !sub.SkipAPICheck {
+		if violations := CheckExportedAPI(g.origAPI, tmpDir); len(violations) > 0 {
+			res.Stage = "api_check"
+			res.Error = FormatAPIViolations(violations)
+			res.Duration = time.Since(start)
+			g.postRejection(ctx, sub, res)
+			return res
+		}
 	}
 
 	// Stage 2: optional fast check.

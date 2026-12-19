@@ -880,10 +880,9 @@ func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, 
 		// Fall back to local runner when no in-process AgentClient is wired.
 		return nil, nil, nil
 	}
-	image := strings.TrimSpace(req.GetImage())
-	if image == "" {
-		image = firstNonEmpty(s.opts.DefaultFastImage, s.opts.DefaultImage)
-	}
+	// The verifier session always runs agent="fast", so prefer the slim
+	// AX_FAST_AGENT_IMAGE (pre-warmed /opt/go-cache) whenever configured.
+	image := firstNonEmpty(s.opts.DefaultFastImage, strings.TrimSpace(req.GetImage()), s.opts.DefaultImage)
 	fidelity := s.opts.DefaultFidelity
 	if f := strings.TrimSpace(req.GetFidelity()); f != "" {
 		if parsed, err := axbackend.ParseSnapshotFidelity(f); err == nil {

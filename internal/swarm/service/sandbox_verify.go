@@ -38,11 +38,15 @@ import (
 )
 
 const sandboxVerifyScript = `set -e
-VERDIR=$(mktemp -d /tmp/ax-verify-XXXXXX)
-trap 'rm -rf "$VERDIR"' EXIT
+rm -rf /tmp/verify-*
+VERDIR=$(mktemp -d /tmp/verify-XXXXXX)
+cleanup() { rm -rf "$VERDIR"; }
+trap cleanup EXIT
 tar -xzf - -C "$VERDIR"
 cd "$VERDIR"
-exec "$@"`
+rc=0
+"$@" || rc=$?
+exit "$rc"`
 
 // SandboxVerifyConfig configures a SandboxVerifyRunner that executes
 // verification commands inside an ephemeral debug-enabled AgentService session
@@ -60,12 +64,13 @@ type SandboxVerifyConfig struct {
 }
 
 // SandboxVerifyRunner streams worktree snapshots as tar.gz archives into a
-// warm ephemeral sandbox session and executes verification commands inside
-// isolated per-call temp directories.
+// single lazily-created warm verifier session per Swarm and executes
+// verification commands sequentially inside clean /tmp/verify-* directories.
 type SandboxVerifyRunner struct {
 	cfg SandboxVerifyConfig
 
-	mu        sync.Mutex
+	execMu    sync.Mutex // serializes verification execs on the pooled verifier session
+	mu        sync.Mutex // guards sessionID and closed
 	sessionID string
 	closed    bool
 }
@@ -88,15 +93,11 @@ func NewSandboxVerifyRunner(cfg SandboxVerifyConfig) (*SandboxVerifyRunner, erro
 }
 
 // Run satisfies gate.VerifyRunner by packing dir into an in-memory tar.gz
-// archive, sending it over ExecSession stdin, and running argv in an isolated
-// temp directory inside the sandbox.
+// archive, sending it over ExecSession stdin into the Swarm's pooled warm
+// verifier session, cleaning /tmp/verify-* between calls, and running argv.
 func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, argv []string) (string, error) {
 	if len(argv) == 0 {
 		return "", nil
-	}
-	sessID, err := r.ensureSession(ctx)
-	if err != nil {
-		return "", err
 	}
 	archive, err := tarDirGzip(dir)
 	if err != nil {
@@ -112,16 +113,31 @@ func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, arg
 	cmd = append(cmd, "sh", "-c", sandboxVerifyScript, "_")
 	cmd = append(cmd, argv...)
 
-	resp, err := r.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
-		Atespace:  r.cfg.Atespace,
-		SessionId: sessID,
-		Command:   cmd,
-		Cwd:       v1alpha1.DefaultWorkspacePath,
-		Stdin:     archive,
-		Env:       envMap,
-	})
-	if err != nil {
-		return "", fmt.Errorf("sandbox verify exec: %w", err)
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+
+	var resp *v1alpha1.ExecSessionResponse
+	for attempt := 0; attempt < 2; attempt++ {
+		sessID, serr := r.ensureSession(ctx)
+		if serr != nil {
+			return "", serr
+		}
+		resp, err = r.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+			Atespace:  r.cfg.Atespace,
+			SessionId: sessID,
+			Command:   cmd,
+			Cwd:       v1alpha1.DefaultWorkspacePath,
+			Stdin:     archive,
+			Env:       envMap,
+		})
+		if err != nil {
+			if attempt == 0 && status.Code(err) == codes.NotFound {
+				r.invalidateSession(sessID)
+				continue
+			}
+			return "", fmt.Errorf("sandbox verify exec: %w", err)
+		}
+		break
 	}
 	var out bytes.Buffer
 	out.Write(resp.GetStdout())
@@ -135,6 +151,14 @@ func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, arg
 		return out.String(), fmt.Errorf("sandbox verify exited %d", resp.GetExitCode())
 	}
 	return out.String(), nil
+}
+
+func (r *SandboxVerifyRunner) invalidateSession(sessID string) {
+	r.mu.Lock()
+	if r.sessionID == sessID {
+		r.sessionID = ""
+	}
+	r.mu.Unlock()
 }
 
 // Close deletes the ephemeral verification session if one was created.
