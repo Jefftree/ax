@@ -42,12 +42,19 @@ func main() {
 		}
 	}
 
+	defaultThinkingBudget := thinkingBudgetUnset
+	if raw := strings.TrimSpace(os.Getenv("AX_SWARM_THINKING_BUDGET")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			defaultThinkingBudget = v
+		}
+	}
+
 	workDir := flag.String("workdir", defaultEnv("AX_SWARM_WORKDIR", "."), "workspace root directory")
 	prompt := flag.String("prompt", "", "task prompt text")
 	promptFile := flag.String("prompt-file", "", "path to prompt file, or '-' for stdin (defaults to AX_SWARM_PROMPT env)")
 	model := flag.String("model", defaultEnv("AX_SWARM_MODEL", fastagent.DefaultModel), "Gemini model name")
 	temp := flag.Float64("temp", defaultTemp, "sampling temperature")
-	thinkingBudget := flag.Int("thinking-budget", thinkingBudgetUnset, "optional Gemini thinking budget (0 disables, -1 dynamic)")
+	thinkingBudget := flag.Int("thinking-budget", defaultThinkingBudget, "optional Gemini thinking budget (0 disables, -1 dynamic)")
 	maxOutputTokens := flag.Int("max-output-tokens", fastagent.DefaultMaxOutputTokens, "max output tokens per request")
 	maxTurns := flag.Int("max-turns", fastagent.DefaultMaxTurns, "max model turns")
 	maxTokens := flag.Int64("max-tokens", 0, "optional total token budget (0 = unlimited)")
@@ -93,6 +100,7 @@ func main() {
 		MaxTurns:        *maxTurns,
 		MaxTokens:       *maxTokens,
 		MaxContextChars: *maxContextChars,
+		Log:             os.Stderr,
 	})
 	if err != nil {
 		emitAndExit(fastagent.Result{Error: err.Error()}, 1)
@@ -146,6 +154,7 @@ func loadPrompt(inline, filePath string) (string, error) {
 func emitAndExit(res fastagent.Result, code int) {
 	raw, _ := json.Marshal(res)
 	fmt.Println(string(raw))
+	_ = os.Stdout.Sync()
 	os.Exit(code)
 }
 

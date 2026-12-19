@@ -24,9 +24,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -478,7 +480,7 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 	if strings.TrimSpace(args.Cmd) == "" {
 		return toolOutcome{name: "run_cmd", response: map[string]any{"error": "cmd is required"}}
 	}
-	exitCode, out, timedOut := t.execShell(ctx, args.Cmd, t.cmdTimeout)
+	exitCode, out, timedOut := t.execShell(ctx, ensureGoTestTimeout(args.Cmd), t.cmdTimeout)
 	resp := map[string]any{
 		"exit_code": exitCode,
 		"output":    out,
@@ -494,6 +496,15 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 	}
 }
 
+var goTestCmdRe = regexp.MustCompile(`(^|[;&|]\s*|&&\s*|\|\|\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*go\s+test)(\s|$)`)
+
+func ensureGoTestTimeout(command string) string {
+	if strings.Contains(command, "-timeout") || strings.Contains(command, "-test.timeout") {
+		return command
+	}
+	return goTestCmdRe.ReplaceAllString(command, "${1}${2} -timeout 15s${3}")
+}
+
 func (t *toolbox) execShell(ctx context.Context, command string, timeout time.Duration) (int, string, bool) {
 	if timeout <= 0 {
 		timeout = t.cmdTimeout
@@ -503,6 +514,14 @@ func (t *toolbox) execShell(ctx context.Context, command string, timeout time.Du
 
 	cmd := exec.CommandContext(runCtx, "sh", "-c", command)
 	cmd.Dir = t.root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf

@@ -107,6 +107,15 @@ var supportedAgents = map[string]agentProfile{
 		secretName:  "openai-api-secret",
 		secretKey:   "OPENAI_API_KEY",
 	},
+	"fast": {
+		name:        "fast",
+		envVar:      "GEMINI_API_KEY",
+		gatewayName: "uniharness-gemini",
+		hostname:    "generativelanguage.googleapis.com",
+		header:      "x-goog-api-key",
+		secretName:  model.DefaultSecretName,
+		secretKey:   model.DefaultSecretKey,
+	},
 }
 
 // TaskLifecycle is the subset of ax-server's Task and Gateway RPCs that
@@ -141,6 +150,9 @@ type UniharnessOptions struct {
 	// Image is the digest-pinned container image containing uniharness
 	// (Dockerfile.uniharness).
 	Image string
+	// FastImage is the optional digest-pinned container image used when
+	// CreateSessionRequest.agent == "fast" (defaults to Image when empty).
+	FastImage string
 	// RouterURL is the atenet-router base URL (for example
 	// https://atenet-router.ate-system.svc.cluster.local:443). Ignored when
 	// DialActor is set.
@@ -208,6 +220,7 @@ type UniharnessServer struct {
 	locker                  lock.Locker
 	tasks                   TaskLifecycle
 	image                   string
+	fastImage               string
 	dial                    ActorDialer
 	closeDialer             func()
 	execActor               ActorExecer
@@ -276,6 +289,7 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 		locker:                  opts.Locker,
 		tasks:                   tasks,
 		image:                   opts.Image,
+		fastImage:               opts.FastImage,
 		dial:                    dial,
 		closeDialer:             closeDialer,
 		execActor:               execActor,
@@ -401,11 +415,19 @@ func sessionKey(atespace, id string) string {
 // CreateSession implements v1alpha1.AgentServiceServer. It creates the session
 // record and its backing Task (in Suspended state until the first SendEvents).
 func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
-	if s.image == "" {
-		return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
-	}
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
+	}
+	agentName := req.GetAgent()
+	if agentName == "" {
+		agentName = defaultAgentName
+	}
+	taskImage := s.image
+	if agentName == "fast" && s.fastImage != "" {
+		taskImage = s.fastImage
+	}
+	if taskImage == "" {
+		return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
 	}
 	if errs := apivalidation.ValidateCreateSessionRequest(ctx, req); len(errs) > 0 {
 		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
@@ -416,13 +438,9 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	if req.GetTtlSeconds() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "ttl_seconds: must be non-negative")
 	}
-	agentName := req.GetAgent()
-	if agentName == "" {
-		agentName = defaultAgentName
-	}
 	profile, ok := supportedAgents[agentName]
 	if !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "agent: unsupported agent %q (want agy, claude, or codex)", agentName)
+		return nil, status.Errorf(codes.InvalidArgument, "agent: unsupported agent %q (want agy, claude, codex, or fast)", agentName)
 	}
 	id := req.GetSessionId()
 	if id == "" {
@@ -468,6 +486,8 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	var cmd []string
 	if len(req.GetCommands()) > 0 {
 		cmd = slices.Clone(req.GetCommands())
+	} else if profile.name == "fast" {
+		cmd = []string{"sleep", "infinity"}
 	} else {
 		cmd = []string{
 			uniharnessBinary,
@@ -506,7 +526,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		},
 		Spec: &v1alpha1.TaskSpec{
 			Profile: &v1alpha1.Profile{
-				Image:            s.image,
+				Image:            taskImage,
 				Resources:        req.SessionResources(),
 				SnapshotFidelity: fidelity,
 			},
@@ -516,7 +536,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 			SourceTag: req.GetSourceTag(),
 			Env:       envVars,
 			SessionId: id,
-			Debug:     req.GetDebug(),
+			Debug:     req.GetDebug() || profile.name == "fast",
 		},
 	}
 	if _, err := s.tasks.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: task}); err != nil {

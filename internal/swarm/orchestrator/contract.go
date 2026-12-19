@@ -73,17 +73,19 @@ func (o *Orchestrator) planContractFirst(
 	defer removeWorktree(o.cfg.RepoDir, wt)
 
 	files := listRepoFiles(o.cfg.RepoDir)
-	coordPrompt := buildCoordinatorPrompt(o.cfg.Prompt, files, o.cfg.Workers)
+	starterSection := FormatStarterFiles(o.cfg.RepoDir)
+	coordPrompt := buildCoordinatorPrompt(o.cfg.Prompt, files, starterSection, o.cfg.Workers)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
-		WorkerID:    "coordinator",
-		Role:        "coordinator",
-		Prompt:      coordPrompt,
-		WorkDir:     wt,
-		BaseSHA:     baseSHA,
-		BoardURL:    boardURL,
-		Token:       token,
-		Model:       o.cfg.ModelCoordinator,
-		Temperature: o.cfg.Temperature,
+		WorkerID:       "coordinator",
+		Role:           "coordinator",
+		Prompt:         coordPrompt,
+		WorkDir:        wt,
+		BaseSHA:        baseSHA,
+		BoardURL:       boardURL,
+		Token:          token,
+		Model:          o.cfg.ModelCoordinator,
+		Temperature:    o.cfg.Temperature,
+		ThinkingBudget: o.cfg.ThinkingBudget,
 	})
 	budget.AddResult(wres)
 	if err != nil {
@@ -128,7 +130,7 @@ func postCoordinatorFallback(ctx context.Context, b board.Store, reason string) 
 	})
 }
 
-func buildCoordinatorPrompt(rootPrompt string, files []string, maxWorkers int) string {
+func buildCoordinatorPrompt(rootPrompt string, files []string, starterSection string, maxWorkers int) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "You are the coordinator for a %d-worker parallel implementation.\n", maxWorkers)
 	sb.WriteString("Do NOT write full implementations, do NOT edit files, and do NOT run tests.\n")
@@ -137,10 +139,13 @@ func buildCoordinatorPrompt(rootPrompt string, files []string, maxWorkers int) s
 	sb.WriteString("\n\nRules:\n")
 	fmt.Fprintf(&sb, "- Produce at most %d tasks with disjoint file ownership.\n", maxWorkers)
 	sb.WriteString("- Put shared structs, interfaces, sentinel errors, and constants in \"shared_types\" as valid Go (with a package declaration) so all workers compile against identical types.\n")
+	sb.WriteString("- Do NOT redeclare types or functions that already exist in starter files.\n")
 	sb.WriteString("- Use \"depends_on\" only when a task genuinely depends on an earlier task (no cycles).\n")
 	sb.WriteString("- Keep every contract concise and exact (exported signatures and invariants).\n")
 	sb.WriteString("- Assign ONLY files in the repository root (/workspace); NEVER propose a nested go.mod or duplicate subdirectory package.\n")
-	if len(files) > 0 {
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", starterSection)
+	} else if len(files) > 0 {
 		fmt.Fprintf(&sb, "\nExisting files:\n- %s\n", strings.Join(files, "\n- "))
 	} else {
 		sb.WriteString("\nExisting files: (none)\n")

@@ -391,7 +391,7 @@ func TestStreamReconnectAndRetryPatchSync(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensureWorkspace: %v", err)
 	}
-	ws, err := b.ensureWorkerSession(ctx, "w1", wsName)
+	ws, err := b.ensureWorkerSession(ctx, "w1", wsName, false)
 	if err != nil {
 		t.Fatalf("ensureWorkerSession: %v", err)
 	}
@@ -491,8 +491,8 @@ func TestAXBackendFastAgent(t *testing.T) {
 	if len(mock.sendReqs) != 0 {
 		t.Fatalf("expected 0 SendEvents in fast mode, got %d", len(mock.sendReqs))
 	}
-	if len(mock.createReqs) != 1 || mock.createReqs[0].GetAgent() != "agy" {
-		t.Fatalf("expected session agent agy for fast mode, got %+v", mock.createReqs)
+	if len(mock.createReqs) != 1 || mock.createReqs[0].GetAgent() != "fast" {
+		t.Fatalf("expected session agent fast for fast mode, got %+v", mock.createReqs)
 	}
 	if len(mock.execCalls) != 2 {
 		t.Fatalf("expected 2 exec calls (fast agent + git diff), got %d", len(mock.execCalls))
@@ -523,4 +523,86 @@ func TestAXBackendFastAgent(t *testing.T) {
 	if strings.Contains(coordCmd, "--preflight") {
 		t.Errorf("coordinator should not receive --preflight: %s", coordCmd)
 	}
+}
+
+func TestAXBackendNoBasePatchDoubleApply(t *testing.T) {
+	dirOrig := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dirOrig, "go.mod"), []byte("module demo\n"), 0o644)
+	dirWave := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dirWave, "go.mod"), []byte("module demo\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirWave, "shared.go"), []byte("package demo\n"), 0o644)
+
+	t.Run("reuses orig workspace and applies BasePatch once", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		mock.fastAgentStdout = `{"summary":"ok","tokens":10}` + "\n"
+		tb := 1024
+		b, err := New(Config{
+			AXClient:       axClient,
+			AgentClient:    agentClient,
+			Agent:          "fast",
+			Image:          "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+			ThinkingBudget: &tb,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "coordinator", WorkDir: dirOrig}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+			WorkerID:  "w1",
+			WorkDir:   dirWave,
+			BasePatch: "diff --git a/shared.go b/shared.go\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if mock.createWSCount != 1 {
+			t.Fatalf("expected 1 workspace (reused across waves), got %d", mock.createWSCount)
+		}
+		var sawSync, sawTimeout, sawBudget bool
+		for _, ec := range mock.execCalls {
+			joined := strings.Join(ec.command, " ")
+			if strings.Contains(joined, "git apply") {
+				sawSync = true
+			}
+			if strings.Contains(joined, "--timeout 1m4") {
+				sawTimeout = true
+			}
+			if strings.Contains(joined, "--thinking-budget 1024") {
+				sawBudget = true
+			}
+		}
+		if !sawSync || !sawTimeout || !sawBudget {
+			t.Fatalf("sawSync=%v sawTimeout=%v sawBudget=%v", sawSync, sawTimeout, sawBudget)
+		}
+	})
+
+	t.Run("skips syncBasePatch on attempt 0 when workspace was created from BaseSHA", func(t *testing.T) {
+		mock, axClient, agentClient := startMockServer(t)
+		mock.fastAgentStdout = `{"summary":"ok","tokens":10}` + "\n"
+		b, err := New(Config{
+			AXClient:    axClient,
+			AgentClient: agentClient,
+			Agent:       "fast",
+			Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+			WorkerID:  "w1",
+			WorkDir:   dirWave,
+			BasePatch: "diff --git a/shared.go b/shared.go\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, ec := range mock.execCalls {
+			if strings.Contains(strings.Join(ec.command, " "), "git apply") {
+				t.Fatalf("unexpected git apply double-apply on fresh BaseSHA workspace")
+			}
+		}
+	})
 }

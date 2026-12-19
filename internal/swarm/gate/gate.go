@@ -62,11 +62,12 @@ type Config struct {
 
 // Submission is a single worker patch submitted to the gate.
 type Submission struct {
-	Worker   string            `json:"worker"`
-	BaseSHA  string            `json:"base_sha,omitempty"`
-	Patch    string            `json:"patch"`
-	Summary  string            `json:"summary,omitempty"`
-	Metadata map[string]string `json:"metadata,omitempty"`
+	Worker     string            `json:"worker"`
+	BaseSHA    string            `json:"base_sha,omitempty"`
+	Patch      string            `json:"patch"`
+	Summary    string            `json:"summary,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	SkipVerify bool              `json:"skip_verify,omitempty"`
 }
 
 // Result describes the outcome of verifying and (if collaborative) merging a
@@ -143,6 +144,52 @@ func (g *Gate) BaseSHA() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.baseSHA
+}
+
+// Verify runs the configured VerifyCmd against the current BaseSHA in an
+// isolated worktree. Returns Accepted=true when VerifyCmd is unset or passes.
+func (g *Gate) Verify(ctx context.Context) Result {
+	start := time.Now().UTC()
+	res := Result{SubmittedAt: start, Stage: "verify"}
+	if len(g.cfg.VerifyCmd) == 0 {
+		res.Accepted = true
+		res.Score = 1.0
+		res.Duration = time.Since(start)
+		return res
+	}
+	g.mu.Lock()
+	targetSHA := g.baseSHA
+	g.mu.Unlock()
+
+	tmpDir, err := CreateWorktree(ctx, g.cfg.RepoDir, targetSHA)
+	if err != nil {
+		res.Error = err.Error()
+		res.Duration = time.Since(start)
+		return res
+	}
+	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
+
+	vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
+	out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+	cancel()
+	res.Output = out
+	if score, ok := ParseScore(out); ok {
+		res.Score = score
+	}
+	if err != nil {
+		res.Error = fmt.Sprintf("verify failed: %v", err)
+		res.Duration = time.Since(start)
+		return res
+	}
+	if res.Score == 0 {
+		if _, ok := ParseScore(out); !ok {
+			res.Score = 1.0
+		}
+	}
+	res.Accepted = true
+	res.NewBaseSHA = targetSHA
+	res.Duration = time.Since(start)
+	return res
 }
 
 // OrigBaseSHA returns the initial commit SHA when the gate was created.
@@ -239,7 +286,7 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 	}
 
 	// Stage 3: deterministic verify command.
-	if len(g.cfg.VerifyCmd) > 0 {
+	if len(g.cfg.VerifyCmd) > 0 && !sub.SkipVerify {
 		res.Stage = "verify"
 		vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
 		out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)

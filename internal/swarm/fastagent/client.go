@@ -36,8 +36,8 @@ const (
 	DefaultBaseURL         = "https://generativelanguage.googleapis.com"
 	DefaultModel           = "gemini-2.5-pro"
 	DefaultMaxOutputTokens = 16384
-	DefaultRequestTimeout  = 90 * time.Second
-	defaultMaxHTTPRetries  = 4
+	DefaultRequestTimeout  = 45 * time.Second
+	defaultMaxHTTPRetries  = 2
 	defaultRetryBaseDelay  = 500 * time.Millisecond
 	maxRetryDelay          = 15 * time.Second
 	maxErrorBodyBytes      = 4096
@@ -244,7 +244,10 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.cfg.BaseURL, url.PathEscape(c.cfg.Model))
 	delay := c.cfg.RetryBaseDelay
 
-	var lastErr error
+	var (
+		lastErr        error
+		timeoutRetries int
+	)
 	for attempt := 0; attempt <= c.cfg.MaxRetries; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -254,6 +257,12 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 			return resp, nil
 		}
 		lastErr = err
+		if errors.Is(err, context.DeadlineExceeded) {
+			timeoutRetries++
+			if timeoutRetries > 1 {
+				return nil, err
+			}
+		}
 		if !retryable || attempt == c.cfg.MaxRetries {
 			return nil, err
 		}

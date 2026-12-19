@@ -167,19 +167,20 @@ func hasNonStubGoFiles(repoDir string) bool {
 
 // WorkerTask describes a single worker execution unit.
 type WorkerTask struct {
-	WorkerID    string
-	Role        string // "coordinator", "worker", "speculative", or "single"
-	Prompt      string
-	WorkDir     string
-	BaseSHA     string
-	BasePatch   string
-	OwnedPaths  []string
-	Attempt     int
-	Feedback    string
-	BoardURL    string
-	Token       string
-	Model       string
-	Temperature *float64
+	WorkerID       string
+	Role           string // "coordinator", "worker", "speculative", or "single"
+	Prompt         string
+	WorkDir        string
+	BaseSHA        string
+	BasePatch      string
+	OwnedPaths     []string
+	Attempt        int
+	Feedback       string
+	BoardURL       string
+	Token          string
+	Model          string
+	Temperature    *float64
+	ThinkingBudget *int
 }
 
 // WorkerResult summarizes the outcome of a single RunWorker invocation.
@@ -249,6 +250,9 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	if task.Temperature != nil {
 		cmd.Env = append(cmd.Env, "AX_SWARM_TEMP="+strconv.FormatFloat(*task.Temperature, 'f', -1, 64))
 	}
+	if task.ThinkingBudget != nil {
+		cmd.Env = append(cmd.Env, "AX_SWARM_THINKING_BUDGET="+strconv.Itoa(*task.ThinkingBudget))
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -294,6 +298,7 @@ type Config struct {
 	ModelCoordinator string
 	ModelWorker      string
 	Temperature      *float64
+	ThinkingBudget   *int
 	Board            board.Store
 	Backend          WorkerBackend
 	Subtasks         []SubtaskSpec
@@ -448,19 +453,41 @@ func (o *Orchestrator) runCollab(
 	}
 
 	var (
-		merged   atomic.Int64
-		rejected atomic.Int64
+		merged    atomic.Int64
+		rejected  atomic.Int64
+		errMu     sync.Mutex
+		workerErr = make(map[string]string)
 	)
+	recordErr := func(id, msg string) {
+		msg = strings.TrimSpace(msg)
+		if msg == "" {
+			return
+		}
+		errMu.Lock()
+		workerErr[id] = msg
+		errMu.Unlock()
+	}
+	clearErr := func(id string) {
+		errMu.Lock()
+		delete(workerErr, id)
+		errMu.Unlock()
+	}
 
-	starterSection := FormatStarterFiles(o.cfg.RepoDir)
-	for _, wave := range buildWaves(subtasks) {
-		var wg sync.WaitGroup
+	var waveVerifyErr string
+	for waveIdx, wave := range buildWaves(subtasks) {
+		starterSection := FormatStarterFiles(o.cfg.RepoDir)
+		deferVerify := len(wave) > 1 && len(o.cfg.VerifyCmd) > 0
+		var (
+			wg         sync.WaitGroup
+			waveMerged atomic.Int64
+		)
 		for _, st := range wave {
 			wg.Add(1)
 			go func(spec SubtaskSpec) {
 				defer wg.Done()
 				wt, err := createWorktree(ctx, o.cfg.RepoDir, g.BaseSHA())
 				if err != nil {
+					recordErr(spec.WorkerID, err.Error())
 					stall.RecordError(spec.WorkerID, err.Error())
 					return
 				}
@@ -474,6 +501,7 @@ func (o *Orchestrator) runCollab(
 							To:   "@" + spec.WorkerID,
 							Body: "claim conflict: " + err.Error(),
 						})
+						recordErr(spec.WorkerID, "claim conflict: "+err.Error())
 						stall.RecordError(spec.WorkerID, err.Error())
 						return
 					}
@@ -482,12 +510,18 @@ func (o *Orchestrator) runCollab(
 
 				var feedback string
 				for attempt := 0; attempt <= o.cfg.MaxRetries; attempt++ {
-					if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
+					if exceeded, reason := budget.Exceeded(); exceeded {
+						recordErr(spec.WorkerID, "budget exceeded: "+reason)
+						return
+					}
+					if ctx.Err() != nil {
+						recordErr(spec.WorkerID, ctx.Err().Error())
 						return
 					}
 					baseSHA := g.BaseSHA()
 					if attempt > 0 {
 						if err := resetWorktree(ctx, wt, baseSHA); err != nil {
+							recordErr(spec.WorkerID, err.Error())
 							stall.RecordError(spec.WorkerID, err.Error())
 							return
 						}
@@ -499,24 +533,26 @@ func (o *Orchestrator) runCollab(
 						}
 					}
 					task := WorkerTask{
-						WorkerID:    spec.WorkerID,
-						Role:        "worker",
-						Prompt:      buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback),
-						WorkDir:     wt,
-						BaseSHA:     baseSHA,
-						BasePatch:   basePatch,
-						OwnedPaths:  spec.OwnedPaths,
-						Attempt:     attempt,
-						Feedback:    feedback,
-						BoardURL:    boardURL,
-						Token:       token,
-						Model:       o.cfg.ModelWorker,
-						Temperature: o.cfg.Temperature,
+						WorkerID:       spec.WorkerID,
+						Role:           "worker",
+						Prompt:         buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback),
+						WorkDir:        wt,
+						BaseSHA:        baseSHA,
+						BasePatch:      basePatch,
+						OwnedPaths:     spec.OwnedPaths,
+						Attempt:        attempt,
+						Feedback:       feedback,
+						BoardURL:       boardURL,
+						Token:          token,
+						Model:          o.cfg.ModelWorker,
+						Temperature:    o.cfg.Temperature,
+						ThinkingBudget: o.cfg.ThinkingBudget,
 					}
 					wres, err := o.cfg.Backend.RunWorker(ctx, task)
 					budget.AddResult(wres)
 					if err != nil {
 						feedback = err.Error()
+						recordErr(spec.WorkerID, feedback)
 						rejected.Add(1)
 						if stall.RecordError(spec.WorkerID, feedback) {
 							return
@@ -524,7 +560,9 @@ func (o *Orchestrator) runCollab(
 						continue
 					}
 					if wres.Submitted {
+						clearErr(spec.WorkerID)
 						merged.Add(1)
+						waveMerged.Add(1)
 						stall.RecordProgress(spec.WorkerID)
 						return
 					}
@@ -534,6 +572,7 @@ func (o *Orchestrator) runCollab(
 						patch, perr = gate.CaptureDiff(ctx, wt)
 						if perr != nil {
 							feedback = perr.Error()
+							recordErr(spec.WorkerID, feedback)
 							if stall.RecordError(spec.WorkerID, feedback) {
 								return
 							}
@@ -541,21 +580,26 @@ func (o *Orchestrator) runCollab(
 						}
 					}
 					if strings.TrimSpace(patch) == "" {
+						recordErr(spec.WorkerID, "empty patch")
 						return
 					}
 					gres := g.Submit(ctx, gate.Submission{
-						Worker:  spec.WorkerID,
-						BaseSHA: baseSHA,
-						Patch:   patch,
-						Summary: wres.Summary,
+						Worker:     spec.WorkerID,
+						BaseSHA:    baseSHA,
+						Patch:      patch,
+						Summary:    wres.Summary,
+						SkipVerify: deferVerify,
 					})
 					if gres.Accepted {
+						clearErr(spec.WorkerID)
 						merged.Add(1)
+						waveMerged.Add(1)
 						stall.RecordProgress(spec.WorkerID)
 						return
 					}
 					rejected.Add(1)
 					feedback = strings.TrimSpace(gres.Error + "\n" + gres.Output)
+					recordErr(spec.WorkerID, feedback)
 					if stall.RecordError(spec.WorkerID, feedback) {
 						return
 					}
@@ -563,11 +607,33 @@ func (o *Orchestrator) runCollab(
 			}(st)
 		}
 		wg.Wait()
+
+		if deferVerify && waveMerged.Load() > 0 && ctx.Err() == nil {
+			if exceeded, _ := budget.Exceeded(); !exceeded {
+				vres := g.Verify(ctx)
+				if !vres.Accepted {
+					waveVerifyErr = strings.TrimSpace(vres.Error + "\n" + vres.Output)
+					if o.runWaveIntegrator(ctx, g, budget, boardURL, token, waveIdx, waveVerifyErr) {
+						merged.Add(1)
+						waveVerifyErr = ""
+					}
+				}
+			}
+		}
 	}
 
 	res.Merged = int(merged.Load())
 	res.Rejected = int(rejected.Load())
-	res.Success = res.Merged > 0
+	if res.Merged > 0 {
+		if waveVerifyErr != "" {
+			res.Error = "wave verification failed: " + truncateError(waveVerifyErr, 1024)
+			res.Success = false
+		} else {
+			res.Success = true
+		}
+		return
+	}
+	res.Error = summarizeWorkerErrors(ctx, budget, workerErr)
 }
 
 func (o *Orchestrator) runSpeculative(
@@ -605,15 +671,16 @@ func (o *Orchestrator) runSpeculative(
 
 			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, hint)
 			wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
-				WorkerID:    id,
-				Role:        "speculative",
-				Prompt:      prompt,
-				WorkDir:     wt,
-				BaseSHA:     origSHA,
-				BoardURL:    boardURL,
-				Token:       token,
-				Model:       o.cfg.ModelWorker,
-				Temperature: o.cfg.Temperature,
+				WorkerID:       id,
+				Role:           "speculative",
+				Prompt:         prompt,
+				WorkDir:        wt,
+				BaseSHA:        origSHA,
+				BoardURL:       boardURL,
+				Token:          token,
+				Model:          o.cfg.ModelWorker,
+				Temperature:    o.cfg.Temperature,
+				ThinkingBudget: o.cfg.ThinkingBudget,
 			})
 			budget.AddResult(wres)
 			if err != nil {
@@ -691,8 +758,13 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback st
 	return sb.String()
 }
 
+const maxInlineStarterBytes = 32 * 1024
+
 // FormatStarterFiles returns a sorted listing of existing starter files under
 // repoDir formatted as /workspace/<rel> paths for inclusion in worker prompts.
+// When the combined size of non-hidden starter files (excluding PROMPT.md) is
+// at most 32 KB and none are binary, their full contents are inlined so workers
+// can skip the initial list_files/read_files round-trip.
 func FormatStarterFiles(repoDir string) string {
 	if repoDir == "" {
 		return ""
@@ -726,6 +798,33 @@ func FormatStarterFiles(repoDir string) string {
 		return ""
 	}
 	sort.Strings(files)
+
+	type inlineEntry struct {
+		rel     string
+		content string
+	}
+	var (
+		inlined    []inlineEntry
+		totalBytes int
+		canInline  = true
+	)
+	for _, f := range files {
+		if f == "PROMPT.md" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(f)))
+		if err != nil || bytes.IndexByte(data, 0) != -1 {
+			canInline = false
+			break
+		}
+		totalBytes += len(data)
+		if totalBytes > maxInlineStarterBytes {
+			canInline = false
+			break
+		}
+		inlined = append(inlined, inlineEntry{rel: f, content: string(data)})
+	}
+
 	var sb strings.Builder
 	sb.WriteString("Existing starter files in /workspace:\n")
 	for _, f := range files {
@@ -733,7 +832,37 @@ func FormatStarterFiles(repoDir string) string {
 		sb.WriteString(f)
 		sb.WriteByte('\n')
 	}
+	if canInline && len(inlined) > 0 {
+		sb.WriteString("\nStarter file contents (all inlined below; do not call list_files or read_files on them before editing):\n")
+		for _, e := range inlined {
+			lang := codeFenceLang(e.rel)
+			fmt.Fprintf(&sb, "\n### /workspace/%s\n```%s\n%s", e.rel, lang, e.content)
+			if !strings.HasSuffix(e.content, "\n") {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString("```\n")
+		}
+	}
 	return strings.TrimRight(sb.String(), "\n")
+}
+
+func codeFenceLang(path string) string {
+	switch filepath.Ext(path) {
+	case ".go":
+		return "go"
+	case ".mod":
+		return "gomod"
+	case ".json":
+		return "json"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".md":
+		return "markdown"
+	case ".sh":
+		return "sh"
+	default:
+		return ""
+	}
 }
 
 func listRepoFiles(repoDir string) []string {
@@ -795,6 +924,103 @@ func resetWorktree(ctx context.Context, wt, sha string) error {
 		return fmt.Errorf("git clean: %v (%s)", err, string(out))
 	}
 	return nil
+}
+
+func (o *Orchestrator) runWaveIntegrator(
+	ctx context.Context,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	boardURL, token string,
+	waveIdx int,
+	verifyErr string,
+) bool {
+	baseSHA := g.BaseSHA()
+	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
+	if err != nil {
+		return false
+	}
+	defer removeWorktree(o.cfg.RepoDir, wt)
+
+	var basePatch string
+	if baseSHA != g.OrigBaseSHA() {
+		if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
+			basePatch = p
+		}
+	}
+	workerID := fmt.Sprintf("integrator-w%d", waveIdx)
+	starterSection := FormatStarterFiles(o.cfg.RepoDir)
+	prompt := fmt.Sprintf(
+		"%s\n\n%s\n\nParallel wave %d patches were merged, but verification failed:\n%s\n\nFix only the integration, compile, or test failures in place.\n\n%s",
+		o.cfg.Prompt,
+		InPlaceEditRule,
+		waveIdx,
+		truncateError(verifyErr, 4096),
+		starterSection,
+	)
+	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+		WorkerID:       workerID,
+		Role:           "worker",
+		Prompt:         prompt,
+		WorkDir:        wt,
+		BaseSHA:        baseSHA,
+		BasePatch:      basePatch,
+		BoardURL:       boardURL,
+		Token:          token,
+		Model:          o.cfg.ModelWorker,
+		Temperature:    o.cfg.Temperature,
+		ThinkingBudget: o.cfg.ThinkingBudget,
+	})
+	budget.AddResult(wres)
+	if err != nil {
+		return false
+	}
+	patch := wres.Patch
+	if patch == "" {
+		patch, err = gate.CaptureDiff(ctx, wt)
+		if err != nil {
+			return false
+		}
+	}
+	if strings.TrimSpace(patch) == "" {
+		return false
+	}
+	gres := g.Submit(ctx, gate.Submission{
+		Worker:  workerID,
+		BaseSHA: baseSHA,
+		Patch:   patch,
+		Summary: wres.Summary,
+	})
+	return gres.Accepted
+}
+
+func summarizeWorkerErrors(ctx context.Context, budget *BudgetTracker, workerErr map[string]string) string {
+	if len(workerErr) > 0 {
+		ids := make([]string, 0, len(workerErr))
+		for id := range workerErr {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		parts := make([]string, 0, len(ids))
+		for _, id := range ids {
+			parts = append(parts, fmt.Sprintf("%s: %s", id, workerErr[id]))
+		}
+		return truncateError(strings.Join(parts, "; "), 1024)
+	}
+	if exceeded, reason := budget.Exceeded(); exceeded {
+		return "budget exceeded: " + reason
+	}
+	if ctx.Err() != nil {
+		return ctx.Err().Error()
+	}
+	return "no worker patches were merged"
+}
+
+func truncateError(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxLen || maxLen <= 0 {
+		return s
+	}
+	return s[:maxLen] + "... (truncated)"
 }
 
 func removeWorktree(repoDir, wt string) {

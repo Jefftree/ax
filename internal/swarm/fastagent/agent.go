@@ -15,10 +15,14 @@
 package fastagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -33,7 +37,7 @@ const (
 	DefaultSystemPrompt = `You are a fast, precise Go coding agent operating inside an isolated workspace.
 Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing.
 Minimize turns and token usage:
-1. Read all relevant existing starter files in a single read_files call (call list_files only if needed).
+1. If starter file contents are already inlined in the prompt, start editing immediately without calling list_files or read_files. Otherwise read all relevant starter files in a single read_files call (call list_files only if needed).
 2. Plan carefully and write or update all needed files in a single write_files call (or minimal patch_file calls).
 3. Run tests once with run_cmd (e.g. "go test -race ./...") at the repo root and fix any failures.
 4. As soon as the task is complete and verified, call done immediately with a concise summary (or the exact requested output). No fluff.`
@@ -51,6 +55,7 @@ type Config struct {
 	MaxTokens        int64
 	MaxContextChars  int
 	KeepRecentTurns  int
+	Log              io.Writer
 }
 
 // Result is the final JSON-serializable summary of an Agent run.
@@ -110,16 +115,8 @@ func New(cfg Config) (*Agent, error) {
 func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 	initialPrompt := prompt
 	if !strings.Contains(initialPrompt, "Existing starter files") {
-		if files, err := a.tools.listWorkspaceFiles(a.tools.root); err == nil && len(files) > 0 {
-			var sb strings.Builder
-			sb.WriteString(initialPrompt)
-			sb.WriteString("\n\nExisting starter files in /workspace:\n")
-			for _, f := range files {
-				sb.WriteString("- /workspace/")
-				sb.WriteString(f)
-				sb.WriteByte('\n')
-			}
-			initialPrompt = sb.String()
+		if section := formatInlineStarterFiles(a.tools); section != "" {
+			initialPrompt = initialPrompt + "\n\n" + section
 		}
 	}
 	contents := []Content{{
@@ -159,9 +156,13 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 
 		pruneContents(contents, a.cfg.MaxContextChars, a.cfg.KeepRecentTurns)
 
+		turnStart := time.Now()
 		resp, err := a.cfg.Client.Generate(ctx, a.cfg.SystemPrompt, contents, a.decls)
 		turns = turn
 		if err != nil {
+			if a.cfg.Log != nil {
+				_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d dur=%dms err=%q tokens=%d\n", turn, time.Since(turnStart).Milliseconds(), err.Error(), usage.TotalTokens)
+			}
 			return makeResult("", err.Error()), err
 		}
 		usage.Add(resp.UsageMetadata)
@@ -181,6 +182,18 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 			} else if p.Text != "" && !p.Thought {
 				textParts = append(textParts, p.Text)
 			}
+		}
+
+		if a.cfg.Log != nil {
+			names := make([]string, len(calls))
+			for i, fc := range calls {
+				names[i] = fc.Name
+			}
+			toolList := strings.Join(names, ",")
+			if toolList == "" {
+				toolList = "none"
+			}
+			_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d dur=%dms tools=%s tokens=%d\n", turn, time.Since(turnStart).Milliseconds(), toolList, usage.TotalTokens)
 		}
 
 		if len(calls) == 0 {
@@ -296,6 +309,56 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 
 	err := fmt.Errorf("max turns reached (%d)", a.cfg.MaxTurns)
 	return makeResult("", err.Error()), err
+}
+
+func formatInlineStarterFiles(tb *toolbox) string {
+	files, err := tb.listWorkspaceFiles(tb.root)
+	if err != nil || len(files) == 0 {
+		return ""
+	}
+	type entry struct {
+		rel     string
+		content string
+	}
+	var (
+		inlined   []entry
+		total     int
+		canInline = true
+	)
+	for _, f := range files {
+		if f == "PROMPT.md" {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(tb.root, filepath.FromSlash(f)))
+		if rerr != nil || bytes.IndexByte(data, 0) != -1 {
+			canInline = false
+			break
+		}
+		total += len(data)
+		if total > maxReadFileBytes {
+			canInline = false
+			break
+		}
+		inlined = append(inlined, entry{rel: f, content: string(data)})
+	}
+	var sb strings.Builder
+	sb.WriteString("Existing starter files in /workspace:\n")
+	for _, f := range files {
+		sb.WriteString("- /workspace/")
+		sb.WriteString(f)
+		sb.WriteByte('\n')
+	}
+	if canInline && len(inlined) > 0 {
+		sb.WriteString("\nStarter file contents (all inlined below; do not call list_files or read_files on them before editing):\n")
+		for _, e := range inlined {
+			fmt.Fprintf(&sb, "\n### /workspace/%s\n```\n%s", e.rel, e.content)
+			if !strings.HasSuffix(e.content, "\n") {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString("```\n")
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }
 
 func cmdCoversPreflight(cmd, preflight string) bool {

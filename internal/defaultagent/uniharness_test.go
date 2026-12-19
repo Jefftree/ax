@@ -1022,3 +1022,41 @@ func TestSessionTTLReaper(t *testing.T) {
 	}
 	t.Fatalf("expired session %s was not reaped", sess.Id)
 }
+
+func TestCreateSessionFastAgent(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	const fastImg = "gcr.io/example/fast-worker@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:     "gcr.io/example/uniharness@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+		FastImage: fastImg,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+	})
+	defer srv.Close()
+
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+		Agent:   "fast",
+		Gateway: &v1alpha1.GatewayRef{Name: "gemini-gw"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(fast): %v", err)
+	}
+	tasks.mu.Lock()
+	tk := tasks.tasks["default/"+SessionTaskName(sess.Id)]
+	tasks.mu.Unlock()
+	if tk == nil {
+		t.Fatalf("backing task not created")
+	}
+	if tk.GetSpec().GetProfile().GetImage() != fastImg {
+		t.Errorf("image = %q, want %q", tk.GetSpec().GetProfile().GetImage(), fastImg)
+	}
+	if !tk.GetSpec().GetDebug() {
+		t.Errorf("expected debug=true for fast agent")
+	}
+	if got := tk.GetSpec().GetCommands(); len(got) != 2 || got[0] != "sleep" || got[1] != "infinity" {
+		t.Errorf("commands = %v, want [sleep infinity]", got)
+	}
+}
