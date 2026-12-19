@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
@@ -731,8 +732,34 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		"--workdir", v1alpha1.DefaultWorkspacePath,
 		"--prompt-file", "-",
 	}
-	if model := b.resolveModel(task); model != "" {
-		args = append(args, "--model", model)
+	resolvedModel := b.resolveModel(task)
+	if resolvedModel != "" {
+		args = append(args, "--model", resolvedModel)
+	}
+	if len(task.FallbackModels) > 0 {
+		seen := make(map[string]struct{}, len(task.FallbackModels)+1)
+		if resolvedModel != "" {
+			seen[strings.ToLower(strings.TrimSpace(resolvedModel))] = struct{}{}
+		}
+		var fallbacks []string
+		for _, fm := range task.FallbackModels {
+			fm = strings.TrimSpace(fm)
+			if fm == "" {
+				continue
+			}
+			key := strings.ToLower(fm)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			fallbacks = append(fallbacks, fm)
+		}
+		if len(fallbacks) > 0 {
+			args = append(args, "--fallback-models", strings.Join(fallbacks, ","))
+		}
+	}
+	if task.Role == "test-writer" && task.WorkerID != "w-equiv" {
+		args = append(args, "--system-prompt", fastagent.TestWriterSystemPrompt)
 	}
 	temp := task.Temperature
 	if temp == nil {

@@ -92,6 +92,7 @@ func (o *Orchestrator) planContractFirst(
 		BoardURL:       boardURL,
 		Token:          token,
 		Model:          o.cfg.ModelCoordinator,
+		FallbackModels: o.fallbackModelsFor(o.cfg.ModelCoordinator),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("coordinator"),

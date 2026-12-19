@@ -206,7 +206,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	thinkingLevel := fs.String("thinking-level", "", "optional Gemini 3 thinking level: MINIMAL, LOW, MEDIUM, HIGH (overrides --thinking-budget)")
 	thinkingLevelWorker := fs.String("thinking-level-worker", "", "optional Gemini 3 thinking level for parallel workers and test-writer (defaults to --thinking-level)")
 	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total LLM HTTP timeout for fast agent workers")
-	firstByteTimeout := fs.Duration("first-byte-timeout", fastagent.DefaultFirstByteTimeout, "first-byte SSE idle timeout waiting for chunk 1 on fast agent workers")
+	firstByteTimeout := fs.Duration("first-byte-timeout", 0, "first-byte SSE idle timeout waiting for chunk 1 on fast agent workers (0 = 60s for LOW/MINIMAL thinking, 90s otherwise)")
 	chunkTimeout := fs.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout for fast agent workers")
 	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 32 tournament builders, 3 coordinator, 30 integrator/single)")
 	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab/tournament mode")

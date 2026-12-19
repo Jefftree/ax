@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
@@ -37,7 +38,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const sandboxVerifyScript = `set -e
+const (
+	defaultSandboxVerifyMaxSlots      = 3
+	sandboxVerifyDiscardDeleteTimeout = 10 * time.Second
+
+	sandboxVerifyScript = `set -e
 rm -rf /tmp/verify-*
 VERDIR=$(mktemp -d /tmp/verify-XXXXXX)
 cleanup() { rm -rf "$VERDIR"; }
@@ -47,9 +52,10 @@ cd "$VERDIR"
 rc=0
 "$@" || rc=$?
 exit "$rc"`
+)
 
 // SandboxVerifyConfig configures a SandboxVerifyRunner that executes
-// verification commands inside an ephemeral debug-enabled AgentService session
+// verification commands inside ephemeral debug-enabled AgentService sessions
 // via ExecSession (so ax-server does not need a local Go/gcc toolchain).
 type SandboxVerifyConfig struct {
 	AXClient         v1alpha1.AXClient
@@ -61,18 +67,25 @@ type SandboxVerifyConfig struct {
 	Gateway          string
 	Agent            string
 	SnapshotFidelity ateapipb.SnapshotFidelity
+	MaxSlots         int
 }
 
 // SandboxVerifyRunner streams worktree snapshots as tar.gz archives into a
-// single lazily-created warm verifier session per Swarm and executes
-// verification commands sequentially inside clean /tmp/verify-* directories.
+// bounded pool of lazily-created warm verifier sessions (default 3) per Swarm
+// so parallel candidate evaluations execute concurrently inside isolated
+// /tmp/verify-* directories.
 type SandboxVerifyRunner struct {
-	cfg SandboxVerifyConfig
+	cfg      SandboxVerifyConfig
+	maxSlots int
 
-	execMu    sync.Mutex // serializes verification execs on the pooled verifier session
-	mu        sync.Mutex // guards sessionID and closed
-	sessionID string
-	closed    bool
+	sem      chan struct{} // bounds concurrent ExecSession calls to maxSlots
+	wsOnceMu sync.Mutex    // serializes one-time lazy verifier workspace setup
+
+	mu            sync.Mutex // guards closed, workspaceName, idle, and allSessions
+	closed        bool
+	workspaceName string
+	idle          []string            // LIFO stack of warm idle sessions
+	allSessions   map[string]struct{} // all live sessions owned by this runner
 }
 
 // NewSandboxVerifyRunner creates a SandboxVerifyRunner with defaults applied.
@@ -89,12 +102,21 @@ func NewSandboxVerifyRunner(cfg SandboxVerifyConfig) (*SandboxVerifyRunner, erro
 	if cfg.SnapshotFidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
 		cfg.SnapshotFidelity = ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
 	}
-	return &SandboxVerifyRunner{cfg: cfg}, nil
+	maxSlots := cfg.MaxSlots
+	if maxSlots <= 0 {
+		maxSlots = defaultSandboxVerifyMaxSlots
+	}
+	return &SandboxVerifyRunner{
+		cfg:         cfg,
+		maxSlots:    maxSlots,
+		sem:         make(chan struct{}, maxSlots),
+		allSessions: make(map[string]struct{}),
+	}, nil
 }
 
 // Run satisfies gate.VerifyRunner by packing dir into an in-memory tar.gz
-// archive, sending it over ExecSession stdin into the Swarm's pooled warm
-// verifier session, cleaning /tmp/verify-* between calls, and running argv.
+// archive, checking out a warm verifier session from the bounded slot pool,
+// cleaning /tmp/verify-* between calls, and running argv.
 func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, argv []string) (string, error) {
 	if len(argv) == 0 {
 		return "", nil
@@ -113,12 +135,16 @@ func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, arg
 	cmd = append(cmd, "sh", "-c", sandboxVerifyScript, "_")
 	cmd = append(cmd, argv...)
 
-	r.execMu.Lock()
-	defer r.execMu.Unlock()
+	select {
+	case r.sem <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-r.sem }()
 
 	var resp *v1alpha1.ExecSessionResponse
 	for attempt := 0; attempt < 2; attempt++ {
-		sessID, serr := r.ensureSession(ctx)
+		sessID, serr := r.checkoutSession(ctx)
 		if serr != nil {
 			return "", serr
 		}
@@ -131,12 +157,14 @@ func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, arg
 			Env:       envMap,
 		})
 		if err != nil {
-			if attempt == 0 && status.Code(err) == codes.NotFound {
-				r.invalidateSession(sessID)
+			isNotFound := status.Code(err) == codes.NotFound
+			r.discardSession(ctx, sessID, isNotFound)
+			if attempt == 0 && isNotFound {
 				continue
 			}
 			return "", fmt.Errorf("sandbox verify exec: %w", err)
 		}
+		r.returnSession(sessID)
 		break
 	}
 	var out bytes.Buffer
@@ -153,44 +181,79 @@ func (r *SandboxVerifyRunner) Run(ctx context.Context, dir string, extraEnv, arg
 	return out.String(), nil
 }
 
-func (r *SandboxVerifyRunner) invalidateSession(sessID string) {
+func (r *SandboxVerifyRunner) returnSession(sessID string) {
+	if sessID == "" {
+		return
+	}
 	r.mu.Lock()
-	if r.sessionID == sessID {
-		r.sessionID = ""
+	if !r.closed {
+		if _, tracked := r.allSessions[sessID]; tracked {
+			r.idle = append(r.idle, sessID)
+		}
 	}
 	r.mu.Unlock()
 }
 
-// Close deletes the ephemeral verification session if one was created.
+func (r *SandboxVerifyRunner) discardSession(ctx context.Context, sessID string, alreadyNotFound bool) {
+	if sessID == "" {
+		return
+	}
+	r.mu.Lock()
+	_, owned := r.allSessions[sessID]
+	delete(r.allSessions, sessID)
+	r.mu.Unlock()
+
+	if !owned || alreadyNotFound {
+		return
+	}
+	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxVerifyDiscardDeleteTimeout)
+	defer cancel()
+	_, _ = r.cfg.AgentClient.DeleteSession(delCtx, &v1alpha1.DeleteSessionRequest{
+		Atespace:  r.cfg.Atespace,
+		SessionId: sessID,
+	})
+}
+
+// Close marks the runner closed and deletes all pooled verification sessions.
 func (r *SandboxVerifyRunner) Close(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true
-	sessID := r.sessionID
-	r.sessionID = ""
+	ids := make([]string, 0, len(r.allSessions))
+	for sessID := range r.allSessions {
+		ids = append(ids, sessID)
+	}
+	r.idle = nil
+	clear(r.allSessions)
 	r.mu.Unlock()
-	if sessID == "" {
-		return nil
+
+	sort.Strings(ids)
+	var errs []error
+	for _, sessID := range ids {
+		if _, err := r.cfg.AgentClient.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{
+			Atespace:  r.cfg.Atespace,
+			SessionId: sessID,
+		}); err != nil && status.Code(err) != codes.NotFound {
+			errs = append(errs, fmt.Errorf("deleting sandbox verify session %s: %w", sessID, err))
+		}
 	}
-	if _, err := r.cfg.AgentClient.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{
-		Atespace:  r.cfg.Atespace,
-		SessionId: sessID,
-	}); err != nil && status.Code(err) != codes.NotFound {
-		return fmt.Errorf("deleting sandbox verify session %s: %w", sessID, err)
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
-func (r *SandboxVerifyRunner) ensureSession(ctx context.Context) (string, error) {
+func (r *SandboxVerifyRunner) checkoutSession(ctx context.Context) (string, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return "", errors.New("sandbox verify runner is closed")
 	}
-	if r.sessionID != "" {
-		return r.sessionID, nil
+	if n := len(r.idle); n > 0 {
+		sessID := r.idle[n-1]
+		r.idle = r.idle[:n-1]
+		r.mu.Unlock()
+		return sessID, nil
 	}
+	r.mu.Unlock()
 
-	wsName, err := r.ensureWorkspaceLocked(ctx)
+	wsName, err := r.ensureWorkspace(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -215,8 +278,55 @@ func (r *SandboxVerifyRunner) ensureSession(ctx context.Context) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("creating sandbox verify session: %w", err)
 	}
-	r.sessionID = sess.GetId()
-	return r.sessionID, nil
+	sessID := sess.GetId()
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxVerifyDiscardDeleteTimeout)
+		defer cancel()
+		_, _ = r.cfg.AgentClient.DeleteSession(delCtx, &v1alpha1.DeleteSessionRequest{
+			Atespace:  r.cfg.Atespace,
+			SessionId: sessID,
+		})
+		return "", errors.New("sandbox verify runner is closed")
+	}
+	r.allSessions[sessID] = struct{}{}
+	r.mu.Unlock()
+	return sessID, nil
+}
+
+func (r *SandboxVerifyRunner) ensureWorkspace(ctx context.Context) (string, error) {
+	if r.cfg.WorkspaceName != "" {
+		return r.cfg.WorkspaceName, nil
+	}
+	r.mu.Lock()
+	cached := r.workspaceName
+	r.mu.Unlock()
+	if cached != "" {
+		return cached, nil
+	}
+
+	r.wsOnceMu.Lock()
+	defer r.wsOnceMu.Unlock()
+
+	r.mu.Lock()
+	cached = r.workspaceName
+	r.mu.Unlock()
+	if cached != "" {
+		return cached, nil
+	}
+
+	wsName, err := r.ensureWorkspaceLocked(ctx)
+	if err != nil {
+		return "", err
+	}
+	if wsName != "" {
+		r.mu.Lock()
+		r.workspaceName = wsName
+		r.mu.Unlock()
+	}
+	return wsName, nil
 }
 
 func (r *SandboxVerifyRunner) ensureWorkspaceLocked(ctx context.Context) (string, error) {

@@ -70,9 +70,11 @@ type testWriterOutcome struct {
 }
 
 type contractTestFile struct {
-	Filename string
-	WorkerID string
-	Content  string
+	Filename       string
+	WorkerID       string
+	Content        string
+	TotalTests     int
+	AssertingTests int
 }
 
 type contractTestOutcome struct {
@@ -244,10 +246,13 @@ func (o *Orchestrator) startContractTests(
 					}
 					return
 				}
+				totalTests, assertingTests := CountAssertingGoTestFuncs(j.Filename, content)
 				fileSlots[idx] = contractTestFile{
-					Filename: j.Filename,
-					WorkerID: j.WorkerID,
-					Content:  content,
+					Filename:       j.Filename,
+					WorkerID:       j.WorkerID,
+					Content:        content,
+					TotalTests:     totalTests,
+					AssertingTests: assertingTests,
 				}
 			}(i, job)
 		}
@@ -322,7 +327,9 @@ func buildDualTestWriterPrompt(
 	if lens == lensChaos {
 		targetFile = contractChaosTestFilename
 	}
-	fmt.Fprintf(&sb, "- IMPORTANT: Implementers are editing the starter stubs in parallel right now. Do NOT expect `go test ./...` to pass yet, and do NOT weaken assertions to match unimplemented stubs. Once /workspace/%s is written and clean, call done immediately.\n", targetFile)
+	sb.WriteString("- MANDATORY REAL ASSERTIONS: Every `Test*` function MUST contain real assertions (`t.Error`, `t.Errorf`, `t.Fatal`, `t.Fatalf`). NEVER weaken or skip checks with stub-dodging guards (`_ = ...`, `if val != \"\" && ...`, or `if err == nil { ... }` silently passing when stubs return nil/empty/zero values).\n")
+	sb.WriteString("- COVERAGE DEPTH: Test zero-valued/default struct fields, invalid/negative protocol or API inputs, exact error semantics, and non-trivial scale (enough operations to exercise flush, compaction, indexing, eviction, or concurrency paths under `-race`).\n")
+	fmt.Fprintf(&sb, "- COMPILE-CHECK ONLY (CRITICAL): Implementers are editing the starter stubs in parallel right now. Verify /workspace/%s ONLY with `go test -c -o /dev/null ./...` — NEVER run `go test ./...` against unimplemented starter stubs (failing tests against stubs are expected!). Once `go test -c -o /dev/null ./...` compiles cleanly, call done immediately.\n", targetFile)
 
 	if trimmed := strings.TrimSpace(sharedTypes); trimmed != "" {
 		if committedPath != "" {
@@ -359,7 +366,9 @@ func buildTestWriterPrompt(rootPrompt, starterSection, sharedTypes, committedPat
 	sb.WriteString("- Match the exact package name declared in the starter .go files in /workspace.\n")
 	sb.WriteString("- Test every requirement, edge case, concurrency invariant, and failure mode in PROMPT.md.\n")
 	sb.WriteString("- Keep all concurrency tests -race-safe and use fast, bounded timeouts (sub-second to <=2s per test) so the full suite runs cleanly under `go test -race -timeout 45s ./...`.\n")
-	sb.WriteString("- IMPORTANT: Implementers are editing the starter stubs in parallel right now. Do NOT expect `go test ./...` to pass yet, and do NOT weaken assertions to match unimplemented stubs. Once /workspace/swarm_contract_test.go is written and clean, call done immediately.\n")
+	sb.WriteString("- MANDATORY REAL ASSERTIONS: Every `Test*` function MUST contain real assertions (`t.Error`, `t.Errorf`, `t.Fatal`, `t.Fatalf`). NEVER weaken or skip checks with stub-dodging guards (`_ = ...`, `if val != \"\" && ...`, or `if err == nil { ... }`).\n")
+	sb.WriteString("- COVERAGE DEPTH: Test zero-valued/default struct fields, invalid/negative protocol or API inputs, and non-trivial scale (enough operations to exercise flush, compaction, indexing, eviction, or concurrency paths).\n")
+	sb.WriteString("- COMPILE-CHECK ONLY (CRITICAL): Implementers are editing the starter stubs in parallel right now. Verify /workspace/swarm_contract_test.go ONLY with `go test -c -o /dev/null ./...` — NEVER run `go test ./...` against unimplemented starter stubs. Once `go test -c -o /dev/null ./...` compiles cleanly, call done immediately.\n")
 
 	if trimmed := strings.TrimSpace(sharedTypes); trimmed != "" {
 		if committedPath != "" {
@@ -435,6 +444,303 @@ func parsesGoTestSource(filename, src string) bool {
 	return err == nil
 }
 
+const maxAssertionHelperHops = 3
+
+var testingAssertMethods = map[string]bool{
+	"Error":   true,
+	"Errorf":  true,
+	"Fatal":   true,
+	"Fatalf":  true,
+	"Fail":    true,
+	"FailNow": true,
+}
+
+// CountAssertingGoTestFuncs parses a Go test file with go/ast and returns
+// (total, asserting) counts of top-level Test*(t *testing.T) functions. A test
+// counts as asserting if its body (or a local helper function/method in the
+// same file reachable within 3 call hops) calls Error, Errorf, Fatal, Fatalf,
+// Fail, or FailNow on *testing.T or testing.TB.
+func CountAssertingGoTestFuncs(filename, src string) (total, asserting int) {
+	if strings.TrimSpace(src) == "" {
+		return 0, 0
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, filename, src, 0)
+	if err != nil {
+		return 0, 0
+	}
+
+	// Discover local structs holding or embedding *testing.T / testing.TB.
+	testingFields := make(map[string]bool)
+	embedsTesting := make(map[string]bool)
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, sp := range gd.Specs {
+			ts, ok := sp.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				continue
+			}
+			for _, field := range st.Fields.List {
+				if !isTestingTBExpr(field.Type) {
+					continue
+				}
+				if len(field.Names) == 0 {
+					embedsTesting[ts.Name.Name] = true
+					if embedName := testingTypeBaseName(field.Type); embedName != "" {
+						testingFields[embedName] = true
+					}
+					continue
+				}
+				for _, n := range field.Names {
+					testingFields[n.Name] = true
+				}
+			}
+		}
+	}
+
+	// Collect all top-level functions and methods declared in this file.
+	topFuncs := make(map[string]bool)
+	methodsByName := make(map[string][]string)
+	funcDecls := make(map[string]*ast.FuncDecl)
+	var testKeys []string
+
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if fn.Recv == nil {
+			key := fn.Name.Name
+			topFuncs[key] = true
+			funcDecls[key] = fn
+			if isGoTestTFunc(fn) {
+				testKeys = append(testKeys, key)
+			}
+			continue
+		}
+		recvType := receiverTypeName(fn.Recv)
+		key := recvType + "." + fn.Name.Name
+		funcDecls[key] = fn
+		methodsByName[fn.Name.Name] = append(methodsByName[fn.Name.Name], key)
+	}
+	if len(testKeys) == 0 {
+		return 0, 0
+	}
+
+	directAssert := make(map[string]bool, len(funcDecls))
+	callees := make(map[string][]string, len(funcDecls))
+
+	for key, fn := range funcDecls {
+		baseTestingIdents := collectTestingParamNames(fn.Type)
+		if fn.Recv != nil {
+			recvType := receiverTypeName(fn.Recv)
+			if embedsTesting[recvType] {
+				for _, field := range fn.Recv.List {
+					for _, n := range field.Names {
+						baseTestingIdents[n.Name] = true
+					}
+				}
+			}
+		}
+
+		calledSet := make(map[string]bool)
+		var walkNode func(node ast.Node, scopeIdents map[string]bool)
+		walkNode = func(node ast.Node, scopeIdents map[string]bool) {
+			if node == nil {
+				return
+			}
+			ast.Inspect(node, func(n ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				if fl, ok := n.(*ast.FuncLit); ok && n != node {
+					nested := copyStringBoolMap(scopeIdents)
+					for k := range collectTestingParamNames(fl.Type) {
+						nested[k] = true
+					}
+					walkNode(fl.Body, nested)
+					return false
+				}
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					if topFuncs[fun.Name] && fun.Name != key && !calledSet[fun.Name] {
+						calledSet[fun.Name] = true
+						callees[key] = append(callees[key], fun.Name)
+					}
+				case *ast.SelectorExpr:
+					selName := fun.Sel.Name
+					if testingAssertMethods[selName] && isTestingReceiverExpr(fun.X, scopeIdents, testingFields) {
+						directAssert[key] = true
+					}
+					for _, mkey := range methodsByName[selName] {
+						if mkey != key && !calledSet[mkey] {
+							calledSet[mkey] = true
+							callees[key] = append(callees[key], mkey)
+						}
+					}
+				}
+				return true
+			})
+		}
+		walkNode(fn.Body, baseTestingIdents)
+	}
+
+	type queueItem struct {
+		key   string
+		depth int
+	}
+	for _, tk := range testKeys {
+		if directAssert[tk] {
+			asserting++
+			continue
+		}
+		visited := map[string]bool{tk: true}
+		queue := []queueItem{{key: tk, depth: 0}}
+		found := false
+		for len(queue) > 0 && !found {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= maxAssertionHelperHops {
+				continue
+			}
+			for _, next := range callees[cur.key] {
+				if visited[next] {
+					continue
+				}
+				visited[next] = true
+				if directAssert[next] {
+					found = true
+					break
+				}
+				queue = append(queue, queueItem{key: next, depth: cur.depth + 1})
+			}
+		}
+		if found {
+			asserting++
+		}
+	}
+	return len(testKeys), asserting
+}
+
+func isGoTestTFunc(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Recv != nil || fn.Body == nil || len(fn.Body.List) == 0 {
+		return false
+	}
+	name := fn.Name.Name
+	if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+		return false
+	}
+	if fn.Type == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return false
+	}
+	param := fn.Type.Params.List[0]
+	if len(param.Names) > 1 {
+		return false
+	}
+	return isTestingTOnlyExpr(param.Type)
+}
+
+func isTestingTOnlyExpr(expr ast.Expr) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	return ok && sel.Sel != nil && sel.Sel.Name == "T"
+}
+
+func isTestingTBExpr(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		sel, ok := t.X.(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil {
+			return false
+		}
+		switch sel.Sel.Name {
+		case "T", "B", "F":
+			return true
+		}
+	case *ast.SelectorExpr:
+		if t.Sel != nil && t.Sel.Name == "TB" {
+			return true
+		}
+	}
+	return false
+}
+
+func testingTypeBaseName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		if sel, ok := t.X.(*ast.SelectorExpr); ok && sel.Sel != nil {
+			return sel.Sel.Name
+		}
+	case *ast.SelectorExpr:
+		if t.Sel != nil {
+			return t.Sel.Name
+		}
+	}
+	return ""
+}
+
+func collectTestingParamNames(ft *ast.FuncType) map[string]bool {
+	out := make(map[string]bool)
+	if ft == nil || ft.Params == nil {
+		return out
+	}
+	for _, field := range ft.Params.List {
+		if !isTestingTBExpr(field.Type) {
+			continue
+		}
+		for _, n := range field.Names {
+			out[n.Name] = true
+		}
+	}
+	return out
+}
+
+func receiverTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	t := recv.List[0].Type
+	if star, ok := t.(*ast.StarExpr); ok {
+		t = star.X
+	}
+	if ident, ok := t.(*ast.Ident); ok {
+		return ident.Name
+	}
+	return ""
+}
+
+func isTestingReceiverExpr(x ast.Expr, scopeIdents, testingFields map[string]bool) bool {
+	switch v := x.(type) {
+	case *ast.Ident:
+		return scopeIdents[v.Name]
+	case *ast.SelectorExpr:
+		return v.Sel != nil && testingFields[v.Sel.Name]
+	}
+	return false
+}
+
+func copyStringBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func readInstalledContractTests(repoDir string) []contractTestFile {
 	var out []contractTestFile
 	for _, name := range allContractTestFilenames {
@@ -449,10 +755,14 @@ func readInstalledContractTests(repoDir string) []contractTestFile {
 		case contractChaosTestFilename:
 			workerID = "w-test-chaos"
 		}
+		src := string(data)
+		totalTests, assertingTests := CountAssertingGoTestFuncs(name, src)
 		out = append(out, contractTestFile{
-			Filename: name,
-			WorkerID: workerID,
-			Content:  string(data),
+			Filename:       name,
+			WorkerID:       workerID,
+			Content:        src,
+			TotalTests:     totalTests,
+			AssertingTests: assertingTests,
 		})
 	}
 	return out
@@ -618,6 +928,7 @@ func (o *Orchestrator) runContractTestBarrier(
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
 			Model:          integModel,
+			FallbackModels: o.fallbackModelsFor(integModel),
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
@@ -796,6 +1107,7 @@ func (o *Orchestrator) runCollabEscalation(
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
 		Model:          escModel,
+		FallbackModels: o.fallbackModelsFor(escModel),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  strings.TrimSpace(o.cfg.ThinkingLevel),

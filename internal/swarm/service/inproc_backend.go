@@ -221,7 +221,6 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 			ThinkingLevel:       strings.TrimSpace(req.GetThinkingLevel()),
 			ThinkingLevelWorker: strings.TrimSpace(req.GetThinkingLevelWorker()),
 			RequestTimeout:      fastagent.DefaultRequestTimeout,
-			FirstByteTimeout:    fastagent.DefaultFirstByteTimeout,
 			ChunkTimeout:        fastagent.DefaultChunkTimeout,
 			MaxTurns:            int(req.GetMaxTurns()),
 			Image:               image,

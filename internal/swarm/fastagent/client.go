@@ -35,16 +35,18 @@ import (
 )
 
 const (
-	DefaultBaseURL          = "https://generativelanguage.googleapis.com"
-	DefaultModel            = "gemini-2.5-pro"
-	DefaultMaxOutputTokens  = 65536
-	DefaultRequestTimeout   = 240 * time.Second
-	DefaultFirstByteTimeout = 90 * time.Second
-	DefaultChunkTimeout     = 45 * time.Second
+	DefaultBaseURL                     = "https://generativelanguage.googleapis.com"
+	DefaultModel                       = "gemini-2.5-pro"
+	DefaultMaxOutputTokens             = 65536
+	DefaultRequestTimeout              = 240 * time.Second
+	DefaultFirstByteTimeout            = 90 * time.Second
+	DefaultLowThinkingFirstByteTimeout = 60 * time.Second
+	DefaultChunkTimeout                = 45 * time.Second
 
 	defaultMaxHTTPRetries      = 2
 	defaultMaxTimeoutRetries   = 1
 	defaultMaxRateLimitRetries = 5
+	fallbackRateLimitThreshold = 2
 	defaultRetryBaseDelay      = 500 * time.Millisecond
 	defaultRateLimitBaseDelay  = 2 * time.Second
 	maxRetryDelay              = 15 * time.Second
@@ -64,6 +66,7 @@ type ClientConfig struct {
 	BaseURL             string
 	APIKey              string
 	Model               string
+	FallbackModels      []string
 	ThinkingBudget      *int
 	ThinkingLevel       string
 	ForceThinkingLevel  bool
@@ -74,6 +77,7 @@ type ClientConfig struct {
 	ChunkTimeout        time.Duration
 	DisableStreaming    bool
 	MaxRetries          int
+	MaxTimeoutRetries   int
 	MaxRateLimitRetries int
 	RetryBaseDelay      time.Duration
 	RateLimitBaseDelay  time.Duration
@@ -88,6 +92,33 @@ type Client struct {
 	log               io.Writer
 	temp              float64
 	maxTimeoutRetries int
+	modelChain        []string
+
+	mu                 sync.Mutex
+	activeModelIdx     int
+	stripThoughtBefore int
+}
+
+// DefaultFirstByteTimeoutForThinking returns the default first-byte SSE idle
+// timeout for thinkingLevel: 60s for LOW/MINIMAL and 90s otherwise.
+func DefaultFirstByteTimeoutForThinking(thinkingLevel string) time.Duration {
+	switch strings.ToUpper(strings.TrimSpace(thinkingLevel)) {
+	case "LOW", "MINIMAL":
+		return DefaultLowThinkingFirstByteTimeout
+	default:
+		return DefaultFirstByteTimeout
+	}
+}
+
+// ActiveModel returns the currently active Gemini model (which may have
+// switched to a FallbackModels entry after repeated 429/503 or stream timeout).
+func (c *Client) ActiveModel() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeModelIdx >= 0 && c.activeModelIdx < len(c.modelChain) {
+		return c.modelChain[c.activeModelIdx]
+	}
+	return c.cfg.Model
 }
 
 // NewClient creates a Gemini REST client with defaults applied.
@@ -103,9 +134,29 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.APIKey == "" {
 		cfg.APIKey = os.Getenv("GEMINI_API_KEY")
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if cfg.Model == "" {
 		cfg.Model = DefaultModel
 	}
+	modelChain := make([]string, 0, 1+len(cfg.FallbackModels))
+	seenModels := map[string]struct{}{strings.ToLower(cfg.Model): {}}
+	modelChain = append(modelChain, cfg.Model)
+	var cleanFallbacks []string
+	for _, fm := range cfg.FallbackModels {
+		fm = strings.TrimSpace(fm)
+		if fm == "" {
+			continue
+		}
+		key := strings.ToLower(fm)
+		if _, dup := seenModels[key]; dup {
+			continue
+		}
+		seenModels[key] = struct{}{}
+		cleanFallbacks = append(cleanFallbacks, fm)
+		modelChain = append(modelChain, fm)
+	}
+	cfg.FallbackModels = cleanFallbacks
+
 	if cfg.MaxOutputTokens <= 0 {
 		cfg.MaxOutputTokens = DefaultMaxOutputTokens
 	}
@@ -113,19 +164,25 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		cfg.Timeout = DefaultRequestTimeout
 	}
 	if cfg.FirstByteTimeout <= 0 {
-		cfg.FirstByteTimeout = DefaultFirstByteTimeout
+		cfg.FirstByteTimeout = DefaultFirstByteTimeoutForThinking(cfg.ThinkingLevel)
 	}
 	if cfg.ChunkTimeout <= 0 {
 		cfg.ChunkTimeout = DefaultChunkTimeout
 	}
-	maxTimeoutRetries := defaultMaxTimeoutRetries
+	var maxTimeoutRetries int
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
 		cfg.MaxRateLimitRetries = 0
-		maxTimeoutRetries = 0
 	} else {
 		if cfg.MaxRetries == 0 {
 			cfg.MaxRetries = defaultMaxHTTPRetries
+		}
+		if cfg.MaxTimeoutRetries < 0 {
+			maxTimeoutRetries = 0
+		} else if cfg.MaxTimeoutRetries > 0 && cfg.MaxTimeoutRetries < defaultMaxTimeoutRetries {
+			maxTimeoutRetries = cfg.MaxTimeoutRetries
+		} else {
+			maxTimeoutRetries = defaultMaxTimeoutRetries
 		}
 		if cfg.MaxRateLimitRetries < 0 {
 			cfg.MaxRateLimitRetries = 0
@@ -162,6 +219,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		log:               logW,
 		temp:              temp,
 		maxTimeoutRetries: maxTimeoutRetries,
+		modelChain:        modelChain,
 	}, nil
 }
 
@@ -285,17 +343,14 @@ const (
 	errTransient
 )
 
-// Generate sends a streaming generateContent request (with automatic fallback
-// to plain JSON responses) and retries transient errors with separate budgets
-// for rate limits (429/503), timeouts/idle stalls, and other transient faults.
-func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []Content, tools []Tool) (*GenerateResponse, error) {
+func (c *Client) buildRequest(model, systemPrompt string, contents []Content, tools []Tool, stripThoughtBefore int) ([]byte, string, error) {
 	temp := c.temp
 	genCfg := &GenerationConfig{
 		Temperature:     &temp,
 		MaxOutputTokens: c.cfg.MaxOutputTokens,
 	}
-	if lvl := normalizeThinkingLevel(c.cfg.Model, c.cfg.ThinkingLevel); lvl != "" {
-		if c.cfg.ForceThinkingLevel || SupportsThinkingLevel(c.cfg.Model) {
+	if lvl := normalizeThinkingLevel(model, c.cfg.ThinkingLevel); lvl != "" {
+		if c.cfg.ForceThinkingLevel || SupportsThinkingLevel(model) {
 			genCfg.ThinkingConfig = &ThinkingConfig{
 				ThinkingLevel:   lvl,
 				IncludeThoughts: !c.cfg.DisableStreaming && lvl != "MINIMAL",
@@ -328,8 +383,9 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 			IncludeThoughts: true,
 		}
 	}
+	reqContents := stripThoughtParts(contents, stripThoughtBefore)
 	reqBody := GenerateRequest{
-		Contents:         contents,
+		Contents:         reqContents,
 		Tools:            tools,
 		GenerationConfig: genCfg,
 	}
@@ -341,21 +397,126 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+		return nil, "", fmt.Errorf("marshal request: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", c.cfg.BaseURL, url.PathEscape(c.cfg.Model))
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", c.cfg.BaseURL, url.PathEscape(model))
 	if c.cfg.DisableStreaming {
-		endpoint = fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.cfg.BaseURL, url.PathEscape(c.cfg.Model))
+		endpoint = fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.cfg.BaseURL, url.PathEscape(model))
+	}
+	return payload, endpoint, nil
+}
+
+// stripThoughtParts returns a shallow copy of contents where turns before limit
+// have Thought: true parts dropped and ThoughtSignature cleared so switching
+// Gemini models mid-conversation never fails with 400 thought-signature mismatch.
+func stripThoughtParts(contents []Content, limit int) []Content {
+	if limit <= 0 || len(contents) == 0 {
+		return contents
+	}
+	if limit > len(contents) {
+		limit = len(contents)
+	}
+	out := make([]Content, len(contents))
+	copy(out, contents)
+	for i := 0; i < limit; i++ {
+		parts := out[i].Parts
+		cleaned := make([]Part, 0, len(parts))
+		changed := false
+		for _, p := range parts {
+			if p.Thought {
+				changed = true
+				continue
+			}
+			if p.ThoughtSignature != "" {
+				p.ThoughtSignature = ""
+				changed = true
+			}
+			cleaned = append(cleaned, p)
+		}
+		if changed {
+			if len(cleaned) == 0 {
+				cleaned = []Part{{Text: " "}}
+			}
+			out[i] = Content{
+				Role:  out[i].Role,
+				Parts: cleaned,
+			}
+		}
+	}
+	return out
+}
+
+// Generate sends a streaming generateContent request (with automatic fallback
+// to plain JSON responses) and retries transient errors with separate budgets
+// for rate limits (429/503), timeouts/idle stalls, and other transient faults.
+// When FallbackModels are configured, after 2 consecutive 429/503 errors or 1
+// stream/request timeout it switches to the next fallback model, strips prior
+// model thoughts/thoughtSignatures, and rebuilds the request payload.
+func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []Content, tools []Tool) (*GenerateResponse, error) {
+	c.mu.Lock()
+	curIdx := c.activeModelIdx
+	stripBefore := c.stripThoughtBefore
+	c.mu.Unlock()
+	if curIdx < 0 || curIdx >= len(c.modelChain) {
+		curIdx = 0
+	}
+	activeModel := c.modelChain[curIdx]
+
+	payload, endpoint, err := c.buildRequest(activeModel, systemPrompt, contents, tools, stripBefore)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
-		rateLimitRetries int
-		timeoutRetries   int
-		transientRetries int
-		transientDelay   = c.cfg.RetryBaseDelay
-		rateLimitDelay   = c.cfg.RateLimitBaseDelay
+		rateLimitRetries      int
+		consecutiveRateLimits int
+		timeoutRetries        int
+		transientRetries      int
+		transientDelay        = c.cfg.RetryBaseDelay
+		rateLimitDelay        = c.cfg.RateLimitBaseDelay
 	)
+
+	tryFallback := func(reason string) bool {
+		if curIdx+1 >= len(c.modelChain) {
+			return false
+		}
+		prevModel := activeModel
+		nextIdx := curIdx + 1
+		nextModel := c.modelChain[nextIdx]
+		nextStrip := len(contents)
+		nextPayload, nextEndpoint, berr := c.buildRequest(nextModel, systemPrompt, contents, tools, nextStrip)
+		if berr != nil {
+			return false
+		}
+		curIdx = nextIdx
+		activeModel = nextModel
+		stripBefore = nextStrip
+		payload = nextPayload
+		endpoint = nextEndpoint
+
+		c.mu.Lock()
+		if curIdx > c.activeModelIdx {
+			c.activeModelIdx = curIdx
+		}
+		if stripBefore > c.stripThoughtBefore {
+			c.stripThoughtBefore = stripBefore
+		}
+		c.mu.Unlock()
+
+		rateLimitRetries = 0
+		consecutiveRateLimits = 0
+		timeoutRetries = 0
+		transientRetries = 0
+		transientDelay = c.cfg.RetryBaseDelay
+		rateLimitDelay = c.cfg.RateLimitBaseDelay
+
+		if c.log != nil {
+			_, _ = fmt.Fprintf(c.log, "[fastagent] fallback from=%s to=%s reason=%s\n", prevModel, activeModel, reason)
+		}
+		return true
+	}
+
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -373,6 +534,10 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		case errFatal:
 			return nil, err
 		case errRateLimit:
+			consecutiveRateLimits++
+			if consecutiveRateLimits >= fallbackRateLimitThreshold && tryFallback(retryReasonLabel(cls, err)) {
+				continue
+			}
 			if rateLimitRetries >= c.cfg.MaxRateLimitRetries {
 				return nil, err
 			}
@@ -381,6 +546,10 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 			wait = computeRetryWait(rateLimitDelay, retryAfter, maxRateLimitDelay)
 			rateLimitDelay = min(rateLimitDelay*2, maxRateLimitDelay)
 		case errTimeout:
+			consecutiveRateLimits = 0
+			if tryFallback(retryReasonLabel(cls, err)) {
+				continue
+			}
 			if timeoutRetries >= c.maxTimeoutRetries {
 				return nil, err
 			}
@@ -389,6 +558,7 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 			wait = computeRetryWait(transientDelay, retryAfter, maxRetryDelay)
 			transientDelay = min(transientDelay*2, maxRetryDelay)
 		case errTransient:
+			consecutiveRateLimits = 0
 			if transientRetries >= c.cfg.MaxRetries {
 				return nil, err
 			}
@@ -401,7 +571,7 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		}
 		if c.log != nil {
 			_, _ = fmt.Fprintf(c.log, "[fastagent] retry model=%s attempt=%d reason=%s wait=%s\n",
-				c.cfg.Model, attempt, retryReasonLabel(cls, err), wait.Round(time.Millisecond))
+				activeModel, attempt, retryReasonLabel(cls, err), wait.Round(time.Millisecond))
 		}
 		if err := sleepCtx(ctx, wait); err != nil {
 			return nil, err

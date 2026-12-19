@@ -60,6 +60,7 @@ func main() {
 	prompt := flag.String("prompt", "", "task prompt text")
 	promptFile := flag.String("prompt-file", "", "path to prompt file, or '-' for stdin (defaults to AX_SWARM_PROMPT env)")
 	model := flag.String("model", defaultEnv("AX_SWARM_MODEL", fastagent.DefaultModel), "Gemini model name")
+	fallbackModels := flag.String("fallback-models", os.Getenv("AX_SWARM_FALLBACK_MODELS"), "optional comma-separated fallback Gemini models on 429/503 or stream timeout (env: AX_SWARM_FALLBACK_MODELS)")
 	temp := flag.Float64("temp", defaultTemp, "sampling temperature")
 	thinkingBudget := flag.Int("thinking-budget", defaultThinkingBudget, "optional Gemini thinking budget (0 disables, -1 dynamic)")
 	thinkingLevel := flag.String("thinking-level", defaultEnv("AX_SWARM_THINKING_LEVEL", ""), "optional Gemini 3 thinking level (MINIMAL, LOW, MEDIUM, HIGH; overrides --thinking-budget)")
@@ -71,11 +72,11 @@ func main() {
 	preflight := flag.String("preflight", "", "optional shell command that must pass before done() succeeds")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall run timeout (0 = unlimited)")
 	reqTimeout := flag.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total HTTP timeout")
-	firstByteTimeout := flag.Duration("first-byte-timeout", fastagent.DefaultFirstByteTimeout, "first-byte SSE idle timeout waiting for chunk 1")
+	firstByteTimeout := flag.Duration("first-byte-timeout", 0, "first-byte SSE idle timeout waiting for chunk 1 (0 = 60s for LOW/MINIMAL thinking, 90s otherwise)")
 	chunkTimeout := flag.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout")
 	cmdTimeout := flag.Duration("cmd-timeout", 30*time.Second, "per-command execution timeout")
 	baseURL := flag.String("base-url", defaultEnv("GEMINI_BASE_URL", fastagent.DefaultBaseURL), "Gemini REST API base URL")
-	systemPrompt := flag.String("system-prompt", "", "optional system prompt override")
+	systemPrompt := flag.String("system-prompt", os.Getenv("AX_SWARM_SYSTEM_PROMPT"), "optional system prompt override (env: AX_SWARM_SYSTEM_PROMPT)")
 	boardURL := flag.String("board-url", os.Getenv("AX_SWARM_BOARD_URL"), "optional live swarm board URL (env: AX_SWARM_BOARD_URL)")
 	boardToken := flag.String("board-token", os.Getenv("AX_SWARM_BOARD_TOKEN"), "bearer token for the live swarm board (env: AX_SWARM_BOARD_TOKEN)")
 	workerID := flag.String("worker-id", defaultEnv("AX_SWARM_WORKER_ID", os.Getenv("AX_SWARM_WORKER")), "worker identifier for live swarm board attribution (env: AX_SWARM_WORKER_ID)")
@@ -97,6 +98,7 @@ func main() {
 	client, err := fastagent.NewClient(fastagent.ClientConfig{
 		BaseURL:          *baseURL,
 		Model:            *model,
+		FallbackModels:   splitCSV(*fallbackModels),
 		ThinkingBudget:   budgetPtr,
 		ThinkingLevel:    strings.TrimSpace(*thinkingLevel),
 		MaxOutputTokens:  *maxOutputTokens,
@@ -192,4 +194,17 @@ func defaultEnv(key, fallback string) string {
 func envBool(key string) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	return v == "1" || v == "true" || v == "yes"
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
