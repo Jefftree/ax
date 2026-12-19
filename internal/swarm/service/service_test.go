@@ -1,0 +1,705 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package service
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/ax/internal/swarm/mcp"
+	"github.com/google/ax/internal/swarm/orchestrator"
+	"github.com/google/ax/pkg/apis/v1alpha1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+type funcWorkerBackend struct {
+	fn func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error)
+}
+
+func (f funcWorkerBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+	return f.fn(ctx, task)
+}
+
+func startTestSwarmGRPCServer(t *testing.T, svc *Service) v1alpha1.SwarmServiceClient {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	gsrv := grpc.NewServer()
+	v1alpha1.RegisterSwarmServiceServer(gsrv, svc)
+	go func() { _ = gsrv.Serve(lis) }()
+	t.Cleanup(func() {
+		svc.Close()
+		gsrv.Stop()
+		_ = lis.Close()
+	})
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return v1alpha1.NewSwarmServiceClient(conn)
+}
+
+func sampleGoFiles() []*v1alpha1.File {
+	return []*v1alpha1.File{
+		{Path: "go.mod", Content: "module example.com/calc\n\ngo 1.22\n"},
+		{Path: "calc.go", Content: "package calc\n\nfunc Add(a, b int) int { return a - b }\n"},
+		{Path: "calc_test.go", Content: "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"got %d want 5\", got)\n\t}\n}\n"},
+	}
+}
+
+func TestSwarmServiceEndToEndGRPC(t *testing.T) {
+	tempBase := t.TempDir()
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	t.Cleanup(func() { _ = router.Close() })
+
+	var seenLiveBoardURL atomic.Value
+	backend := funcWorkerBackend{
+		fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+			if task.LiveBoardURL != "" {
+				seenLiveBoardURL.Store(task.LiveBoardURL)
+			}
+			// Fix calc.go directly in the worker's isolated git worktree.
+			fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			return orchestrator.WorkerResult{
+				Summary:       "fixed Add implementation",
+				Tokens:        1000,
+				PromptTokens:  700,
+				OutputTokens:  250,
+				CachedTokens:  200,
+				ThoughtTokens: 50,
+			}, nil
+		},
+	}
+
+	svc := New(Options{
+		Store:              NewMemorySwarmStore(),
+		BoardRouter:        router,
+		LiveBoardPublicURL: "http://ax-swarm-board.ax-system.svc.cluster.local:8090",
+		TempBaseDir:        tempBase,
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return backend, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	withTW := false
+	withSA := false
+	created, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-e2e-1",
+		Prompt:          "Fix Add bug in calc.go so TestAdd passes",
+		Mode:            "speculative",
+		Workers:         2,
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+	if created.GetId() != "swarm-e2e-1" {
+		t.Fatalf("id = %q, want swarm-e2e-1", created.GetId())
+	}
+
+	// Stream live events from seq 0 until terminal state.
+	stream, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{
+		Id:       created.GetId(),
+		SinceSeq: 0,
+	})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	var events []*v1alpha1.SwarmEvent
+	for {
+		ev, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream.Recv: %v", err)
+		}
+		events = append(events, ev)
+	}
+	if len(events) < 3 {
+		t.Fatalf("expected >= 3 events, got %d", len(events))
+	}
+	for i := 1; i < len(events); i++ {
+		if events[i].GetSeq() <= events[i-1].GetSeq() {
+			t.Fatalf("non-monotonic seq at %d: %d <= %d", i, events[i].GetSeq(), events[i-1].GetSeq())
+		}
+	}
+	lastEv := events[len(events)-1]
+	if lastEv.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("terminal event state = %v (msg=%q), want SUCCEEDED", lastEv.GetState(), lastEv.GetMessage())
+	}
+
+	// Verify in-process live board URL was wired to workers with our swarm ID.
+	if gotURL, _ := seenLiveBoardURL.Load().(string); gotURL != "http://ax-swarm-board.ax-system.svc.cluster.local:8090/swarms/swarm-e2e-1" {
+		t.Fatalf("worker LiveBoardURL = %q, want .../swarms/swarm-e2e-1", gotURL)
+	}
+
+	// Historical replay with since_seq skips earlier events and terminates immediately.
+	replayStream, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{
+		Id:       created.GetId(),
+		SinceSeq: 1,
+	})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents replay: %v", err)
+	}
+	var replayed []*v1alpha1.SwarmEvent
+	for {
+		ev, err := replayStream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("replay.Recv: %v", err)
+		}
+		replayed = append(replayed, ev)
+	}
+	if len(replayed) != len(events)-1 {
+		t.Fatalf("replayed %d events, want %d", len(replayed), len(events)-1)
+	}
+
+	// Verify GetSwarm metrics.
+	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: created.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm: %v", err)
+	}
+	if got.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("GetSwarm state = %v, want SUCCEEDED", got.GetState())
+	}
+	if got.GetTotalTokens() < 1000 {
+		t.Fatalf("TotalTokens = %d, want >= 1000", got.GetTotalTokens())
+	}
+	if got.GetNonCachedTokens() != got.GetTotalTokens()-got.GetCachedTokens() {
+		t.Fatalf("NonCachedTokens = %d, want %d", got.GetNonCachedTokens(), got.GetTotalTokens()-got.GetCachedTokens())
+	}
+	if got.GetBestScore() < 1.0 {
+		t.Fatalf("BestScore = %v, want >= 1.0", got.GetBestScore())
+	}
+
+	// Verify GetSwarmDiff returns a valid patch that fixes a fresh copy of the repo.
+	diffResp, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: created.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff: %v", err)
+	}
+	if !strings.Contains(diffResp.GetDiff(), "+func Add(a, b int) int { return a + b }") {
+		t.Fatalf("unexpected diff:\n%s", diffResp.GetDiff())
+	}
+	if diffResp.GetMerged() < 1 || diffResp.GetStrategy() != "speculative" {
+		t.Fatalf("unexpected diff metadata: merged=%d strategy=%q", diffResp.GetMerged(), diffResp.GetStrategy())
+	}
+
+	verifyDir := t.TempDir()
+	if err := materializeFiles(verifyDir, sampleGoFiles()); err != nil {
+		t.Fatalf("materialize verify dir: %v", err)
+	}
+	applyCmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
+	applyCmd.Dir = verifyDir
+	applyCmd.Stdin = strings.NewReader(diffResp.GetDiff())
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git apply diff failed: %v (%s)", err, string(out))
+	}
+	testCmd := exec.CommandContext(ctx, "go", "test", "./...")
+	testCmd.Dir = verifyDir
+	testCmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	if out, err := testCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test on patched repo failed: %v (%s)", err, string(out))
+	}
+
+	// Verify staging repo was cleaned up.
+	if _, err := os.Stat(filepath.Join(tempBase, "swarm-e2e-1")); !os.IsNotExist(err) {
+		t.Fatalf("expected staging dir to be cleaned up, stat err=%v", err)
+	}
+
+	// Verify ListSwarms filtering and pagination.
+	withTW2 := false
+	withSA2 := false
+	_, err = cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-e2e-2",
+		Prompt:          "Fix Add bug in calc.go",
+		Mode:            "single",
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW2,
+		WithSpecAuditor: &withSA2,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm 2: %v", err)
+	}
+	st2, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: "swarm-e2e-2"})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents 2: %v", err)
+	}
+	for {
+		if _, err := st2.Recv(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("st2.Recv: %v", err)
+		}
+	}
+
+	page1, err := cl.ListSwarms(ctx, &v1alpha1.ListSwarmsRequest{
+		State:    v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED,
+		PageSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("ListSwarms page 1: %v", err)
+	}
+	if len(page1.GetSwarms()) != 1 || page1.GetNextPageToken() == "" {
+		t.Fatalf("page1 = %d items, next=%q", len(page1.GetSwarms()), page1.GetNextPageToken())
+	}
+	page2, err := cl.ListSwarms(ctx, &v1alpha1.ListSwarmsRequest{
+		State:     v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED,
+		PageSize:  1,
+		PageToken: page1.GetNextPageToken(),
+	})
+	if err != nil {
+		t.Fatalf("ListSwarms page 2: %v", err)
+	}
+	if len(page2.GetSwarms()) != 1 || page2.GetSwarms()[0].GetId() == page1.GetSwarms()[0].GetId() {
+		t.Fatalf("unexpected page2: %v", page2.GetSwarms())
+	}
+}
+
+func TestSwarmServiceCancelActiveAndIdempotent(t *testing.T) {
+	started := make(chan struct{}, 1)
+	tempBase := t.TempDir()
+
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: tempBase,
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{
+				fn: func(ctx context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					return orchestrator.WorkerResult{Tokens: 42}, ctx.Err()
+				},
+			}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	withTW := false
+	withSA := false
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-cancel-1",
+		Prompt:          "Long running task",
+		Mode:            "single",
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+
+	// Open live stream concurrently before cancelling.
+	streamDone := make(chan v1alpha1.SwarmState, 1)
+	streamErr := make(chan error, 1)
+	go func() {
+		st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+		if err != nil {
+			streamErr <- err
+			return
+		}
+		var last v1alpha1.SwarmState
+		for {
+			ev, err := st.Recv()
+			if errors.Is(err, io.EOF) {
+				streamDone <- last
+				return
+			}
+			if err != nil {
+				streamErr <- err
+				return
+			}
+			last = ev.GetState()
+		}
+	}()
+
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for worker to start")
+	}
+
+	cancelled, err := cl.CancelSwarm(ctx, &v1alpha1.CancelSwarmRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("CancelSwarm: %v", err)
+	}
+	if cancelled.GetState() != v1alpha1.SwarmState_SWARM_STATE_CANCELLED {
+		t.Fatalf("cancelled state = %v, want CANCELLED", cancelled.GetState())
+	}
+
+	select {
+	case err := <-streamErr:
+		t.Fatalf("stream error: %v", err)
+	case finalState := <-streamDone:
+		if finalState != v1alpha1.SwarmState_SWARM_STATE_CANCELLED {
+			t.Fatalf("stream final state = %v, want CANCELLED", finalState)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for stream EOF after cancel")
+	}
+
+	// Calling CancelSwarm again on a terminal swarm is idempotent.
+	again, err := cl.CancelSwarm(ctx, &v1alpha1.CancelSwarmRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("second CancelSwarm: %v", err)
+	}
+	if again.GetState() != v1alpha1.SwarmState_SWARM_STATE_CANCELLED {
+		t.Fatalf("second cancel state = %v, want CANCELLED", again.GetState())
+	}
+}
+
+func TestSwarmServiceHardTokenBudgetEnforcement(t *testing.T) {
+	var calls atomic.Int32
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{
+				fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+					calls.Add(1)
+					return orchestrator.WorkerResult{
+						Summary: "expensive turn",
+						Tokens:  600,
+					}, errors.New("retryable error")
+				},
+			}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	withTW := false
+	withSA := false
+	retries := int32(3)
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-budget-1",
+		Prompt:          "Fix bug",
+		Mode:            "single",
+		BudgetTokens:    500,
+		MaxRetries:      &retries,
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	sawBudgetEvent := false
+	for {
+		ev, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if ev.GetKind() == "budget" {
+			sawBudgetEvent = true
+		}
+	}
+	if !sawBudgetEvent {
+		t.Fatal("expected a budget event when hard token budget was exceeded")
+	}
+	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm: %v", err)
+	}
+	if got.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+		t.Fatalf("state = %v, want FAILED", got.GetState())
+	}
+	if !strings.Contains(got.GetError(), "token budget exceeded") {
+		t.Fatalf("error = %q, want token budget exceeded", got.GetError())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("worker calls = %d, want 1 (hard budget must block retries)", calls.Load())
+	}
+}
+
+func TestSwarmServiceValidationAndErrors(t *testing.T) {
+	svc := New(Options{
+		Store: NewMemorySwarmStore(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				return orchestrator.WorkerResult{}, nil
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		req  *v1alpha1.CreateSwarmRequest
+	}{
+		{"empty prompt", &v1alpha1.CreateSwarmRequest{}},
+		{"bad mode", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Mode: "bogus"}},
+		{"bad agent", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Agent: "unknown"}},
+		{"negative budget", &v1alpha1.CreateSwarmRequest{Prompt: "hi", BudgetTokens: -1}},
+		{"path traversal", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Files: []*v1alpha1.File{{Path: "../escape.go", Content: "x"}}}},
+		{"git path", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Files: []*v1alpha1.File{{Path: ".git/config", Content: "x"}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := cl.CreateSwarm(ctx, tc.req); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("got code %v (%v), want InvalidArgument", status.Code(err), err)
+			}
+		})
+	}
+
+	if _, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: "does-not-exist"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetSwarm missing: got %v, want NotFound", status.Code(err))
+	}
+	if _, err := cl.CancelSwarm(ctx, &v1alpha1.CancelSwarmRequest{Id: "does-not-exist"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("CancelSwarm missing: got %v, want NotFound", status.Code(err))
+	}
+	if _, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: "does-not-exist"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetSwarmDiff missing: got %v, want NotFound", status.Code(err))
+	}
+
+	// Duplicate ID returns AlreadyExists.
+	_, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{Id: "dup-id", Prompt: "p", Mode: "single"})
+	if err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	if _, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{Id: "dup-id", Prompt: "p", Mode: "single"}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("duplicate create: got %v, want AlreadyExists", status.Code(err))
+	}
+}
+
+type fakeInProcAXServer struct {
+	v1alpha1.UnimplementedAXServer
+	mu         sync.Mutex
+	workspaces map[string]*v1alpha1.Workspace
+}
+
+func (f *fakeInProcAXServer) GetWorkspace(_ context.Context, req *v1alpha1.GetWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ws, ok := f.workspaces[req.GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "workspace not found")
+	}
+	return ws, nil
+}
+
+func (f *fakeInProcAXServer) CreateWorkspace(_ context.Context, req *v1alpha1.CreateWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.workspaces == nil {
+		f.workspaces = make(map[string]*v1alpha1.Workspace)
+	}
+	ws := req.GetWorkspace()
+	f.workspaces[ws.GetMetadata().GetName()] = ws
+	return ws, nil
+}
+
+type fakeInProcAgentServer struct {
+	v1alpha1.UnimplementedAgentServiceServer
+	mu          sync.Mutex
+	createdIDs  []string
+	deletedIDs  []string
+	lastExecReq *v1alpha1.ExecSessionRequest
+	execFiles   map[string]string
+	exitCode    int32
+	stdout      []byte
+	stderr      []byte
+}
+
+func (f *fakeInProcAgentServer) CreateSession(_ context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := req.GetSessionId()
+	f.createdIDs = append(f.createdIDs, id)
+	return &v1alpha1.Session{Id: id, Atespace: req.GetAtespace()}, nil
+}
+
+func (f *fakeInProcAgentServer) DeleteSession(_ context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedIDs = append(f.deletedIDs, req.GetSessionId())
+	return &emptypb.Empty{}, nil
+}
+
+func (f *fakeInProcAgentServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastExecReq = req
+	f.execFiles = make(map[string]string)
+	gz, err := gzip.NewReader(bytes.NewReader(req.GetStdin()))
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		raw, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, err
+		}
+		f.execFiles[hdr.Name] = string(raw)
+	}
+	return &v1alpha1.ExecSessionResponse{
+		ExitCode: f.exitCode,
+		Stdout:   f.stdout,
+		Stderr:   f.stderr,
+	}, nil
+}
+
+func TestInProcClientsAndSandboxVerifyRunner(t *testing.T) {
+	fakeAX := &fakeInProcAXServer{}
+	fakeAgent := &fakeInProcAgentServer{
+		exitCode: 0,
+		stdout:   []byte("ok example.com/calc 0.01s\n"),
+	}
+	inproc, err := NewInProcClients(fakeAX, fakeAgent)
+	if err != nil {
+		t.Fatalf("NewInProcClients: %v", err)
+	}
+	defer inproc.Close()
+
+	runner, err := NewSandboxVerifyRunner(SandboxVerifyConfig{
+		AXClient:    inproc.AXClient,
+		AgentClient: inproc.AgentClient,
+		SwarmID:     "swarm-sbx-1",
+		Image:       "example.com/fast@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxVerifyRunner: %v", err)
+	}
+
+	dir := t.TempDir()
+	if err := materializeFiles(dir, sampleGoFiles()); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	// .git must be skipped from tar upload.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	out, err := runner.Run(ctx, dir, []string{"GOTOOLCHAIN=local"}, []string{"go", "test", "./..."})
+	if err != nil {
+		t.Fatalf("runner.Run pass: %v", err)
+	}
+	if !strings.Contains(out, "ok example.com/calc") {
+		t.Fatalf("unexpected stdout: %q", out)
+	}
+	if fakeAgent.execFiles["calc.go"] == "" || fakeAgent.execFiles[".git/HEAD"] != "" {
+		t.Fatalf("unexpected tar files: %v", fakeAgent.execFiles)
+	}
+	if fakeAgent.lastExecReq.GetEnv()["GOTOOLCHAIN"] != "local" {
+		t.Fatalf("env missing GOTOOLCHAIN=local: %v", fakeAgent.lastExecReq.GetEnv())
+	}
+
+	// Second call reuses the same warm verification session and propagates failures.
+	fakeAgent.exitCode = 1
+	fakeAgent.stdout = []byte("FAIL example.com/calc\n")
+	out, err = runner.Run(ctx, dir, nil, []string{"go", "test", "./..."})
+	if err == nil || !strings.Contains(out, "FAIL") {
+		t.Fatalf("expected failure output, got out=%q err=%v", out, err)
+	}
+	if len(fakeAgent.createdIDs) != 1 {
+		t.Fatalf("expected 1 reused verifier session, got %d", len(fakeAgent.createdIDs))
+	}
+
+	if err := runner.Close(ctx); err != nil {
+		t.Fatalf("runner.Close: %v", err)
+	}
+	if len(fakeAgent.deletedIDs) != 1 || fakeAgent.deletedIDs[0] != fakeAgent.createdIDs[0] {
+		t.Fatalf("expected verifier session deleted, got %v", fakeAgent.deletedIDs)
+	}
+}
+
+func TestSwarmServiceRecover(t *testing.T) {
+	store := NewMemorySwarmStore()
+	ctx := context.Background()
+	if err := store.CreateSwarm(ctx, &v1alpha1.Swarm{
+		Id:       "orphan-1",
+		Atespace: v1alpha1.DefaultAtespace,
+		State:    v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+	}); err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+	svc := New(Options{Store: store})
+	if err := svc.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	rec, err := store.GetSwarm(ctx, v1alpha1.DefaultAtespace, "orphan-1")
+	if err != nil {
+		t.Fatalf("GetSwarm: %v", err)
+	}
+	if rec.Swarm.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+		t.Fatalf("recovered state = %v, want FAILED", rec.Swarm.GetState())
+	}
+	events, err := store.ListEvents(ctx, v1alpha1.DefaultAtespace, "orphan-1", 0)
+	if err != nil || len(events) != 1 || events[0].GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+		t.Fatalf("expected terminal recovery event, got %v (err=%v)", events, err)
+	}
+}

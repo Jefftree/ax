@@ -689,10 +689,10 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	var buildOut string
 	if hasGo {
 		var buildErr error
-		buildOut, buildErr = runDirCmd(ctx, wt, env, tournamentEvalCmdTimeout, "go", "build", "./...")
+		buildOut, buildErr = o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, "go", "build", "./...")
 		if buildErr != nil {
 			if cleaned, cerr := gate.CleanUnusedImports(wt, buildOut); cerr == nil && cleaned {
-				buildOut, buildErr = runDirCmd(ctx, wt, env, tournamentEvalCmdTimeout, "go", "build", "./...")
+				buildOut, buildErr = o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, "go", "build", "./...")
 			}
 		}
 		if buildErr != nil {
@@ -730,10 +730,10 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 		}
 	}
 
-	testOut, testErr := runDirCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+	testOut, testErr := o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 	if testErr != nil {
 		if cleaned, cerr := gate.CleanUnusedImports(wt, testOut); cerr == nil && cleaned {
-			testOut, testErr = runDirCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+			testOut, testErr = o.runEvalCmd(ctx, wt, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 			if wroteContract {
 				if data, rerr := os.ReadFile(filepath.Join(wt, contractTestFilename)); rerr == nil && len(bytes.TrimSpace(data)) > 0 {
 					cleanedContractTest = string(data)
@@ -859,10 +859,10 @@ func (o *Orchestrator) runTournamentSynthRound(
 	var buildOut string
 	if hasGo {
 		var buildErr error
-		buildOut, buildErr = runDirCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, "go", "build", "./...")
+		buildOut, buildErr = o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, "go", "build", "./...")
 		if buildErr != nil {
 			if cleaned, cerr := gate.CleanUnusedImports(evalWT, buildOut); cerr == nil && cleaned {
-				buildOut, buildErr = runDirCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, "go", "build", "./...")
+				buildOut, buildErr = o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, "go", "build", "./...")
 			}
 		}
 		if buildErr != nil {
@@ -878,10 +878,10 @@ func (o *Orchestrator) runTournamentSynthRound(
 
 	var synthMatrix testMatrix
 	if hasGo {
-		testOut, testErr := runDirCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+		testOut, testErr := o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 		if testErr != nil {
 			if cleaned, cerr := gate.CleanUnusedImports(evalWT, testOut); cerr == nil && cleaned {
-				testOut, testErr = runDirCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+				testOut, testErr = o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
 			}
 		}
 		synthMatrix = parseGoTestMatrix(testOut, true, testErr)
@@ -1068,6 +1068,18 @@ func applyPatchInDir(ctx context.Context, dir, patch string) (string, error) {
 	cmd.Stderr = &buf
 	err := cmd.Run()
 	return buf.String(), err
+}
+
+func (o *Orchestrator) runEvalCmd(ctx context.Context, dir string, env []string, timeout time.Duration, name string, args ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if o.cfg.VerifyRunner != nil {
+		argv := make([]string, 0, 1+len(args))
+		argv = append(argv, name)
+		argv = append(argv, args...)
+		return o.cfg.VerifyRunner(cctx, dir, env, argv)
+	}
+	return runDirCmd(cctx, dir, env, timeout, name, args...)
 }
 
 func runDirCmd(ctx context.Context, dir string, env []string, timeout time.Duration, name string, args ...string) (string, error) {

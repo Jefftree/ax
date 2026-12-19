@@ -377,6 +377,7 @@ type Config struct {
 	FastCheck           []string
 	VerifyCmd           []string
 	VerifyTimeout       time.Duration
+	VerifyRunner        gate.VerifyRunner
 	MaxTokens           int64
 	MaxWallClock        time.Duration
 	WallBudget          time.Duration
@@ -401,6 +402,8 @@ type Config struct {
 	ThinkingLevel       string
 	ThinkingLevelWorker string
 	Board               board.Store
+	SwarmID             string
+	BoardRouter         *mcp.SwarmBoardRouter
 	LiveBoardURL        string
 	BoardAdminURL       string
 	BoardAdminToken     string
@@ -549,12 +552,44 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	b := origBoard
 	var liveWorkerBoardURL string
-	if liveBase := strings.TrimRight(strings.TrimSpace(o.cfg.LiveBoardURL), "/"); liveBase != "" && strat != StrategySingle {
-		swarmID, idErr := randomSwarmID()
-		if idErr != nil {
-			res.Error = fmt.Sprintf("generate swarm id: %v", idErr)
+	liveBase := strings.TrimRight(strings.TrimSpace(o.cfg.LiveBoardURL), "/")
+	if o.cfg.BoardRouter != nil && strat != StrategySingle {
+		swarmID := strings.TrimSpace(o.cfg.SwarmID)
+		if swarmID == "" {
+			var idErr error
+			swarmID, idErr = randomSwarmID()
+			if idErr != nil {
+				res.Error = fmt.Sprintf("generate swarm id: %v", idErr)
+				res.Duration = time.Since(start)
+				return res
+			}
+		}
+		if rerr := o.cfg.BoardRouter.RegisterSwarm(ctx, swarmID, token); rerr != nil {
+			res.Error = fmt.Sprintf("register in-process live board: %v", rerr)
 			res.Duration = time.Since(start)
 			return res
+		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = o.cfg.BoardRouter.DeleteSwarm(cleanCtx, swarmID)
+		}()
+		if routerStore, ok := o.cfg.BoardRouter.Store(swarmID); ok {
+			b = newInProcMirrorBoardStore(origBoard, routerStore)
+		}
+		if liveBase != "" {
+			liveWorkerBoardURL = liveBase + "/swarms/" + swarmID
+		}
+	} else if liveBase != "" && strat != StrategySingle {
+		swarmID := strings.TrimSpace(o.cfg.SwarmID)
+		if swarmID == "" {
+			var idErr error
+			swarmID, idErr = randomSwarmID()
+			if idErr != nil {
+				res.Error = fmt.Sprintf("generate swarm id: %v", idErr)
+				res.Duration = time.Since(start)
+				return res
+			}
 		}
 		adminBase := strings.TrimRight(strings.TrimSpace(o.cfg.BoardAdminURL), "/")
 		if adminBase == "" {
@@ -589,6 +624,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		FastCheck:     o.cfg.FastCheck,
 		VerifyCmd:     o.cfg.VerifyCmd,
 		VerifyTimeout: o.cfg.VerifyTimeout,
+		VerifyRunner:  o.cfg.VerifyRunner,
 		Board:         b,
 		Env:           o.cfg.Env,
 	})

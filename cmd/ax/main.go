@@ -119,6 +119,15 @@ func main() {
 			}
 			return
 		}
+	case "swarm":
+		if help, err := isSwarmHelpOrEmpty(cleanArgs); help || err != nil {
+			fmt.Println(swarmUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 
 	activeTrace = startCommandTrace(cmd, opts.trace, os.Stderr)
@@ -159,6 +168,8 @@ func main() {
 		err = runDelete(serverURL, atespace, cleanArgs)
 	case "ssh":
 		err = runSSH(serverURL, atespace, kubeContext, axNamespace, cleanArgs)
+	case "swarm":
+		err = runSwarmCmd(serverURL, atespace, cleanArgs)
 	default:
 		activeTrace.end(fmt.Errorf("unknown command %q", cmd))
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
@@ -268,6 +279,7 @@ Available Commands:
   delete workspace <name> Delete a workspace
   delete gateway <name>   Delete a gateway
   delete model <name>     Delete a model
+  swarm <run|get|list|watch|diff|cancel> Run and manage server-side multi-agent swarms
   local <start|stop|status|delete> Manage local Kubernetes + Substrate + AX environment
   install                 Install or upgrade AX on a Substrate cluster
   uninstall               Uninstall AX from a Substrate cluster
