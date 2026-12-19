@@ -29,9 +29,11 @@ import (
 const liveBoardMirrorTimeout = 2 * time.Second
 
 // mirrorBoardStore wraps a local board.Store and mirrors writes (Post, Claim,
-// Release) to a remote live SwarmBoardRouter namespace on a best-effort basis.
+// Release) to either an in-process SwarmBoardRouter store or a remote HTTP
+// SwarmBoardRouter namespace on a best-effort basis.
 type mirrorBoardStore struct {
 	local  board.Store
+	inproc board.Store
 	remote *mcp.Client
 }
 
@@ -39,12 +41,20 @@ func newMirrorBoardStore(local board.Store, remote *mcp.Client) *mirrorBoardStor
 	return &mirrorBoardStore{local: local, remote: remote}
 }
 
+func newInProcMirrorBoardStore(local, inproc board.Store) *mirrorBoardStore {
+	return &mirrorBoardStore{local: local, inproc: inproc}
+}
+
 func (m *mirrorBoardStore) Post(ctx context.Context, entry board.Entry) (board.Entry, error) {
 	saved, err := m.local.Post(ctx, entry)
 	if err != nil {
 		return saved, err
 	}
-	if m.remote != nil {
+	if m.inproc != nil {
+		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
+		_, _ = m.inproc.Post(mctx, saved)
+		cancel()
+	} else if m.remote != nil {
 		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
 		_, _ = m.remote.PostEntry(mctx, saved)
 		cancel()
@@ -65,7 +75,11 @@ func (m *mirrorBoardStore) Claim(ctx context.Context, worker string, paths []str
 	if err != nil {
 		return claims, err
 	}
-	if m.remote != nil {
+	if m.inproc != nil {
+		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
+		_, _ = m.inproc.Claim(mctx, worker, paths, ttl)
+		cancel()
+	} else if m.remote != nil {
 		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
 		_, _ = m.remote.ClaimFor(mctx, worker, paths, ttl)
 		cancel()
@@ -77,7 +91,11 @@ func (m *mirrorBoardStore) Release(ctx context.Context, worker string, paths []s
 	if err := m.local.Release(ctx, worker, paths); err != nil {
 		return err
 	}
-	if m.remote != nil {
+	if m.inproc != nil {
+		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
+		_ = m.inproc.Release(mctx, worker, paths)
+		cancel()
+	} else if m.remote != nil {
 		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), liveBoardMirrorTimeout)
 		_ = m.remote.ReleaseFor(mctx, worker, paths)
 		cancel()

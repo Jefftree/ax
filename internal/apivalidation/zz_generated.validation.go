@@ -681,6 +681,87 @@ func Validate_CreateSessionRequest(
 	return errs
 }
 
+// Validate_CreateSwarmRequest validates an instance of CreateSwarmRequest according
+// to declarative validation rules in the API schema.
+func Validate_CreateSwarmRequest(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *v1alpha1.CreateSwarmRequest) (errs field.ErrorList) {
+
+	// field v1alpha1.CreateSwarmRequest.Atespace has no validation
+	// field v1alpha1.CreateSwarmRequest.Id has no validation
+	// field v1alpha1.CreateSwarmRequest.Prompt has no validation
+	// field v1alpha1.CreateSwarmRequest.Mode has no validation
+	// field v1alpha1.CreateSwarmRequest.Workers has no validation
+	// field v1alpha1.CreateSwarmRequest.Rounds has no validation
+	// field v1alpha1.CreateSwarmRequest.Gateway has no validation
+	// field v1alpha1.CreateSwarmRequest.Image has no validation
+	// field v1alpha1.CreateSwarmRequest.Agent has no validation
+	// field v1alpha1.CreateSwarmRequest.AgentCoordinator has no validation
+	// field v1alpha1.CreateSwarmRequest.AgentWorker has no validation
+	// field v1alpha1.CreateSwarmRequest.AgentIntegrator has no validation
+	// field v1alpha1.CreateSwarmRequest.Model has no validation
+	// field v1alpha1.CreateSwarmRequest.ModelCoordinator has no validation
+	// field v1alpha1.CreateSwarmRequest.ModelWorker has no validation
+	// field v1alpha1.CreateSwarmRequest.ThinkingLevel has no validation
+	// field v1alpha1.CreateSwarmRequest.ThinkingLevelWorker has no validation
+	// field v1alpha1.CreateSwarmRequest.BudgetTokens has no validation
+	// field v1alpha1.CreateSwarmRequest.WallBudgetSeconds has no validation
+	// field v1alpha1.CreateSwarmRequest.WithTestWriter has no validation
+	// field v1alpha1.CreateSwarmRequest.WithSpecAuditor has no validation
+	// field v1alpha1.CreateSwarmRequest.Fork has no validation
+
+	{ // field v1alpha1.CreateSwarmRequest.Files
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []*v1alpha1.File,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if axDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.PtrSliceNoNils[v1alpha1.File](ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// iterate the list and call the type's validation function
+			if e := validate.EachPtrSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_File); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSwarmRequest) []*v1alpha1.File {
+				return oldObj.Files
+			})
+		errs = append(errs, fn(fldPath.Child("files"), obj.Files, oldVal, oldObj != nil)...)
+	}
+
+	// field v1alpha1.CreateSwarmRequest.WorkspaceName has no validation
+	// field v1alpha1.CreateSwarmRequest.VerifyCmd has no validation
+	// field v1alpha1.CreateSwarmRequest.LiveBoardUrl has no validation
+	// field v1alpha1.CreateSwarmRequest.FastCheck has no validation
+	// field v1alpha1.CreateSwarmRequest.MaxRetries has no validation
+	// field v1alpha1.CreateSwarmRequest.MaxTurns has no validation
+	// field v1alpha1.CreateSwarmRequest.PreferTournament has no validation
+	// field v1alpha1.CreateSwarmRequest.AutoSingleThreshold has no validation
+	// field v1alpha1.CreateSwarmRequest.StopOnFirstPass has no validation
+	// field v1alpha1.CreateSwarmRequest.Temperature has no validation
+	// field v1alpha1.CreateSwarmRequest.ThinkingBudget has no validation
+	// field v1alpha1.CreateSwarmRequest.Fidelity has no validation
+	// field v1alpha1.CreateSwarmRequest.TimeoutSeconds has no validation
+	return errs
+}
+
 // Validate_CreateTaskRequest validates an instance of CreateTaskRequest according
 // to declarative validation rules in the API schema.
 func Validate_CreateTaskRequest(

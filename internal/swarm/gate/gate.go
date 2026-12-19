@@ -51,6 +51,11 @@ const (
 
 const maxBoardOutputBytes = 4096
 
+// VerifyRunner executes a verification or build command for dir and returns its
+// combined stdout/stderr output. When nil in Config, Gate runs commands locally
+// via os/exec.
+type VerifyRunner func(ctx context.Context, dir string, extraEnv, argv []string) (string, error)
+
 // Config configures a Gate.
 type Config struct {
 	RepoDir        string
@@ -60,6 +65,7 @@ type Config struct {
 	VerifyCmd      []string
 	FastTimeout    time.Duration
 	VerifyTimeout  time.Duration
+	VerifyRunner   VerifyRunner
 	Board          board.Store
 	Env            []string
 	GitAuthorName  string
@@ -68,13 +74,14 @@ type Config struct {
 
 // Submission is a single worker patch submitted to the gate.
 type Submission struct {
-	Worker     string            `json:"worker"`
-	BaseSHA    string            `json:"base_sha,omitempty"`
-	Patch      string            `json:"patch"`
-	Summary    string            `json:"summary,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
-	SkipVerify bool              `json:"skip_verify,omitempty"`
-	Priority   int               `json:"priority,omitempty"`
+	Worker       string            `json:"worker"`
+	BaseSHA      string            `json:"base_sha,omitempty"`
+	Patch        string            `json:"patch"`
+	Summary      string            `json:"summary,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	SkipVerify   bool              `json:"skip_verify,omitempty"`
+	SkipAPICheck bool              `json:"skip_api_check,omitempty"`
+	Priority     int               `json:"priority,omitempty"`
 }
 
 // Result describes the outcome of verifying and (if collaborative) merging a
@@ -112,6 +119,7 @@ type Gate struct {
 	origBaseSHA   string
 	baseSHA       string
 	origTestFiles map[string]struct{}
+	origAPI       OrigAPISnapshot
 	leaderboard   []LeaderEntry
 }
 
@@ -149,6 +157,7 @@ func New(ctx context.Context, cfg Config) (*Gate, error) {
 		origBaseSHA:   sha,
 		baseSHA:       sha,
 		origTestFiles: snapshotTestFilesAtCommit(ctx, cfg.RepoDir, sha),
+		origAPI:       snapshotExportedAPIAtCommit(ctx, cfg.RepoDir, sha),
 	}, nil
 }
 
@@ -178,6 +187,7 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 	}
 	g.mu.Lock()
 	targetSHA := g.baseSHA
+	origAPI := g.origAPI
 	g.mu.Unlock()
 
 	tmpDir, err := CreateWorktree(ctx, g.cfg.RepoDir, targetSHA)
@@ -188,19 +198,28 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 	}
 	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
 
+	if violations := CheckExportedAPI(origAPI, tmpDir); len(violations) > 0 {
+		msg := FormatAPIViolations(violations)
+		res.Stage = "api_check"
+		res.Output = msg
+		res.Error = msg
+		res.Duration = time.Since(start)
+		return res
+	}
+
 	env := make([]string, 0, len(defaultEnv)+len(g.cfg.Env))
 	env = append(env, defaultEnv...)
 	env = append(env, g.cfg.Env...)
 
 	vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
-	out, err := runCmd(vctx, tmpDir, env, cmd)
+	out, err := g.runVerifyCmd(vctx, tmpDir, env, cmd)
 	cancel()
 	importsCleaned := false
 	if err != nil {
 		if cleaned, cerr := CleanUnusedImports(tmpDir, out); cerr == nil && cleaned {
 			importsCleaned = true
 			rctx, rcancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
-			out, err = runCmd(rctx, tmpDir, env, cmd)
+			out, err = g.runVerifyCmd(rctx, tmpDir, env, cmd)
 			rcancel()
 		}
 	}
@@ -254,6 +273,22 @@ func (g *Gate) OrigBaseSHA() string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.origBaseSHA
+}
+
+// OrigAPI returns the exported Go API snapshot recorded at OrigBaseSHA.
+func (g *Gate) OrigAPI() OrigAPISnapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.origAPI
+}
+
+// CheckExportedAPI verifies worktreeDir against the exported Go API snapshot
+// recorded at OrigBaseSHA.
+func (g *Gate) CheckExportedAPI(worktreeDir string) []string {
+	g.mu.Lock()
+	orig := g.origAPI
+	g.mu.Unlock()
+	return CheckExportedAPI(orig, worktreeDir)
 }
 
 // Leaderboard returns a snapshot of passing speculative submissions ordered by
@@ -327,18 +362,29 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		return res
 	}
 
+	// Stage 1b: enforce starter exported Go API contract.
+	if !sub.SkipAPICheck {
+		if violations := CheckExportedAPI(g.origAPI, tmpDir); len(violations) > 0 {
+			res.Stage = "api_check"
+			res.Error = FormatAPIViolations(violations)
+			res.Duration = time.Since(start)
+			g.postRejection(ctx, sub, res)
+			return res
+		}
+	}
+
 	// Stage 2: optional fast check.
 	importsCleaned := false
 	if len(g.cfg.FastCheck) > 0 {
 		res.Stage = "fast_check"
 		fctx, cancel := context.WithTimeout(ctx, g.cfg.FastTimeout)
-		out, err := runCmd(fctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
+		out, err := g.runVerifyCmd(fctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
 		cancel()
 		if err != nil {
 			if cleaned, cerr := CleanUnusedImports(tmpDir, out); cerr == nil && cleaned {
 				importsCleaned = true
 				rctx, rcancel := context.WithTimeout(ctx, g.cfg.FastTimeout)
-				out, err = runCmd(rctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
+				out, err = g.runVerifyCmd(rctx, tmpDir, g.cfg.Env, g.cfg.FastCheck)
 				rcancel()
 			}
 		}
@@ -356,7 +402,7 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		res.Stage = "verify"
 		vctx, cancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
 		verifyStart := time.Now()
-		out, err := runCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+		out, err := g.runVerifyCmd(vctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
 		verifyDur := time.Since(verifyStart)
 		cancel()
 		if err != nil {
@@ -364,7 +410,7 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 				importsCleaned = true
 				rctx, rcancel := context.WithTimeout(ctx, g.cfg.VerifyTimeout)
 				verifyStart = time.Now()
-				out, err = runCmd(rctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
+				out, err = g.runVerifyCmd(rctx, tmpDir, g.cfg.Env, g.cfg.VerifyCmd)
 				verifyDur = time.Since(verifyStart)
 				rcancel()
 			}
@@ -872,13 +918,13 @@ func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.D
 		timeout := min(g.cfg.VerifyTimeout, 30*time.Second)
 		benchPkgs := findBenchmarkPackages(tmpDir)
 		if len(benchPkgs) > 0 {
-			if len(benchPkgs) == 1 {
+			if len(benchPkgs) == 1 && g.cfg.VerifyRunner == nil {
 				if profDir, derr := os.MkdirTemp("", "ax-swarm-prof-*"); derr == nil {
 					cpuProf := filepath.Join(profDir, "cpu.prof")
 					memProf := filepath.Join(profDir, "mem.prof")
 					testBin := filepath.Join(profDir, "bench.test")
 					bctx, cancel := context.WithTimeout(ctx, timeout)
-					out, err := runCmd(bctx, tmpDir, env, []string{
+					out, err := g.runVerifyCmd(bctx, tmpDir, env, []string{
 						"go", "test", "-bench=.", "-benchmem", "-run=^$", "-benchtime=500ms",
 						"-cpuprofile=" + cpuProf, "-memprofile=" + memProf, "-o", testBin, benchPkgs[0],
 					})
@@ -894,7 +940,7 @@ func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.D
 				}
 			}
 			bctx, cancel := context.WithTimeout(ctx, timeout)
-			out, err := runCmd(bctx, tmpDir, env, []string{"go", "test", "-bench=.", "-benchmem", "-run=^$", "-benchtime=500ms", "./..."})
+			out, err := g.runVerifyCmd(bctx, tmpDir, env, []string{"go", "test", "-bench=.", "-benchmem", "-run=^$", "-benchtime=500ms", "./..."})
 			cancel()
 			if err == nil {
 				if dur, ok := parseGoBenchDuration(out); ok {
@@ -905,14 +951,14 @@ func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.D
 		}
 
 		testPkgs := findGoTestPackages(tmpDir)
-		if len(testPkgs) == 1 {
+		if len(testPkgs) == 1 && g.cfg.VerifyRunner == nil {
 			if profDir, derr := os.MkdirTemp("", "ax-swarm-prof-*"); derr == nil {
 				cpuProf := filepath.Join(profDir, "cpu.prof")
 				memProf := filepath.Join(profDir, "mem.prof")
 				testBin := filepath.Join(profDir, "pkg.test")
 				tctx, cancel := context.WithTimeout(ctx, timeout)
 				t0 := time.Now()
-				_, err := runCmd(tctx, tmpDir, env, []string{
+				_, err := g.runVerifyCmd(tctx, tmpDir, env, []string{
 					"go", "test", "-count=1",
 					"-cpuprofile=" + cpuProf, "-memprofile=" + memProf, "-o", testBin, testPkgs[0],
 				})
@@ -929,7 +975,7 @@ func (g *Gate) measureSpeed(ctx context.Context, tmpDir string, verifyDur time.D
 
 		tctx, cancel := context.WithTimeout(ctx, timeout)
 		t0 := time.Now()
-		_, err := runCmd(tctx, tmpDir, env, []string{"go", "test", "-count=1", "./..."})
+		_, err := g.runVerifyCmd(tctx, tmpDir, env, []string{"go", "test", "-count=1", "./..."})
 		dur := time.Since(t0)
 		cancel()
 		if err == nil {
@@ -1185,6 +1231,13 @@ func gitOutput(ctx context.Context, dir string, extraEnv []string, args ...strin
 	cmd.Stderr = &buf
 	err := cmd.Run()
 	return buf.String(), err
+}
+
+func (g *Gate) runVerifyCmd(ctx context.Context, dir string, extraEnv, argv []string) (string, error) {
+	if g.cfg.VerifyRunner != nil {
+		return g.cfg.VerifyRunner(ctx, dir, extraEnv, argv)
+	}
+	return runCmd(ctx, dir, extraEnv, argv)
 }
 
 func runCmd(ctx context.Context, dir string, extraEnv, argv []string) (string, error) {

@@ -1,0 +1,254 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "google/protobuf/timestamp.proto";
+import "pkg/apis/v1alpha1/workspace.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+// SwarmService runs and tracks server-managed multi-agent coding swarms inside
+// ax-server. Clients submit a declarative CreateSwarmRequest, observe progress
+// through StreamSwarmEvents, cancel in-flight runs via CancelSwarm, and fetch
+// the final verified patch via GetSwarmDiff.
+service SwarmService {
+  // Creates and starts a new swarm execution asynchronously on ax-server.
+  rpc CreateSwarm(CreateSwarmRequest) returns (Swarm);
+
+  // Gets the current status and metrics of a swarm.
+  rpc GetSwarm(GetSwarmRequest) returns (Swarm);
+
+  // Lists swarms in an atespace, newest first.
+  rpc ListSwarms(ListSwarmsRequest) returns (ListSwarmsResponse);
+
+  // Cancels a pending or running swarm. Idempotent on terminal swarms.
+  rpc CancelSwarm(CancelSwarmRequest) returns (Swarm);
+
+  // Returns the final verified unified diff and summary metrics for a swarm.
+  rpc GetSwarmDiff(GetSwarmDiffRequest) returns (GetSwarmDiffResponse);
+
+  // Streams a swarm's retained events after since_seq, followed by live events
+  // until the swarm reaches a terminal state.
+  rpc StreamSwarmEvents(StreamSwarmEventsRequest) returns (stream SwarmEvent);
+}
+
+// SwarmState is the lifecycle state of a server-managed swarm.
+enum SwarmState {
+  SWARM_STATE_UNSPECIFIED = 0;
+  SWARM_STATE_PENDING = 1;
+  SWARM_STATE_RUNNING = 2;
+  SWARM_STATE_SUCCEEDED = 3;
+  SWARM_STATE_FAILED = 4;
+  SWARM_STATE_CANCELLED = 5;
+}
+
+// Swarm describes a server-managed swarm run and its accumulated metrics.
+message Swarm {
+  // Unique swarm identifier within the atespace.
+  string id = 1;
+  // Atespace of the swarm (defaults to "default").
+  string atespace = 2;
+  // Current lifecycle state.
+  SwarmState state = 3;
+  // Requested execution mode (auto, collab, speculative, tournament, single).
+  string mode = 4;
+  // Concrete strategy chosen by the orchestrator.
+  string resolved_strategy = 5;
+  // Task prompt supplied at creation time.
+  string prompt = 6;
+  // Parallel worker count configured for the swarm.
+  int32 workers = 7;
+  // Gateway name used for sandbox egress.
+  string gateway = 8;
+  // Optional pre-created Workspace reference.
+  string workspace_name = 9;
+  // Hard cumulative token budget (0 means unlimited).
+  int64 budget_tokens = 10;
+  // Wall-clock budget in seconds (0 uses server default).
+  int32 wall_budget_seconds = 11;
+  // Cumulative token accounting across all worker turns.
+  int64 total_tokens = 12;
+  int64 prompt_tokens = 13;
+  int64 output_tokens = 14;
+  int64 cached_tokens = 15;
+  int64 thought_tokens = 16;
+  int64 non_cached_tokens = 17;
+  // Merge and scoring outcomes.
+  int32 merged = 18;
+  int32 rejected = 19;
+  int32 cancelled_siblings = 20;
+  double best_score = 21;
+  string best_worker = 22;
+  // Terminal error message, if any.
+  string error = 23;
+  // Highest event sequence number appended to this swarm's event stream.
+  int64 last_seq = 24;
+  google.protobuf.Timestamp create_time = 25;
+  google.protobuf.Timestamp start_time = 26;
+  google.protobuf.Timestamp finish_time = 27;
+  google.protobuf.Timestamp update_time = 28;
+}
+
+// SwarmEvent is a single ordered progress or lifecycle event for a swarm.
+message SwarmEvent {
+  // Monotonically increasing sequence number starting at 1.
+  int64 seq = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  // Event category (state, phase, worker, finding, message, artifact, budget, error).
+  string kind = 3;
+  // Originating worker or component ID (e.g. "orchestrator", "gate", "builder-1").
+  string worker_id = 4;
+  // Human-readable event message.
+  string message = 5;
+  // Swarm state at the time this event was emitted.
+  SwarmState state = 6;
+  // Cumulative tokens consumed when this event was emitted.
+  int64 tokens_used = 7;
+}
+
+// --- RPC Request & Response Messages ---
+
+message CreateSwarmRequest {
+  // Atespace of the swarm. Defaults to "default".
+  string atespace = 1;
+  // Optional client-chosen swarm ID (UUID or slug). Empty generates a UUID.
+  string id = 2;
+  // Task prompt for the swarm. Required.
+  string prompt = 3;
+  // Execution mode: auto, collab, speculative, tournament, or single.
+  // Defaults to "auto".
+  string mode = 4;
+  // Parallel worker count. 0 uses mode defaults (2 for tournament, 3 otherwise).
+  int32 workers = 5;
+  // Multi-round synthesis count for speculative/tournament runs (0 uses default 1).
+  int32 rounds = 6;
+  // Egress gateway name for sandboxed workers.
+  string gateway = 7;
+  // Digest-pinned container image for creating cached workspaces.
+  string image = 8;
+  // Default agent harness (fast, agy, claude, codex).
+  string agent = 9;
+  // Optional per-role agent harness overrides.
+  string agent_coordinator = 10;
+  string agent_worker = 11;
+  string agent_integrator = 12;
+  // Default model override and optional per-role model overrides.
+  string model = 13;
+  string model_coordinator = 14;
+  string model_worker = 15;
+  // Optional Gemini thinking level overrides.
+  string thinking_level = 16;
+  string thinking_level_worker = 17;
+  // Hard cumulative token budget (0 = unlimited).
+  int64 budget_tokens = 18;
+  // Wall-clock budget in seconds for phase partitioning and hard deadline.
+  int32 wall_budget_seconds = 19;
+  // Enable parallel test-writer worker (default true when unset).
+  optional bool with_test_writer = 20;
+  // Enable adversarial spec auditor in collab mode (default true when unset).
+  optional bool with_spec_auditor = 21;
+  // Spawn workers via ForkSession from a warm base session (default true when unset).
+  optional bool fork = 22;
+  // Inline repository files materialized into the swarm's staging repo.
+  //
+  // +k8s:optional
+  repeated File files = 23;
+  // Optional pre-created AX Workspace name.
+  string workspace_name = 24;
+  // Optional shell verification command (defaults to "GOTOOLCHAIN=local go test ./..." if go.mod exists).
+  string verify_cmd = 25;
+  // Optional live board base URL override passed to sandboxed workers.
+  string live_board_url = 26;
+  // Optional fast pre-check shell command.
+  string fast_check = 27;
+  // Optional max retries per worker on gate rejection (default 1 when unset).
+  optional int32 max_retries = 28;
+  // Optional max LLM turns per worker (0 uses role defaults).
+  int32 max_turns = 29;
+  // Route non-single auto tasks to tournament instead of collab/speculative.
+  bool prefer_tournament = 30;
+  // Auto-single byte threshold for small Go repos (0 disables).
+  int32 auto_single_threshold = 31;
+  // Cancel remaining speculative workers on first passing SCORE >= 1.0 (default true when unset).
+  optional bool stop_on_first_pass = 32;
+  // Optional sampling temperature.
+  optional double temperature = 33;
+  // Optional Gemini thinking budget.
+  optional int32 thinking_budget = 34;
+  // Snapshot fidelity: memory, rootfs, or volumes (default memory).
+  string fidelity = 35;
+  // Optional hard wall-clock timeout in seconds (defaults to wall_budget_seconds or 900s).
+  int32 timeout_seconds = 36;
+}
+
+message GetSwarmRequest {
+  string atespace = 1;
+  string id = 2;
+}
+
+message ListSwarmsRequest {
+  string atespace = 1;
+  // Optional state filter. SWARM_STATE_UNSPECIFIED returns all states.
+  SwarmState state = 2;
+  // Maximum number of swarms to return (default 50, max 1000).
+  int32 page_size = 3;
+  // Page token returned by a previous ListSwarmsResponse.
+  string page_token = 4;
+}
+
+message ListSwarmsResponse {
+  repeated Swarm swarms = 1;
+  string next_page_token = 2;
+}
+
+message CancelSwarmRequest {
+  string atespace = 1;
+  string id = 2;
+}
+
+message GetSwarmDiffRequest {
+  string atespace = 1;
+  string id = 2;
+}
+
+message GetSwarmDiffResponse {
+  // Unified git diff of the swarm's verified final changes against baseline.
+  string diff = 1;
+  // Resolved strategy used by the swarm.
+  string strategy = 2;
+  // Number of merged worker/integrator patches.
+  int32 merged = 3;
+  // Highest score achieved (1.0 for passing collab/single/tournament all-pass).
+  double best_score = 4;
+  int64 total_tokens = 5;
+  int64 non_cached_tokens = 6;
+  int64 prompt_tokens = 7;
+  int64 output_tokens = 8;
+  int64 cached_tokens = 9;
+  int64 thought_tokens = 10;
+  int32 cancelled_siblings = 11;
+  string best_worker = 12;
+  string error = 13;
+  SwarmState state = 14;
+}
+
+message StreamSwarmEventsRequest {
+  string atespace = 1;
+  string id = 2;
+  // Stream only events with seq > since_seq.
+  int64 since_seq = 3;
+}

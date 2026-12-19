@@ -1996,11 +1996,35 @@ func TestPhaseBudgetPartitioning(t *testing.T) {
 		if got := pb460.specRound1Timeout(now); got != 253*time.Second {
 			t.Fatalf("460s specRound1Timeout = %s, want 253s", got)
 		}
+		// hasSpecAuditorBudget: min(60s, 15% of total), floored at 45s on >=120s budgets.
+		// On 460s budget, threshold = min(60s, 69s) = 60s (so 80s left like h04-sql-mvcc triggers w-review).
 		if !pb460.hasSpecAuditorBudget(now.Add(340 * time.Second)) {
-			t.Fatal("expected hasSpecAuditorBudget=true with 120s (26%) left")
+			t.Fatal("expected hasSpecAuditorBudget=true with 120s left")
 		}
-		if pb460.hasSpecAuditorBudget(now.Add(360 * time.Second)) {
-			t.Fatal("expected hasSpecAuditorBudget=false with 100s (21.7%) left")
+		if !pb460.hasSpecAuditorBudget(now.Add(380 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=true with 80s left (above 60s threshold)")
+		}
+		if !pb460.hasSpecAuditorBudget(now.Add(400 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=true with 60s left (at 60s threshold)")
+		}
+		if pb460.hasSpecAuditorBudget(now.Add(410 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=false with 50s left (below 60s threshold)")
+		}
+		// 360s budget -> 15% = 54s (< 60s, >= 45s floor).
+		pb360 := newPhaseBudget(context.Background(), 360*time.Second, now)
+		if !pb360.hasSpecAuditorBudget(now.Add(306 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=true on 360s budget with 54s left")
+		}
+		if pb360.hasSpecAuditorBudget(now.Add(310 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=false on 360s budget with 50s left")
+		}
+		// 180s budget -> 15% = 27s -> floored at 45s.
+		pb180 := newPhaseBudget(context.Background(), 180*time.Second, now)
+		if !pb180.hasSpecAuditorBudget(now.Add(135 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=true on 180s budget with 45s left")
+		}
+		if pb180.hasSpecAuditorBudget(now.Add(140 * time.Second)) {
+			t.Fatal("expected hasSpecAuditorBudget=false on 180s budget with 40s left")
 		}
 		// auditorTimeout: min(rem/2, 90s) with 30s floor (clamped to rem).
 		if got := pb460.auditorTimeout(now.Add(328 * time.Second)); got != 66*time.Second {

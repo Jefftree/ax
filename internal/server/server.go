@@ -95,9 +95,13 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 		workspaces:  workspaces,
 		substrate:   taskManager.Client(),
 	}
-	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
-		return srv.grpcServer.GetServiceInfo()
-	})))
+	srv.grpcServer = grpc.NewServer(
+		grpc.MaxRecvMsgSize(32<<20),
+		grpc.MaxSendMsgSize(32<<20),
+		grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
+			return srv.grpcServer.GetServiceInfo()
+		})),
+	)
 	v1alpha1.RegisterAXServer(srv.grpcServer, srv)
 	return srv
 }

@@ -14,7 +14,7 @@
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates git bash
 
 ARG TARGETARCH
 COPY bin/linux_${TARGETARCH:-amd64}/ax-server /usr/local/bin/ax-server

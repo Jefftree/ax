@@ -362,94 +362,29 @@ func runSwarm(ctx context.Context, args []string) error {
 	}
 
 	if effectiveMode == "single" {
-		origTestFiles := gate.SnapshotTestFiles(absDir)
 		runCtx := ctx
 		if *timeout > 0 {
 			var cancel context.CancelFunc
 			runCtx, cancel = context.WithTimeout(ctx, *timeout)
 			defer cancel()
 		}
-		basePrompt := string(promptBytes) + "\n\n" + orchestrator.InPlaceEditRule
-		if starter := orchestrator.FormatStarterFiles(absDir); starter != "" {
-			basePrompt += "\n\n" + starter
-		}
-		retries := max(0, *maxRetries)
-		var (
-			totalTokens   int64
-			promptTokens  int64
-			outputTokens  int64
-			cachedTokens  int64
-			thoughtTokens int64
-			feedback      string
-			merged        int
-			errMsg        string
-			werr          error
-		)
 		singleMaxTurns := *maxTurns
 		if singleMaxTurns <= 0 {
 			singleMaxTurns = orchestrator.DefaultSingleMaxTurns
 		}
-		for attempt := 0; attempt <= retries; attempt++ {
-			prompt := basePrompt
-			if feedback != "" {
-				prompt += "\n\nPrevious attempt was rejected:\n" + feedback + "\nPlease fix it in place."
-			}
-			var wres orchestrator.WorkerResult
-			wres, werr = backend.RunWorker(runCtx, orchestrator.WorkerTask{
-				WorkerID:       "single-1",
-				Role:           "single",
-				Agent:          workerAgent,
-				Prompt:         prompt,
-				WorkDir:        absDir,
-				Attempt:        attempt,
-				Feedback:       feedback,
-				Model:          workerModel,
-				Temperature:    tempPtr,
-				ThinkingBudget: thinkingBudgetPtr,
-				ThinkingLevel:  strings.TrimSpace(*thinkingLevel),
-				MaxTurns:       singleMaxTurns,
-			})
-			totalTokens += wres.Tokens
-			promptTokens += wres.PromptTokens
-			outputTokens += wres.OutputTokens
-			cachedTokens += wres.CachedTokens
-			thoughtTokens += wres.ThoughtTokens
-			errMsg = wres.Error
-			if werr != nil {
-				if errMsg == "" {
-					errMsg = werr.Error()
-				}
-				break
-			}
-			if strings.TrimSpace(wres.Patch) == "" {
-				merged = 1
-				break
-			}
-			if verr := gate.ValidatePatchForRepo(wres.Patch, absDir); verr != nil {
-				feedback = verr.Error()
-				errMsg = verr.Error()
-				werr = verr
-				continue
-			}
-			if aerr := applyPatch(runCtx, absDir, wres.Patch); aerr != nil {
-				errMsg = aerr.Error()
-				werr = aerr
-			} else {
-				merged = 1
-			}
-			break
-		}
-		_, _ = gate.StripNewTestFilesFromDir(absDir, origTestFiles)
-		emitRunJSON(runJSON{
-			Tokens:        totalTokens,
-			PromptTokens:  promptTokens,
-			OutputTokens:  outputTokens,
-			CachedTokens:  cachedTokens,
-			ThoughtTokens: thoughtTokens,
-			Error:         errMsg,
-			Strategy:      "single",
-			Merged:        merged,
+		resJSON, werr := runSingleMode(runCtx, singleModeConfig{
+			AbsDir:         absDir,
+			Prompt:         string(promptBytes),
+			Backend:        backend,
+			Agent:          workerAgent,
+			Model:          workerModel,
+			Temperature:    tempPtr,
+			ThinkingBudget: thinkingBudgetPtr,
+			ThinkingLevel:  strings.TrimSpace(*thinkingLevel),
+			MaxTurns:       singleMaxTurns,
+			MaxRetries:     max(0, *maxRetries),
 		})
+		emitRunJSON(resJSON)
 		if werr != nil {
 			return fmt.Errorf("single worker failed: %w", werr)
 		}
@@ -527,6 +462,162 @@ func runSwarm(ctx context.Context, args []string) error {
 		return fmt.Errorf("swarm did not succeed: %s", res.Error)
 	}
 	return nil
+}
+
+type singleModeConfig struct {
+	AbsDir         string
+	Prompt         string
+	Backend        orchestrator.WorkerBackend
+	Agent          string
+	Model          string
+	Temperature    *float64
+	ThinkingBudget *int
+	ThinkingLevel  string
+	MaxTurns       int
+	MaxRetries     int
+}
+
+func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
+	origTestFiles := gate.SnapshotTestFiles(cfg.AbsDir)
+	origAPI := gate.SnapshotExportedAPI(cfg.AbsDir)
+	basePrompt := cfg.Prompt + "\n\n" + orchestrator.InPlaceEditRule
+	if starter := orchestrator.FormatStarterFiles(cfg.AbsDir); starter != "" {
+		basePrompt += "\n\n" + starter
+	}
+	retries := max(0, cfg.MaxRetries)
+	singleMaxTurns := cfg.MaxTurns
+	if singleMaxTurns <= 0 {
+		singleMaxTurns = orchestrator.DefaultSingleMaxTurns
+	}
+
+	var (
+		totalTokens   int64
+		promptTokens  int64
+		outputTokens  int64
+		cachedTokens  int64
+		thoughtTokens int64
+		feedback      string
+		merged        int
+		errMsg        string
+		werr          error
+	)
+	addTokens := func(wres orchestrator.WorkerResult) {
+		totalTokens += wres.Tokens
+		promptTokens += wres.PromptTokens
+		outputTokens += wres.OutputTokens
+		cachedTokens += wres.CachedTokens
+		thoughtTokens += wres.ThoughtTokens
+	}
+
+	for attempt := 0; attempt <= retries; attempt++ {
+		prompt := basePrompt
+		if feedback != "" {
+			prompt += "\n\nPrevious attempt was rejected:\n" + feedback + "\nPlease fix it in place."
+		}
+		var wres orchestrator.WorkerResult
+		wres, werr = cfg.Backend.RunWorker(ctx, orchestrator.WorkerTask{
+			WorkerID:       "single-1",
+			Role:           "single",
+			Agent:          cfg.Agent,
+			Prompt:         prompt,
+			WorkDir:        cfg.AbsDir,
+			Attempt:        attempt,
+			Feedback:       feedback,
+			Model:          cfg.Model,
+			Temperature:    cfg.Temperature,
+			ThinkingBudget: cfg.ThinkingBudget,
+			ThinkingLevel:  cfg.ThinkingLevel,
+			MaxTurns:       singleMaxTurns,
+		})
+		addTokens(wres)
+		errMsg = wres.Error
+		if werr != nil {
+			if errMsg == "" {
+				errMsg = werr.Error()
+			}
+			break
+		}
+		if strings.TrimSpace(wres.Patch) == "" {
+			merged = 1
+			break
+		}
+		if verr := gate.ValidatePatchForRepo(wres.Patch, cfg.AbsDir); verr != nil {
+			feedback = verr.Error()
+			errMsg = verr.Error()
+			werr = verr
+			continue
+		}
+		if aerr := applyPatch(ctx, cfg.AbsDir, wres.Patch); aerr != nil {
+			errMsg = aerr.Error()
+			werr = aerr
+		} else {
+			merged = 1
+		}
+		break
+	}
+
+	// Enforce starter exported API contract once on the resulting workspace;
+	// if drifted, run one targeted repair retry directly on the edited files.
+	if werr == nil && merged == 1 && ctx.Err() == nil {
+		if violations := gate.CheckExportedAPI(origAPI, cfg.AbsDir); len(violations) > 0 {
+			driftMsg := gate.FormatAPIViolations(violations)
+			repairPrompt := cfg.Prompt + "\n\n" + orchestrator.InPlaceEditRule +
+				"\n\nExported API contract check failed on your changes:\n" + driftMsg +
+				"\n\nRestore ONLY the exact starter exported signatures listed above (use unexported helpers if extra parameters are needed), verify `go build ./...`, and call done immediately."
+			if curFiles := orchestrator.FormatStarterFiles(cfg.AbsDir); curFiles != "" {
+				repairPrompt += "\n\n" + curFiles
+			}
+			repairTurns := min(singleMaxTurns, 6)
+			rres, rerr := cfg.Backend.RunWorker(ctx, orchestrator.WorkerTask{
+				WorkerID:       "single-api-repair",
+				Role:           "single",
+				Agent:          cfg.Agent,
+				Prompt:         repairPrompt,
+				WorkDir:        cfg.AbsDir,
+				Attempt:        retries + 1,
+				Feedback:       driftMsg,
+				Model:          cfg.Model,
+				Temperature:    cfg.Temperature,
+				ThinkingBudget: cfg.ThinkingBudget,
+				ThinkingLevel:  cfg.ThinkingLevel,
+				MaxTurns:       repairTurns,
+			})
+			addTokens(rres)
+			if rerr != nil {
+				errMsg = rres.Error
+				if errMsg == "" {
+					errMsg = rerr.Error()
+				}
+				werr = rerr
+			} else if strings.TrimSpace(rres.Patch) != "" {
+				if verr := gate.ValidatePatchForRepo(rres.Patch, cfg.AbsDir); verr != nil {
+					errMsg = verr.Error()
+					werr = verr
+				} else if aerr := applyPatch(ctx, cfg.AbsDir, rres.Patch); aerr != nil {
+					errMsg = aerr.Error()
+					werr = aerr
+				}
+			}
+			if werr == nil {
+				if remaining := gate.CheckExportedAPI(origAPI, cfg.AbsDir); len(remaining) > 0 {
+					errMsg = gate.FormatAPIViolations(remaining)
+					werr = fmt.Errorf("exported API drift remains after repair: %s", errMsg)
+				}
+			}
+		}
+	}
+
+	_, _ = gate.StripNewTestFilesFromDir(cfg.AbsDir, origTestFiles)
+	return runJSON{
+		Tokens:        totalTokens,
+		PromptTokens:  promptTokens,
+		OutputTokens:  outputTokens,
+		CachedTokens:  cachedTokens,
+		ThoughtTokens: thoughtTokens,
+		Error:         errMsg,
+		Strategy:      "single",
+		Merged:        merged,
+	}, werr
 }
 
 type runJSON struct {

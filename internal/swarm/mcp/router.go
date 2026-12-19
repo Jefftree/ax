@@ -237,6 +237,18 @@ func (r *SwarmBoardRouter) RegisterSwarm(ctx context.Context, swarmID, token str
 	return nil
 }
 
+// Store returns the in-process board.Store registered for swarmID, allowing
+// in-process callers inside ax-server to mirror board activity without an HTTP hop.
+func (r *SwarmBoardRouter) Store(swarmID string) (board.Store, bool) {
+	r.mu.RLock()
+	entry, ok := r.swarms[swarmID]
+	r.mu.RUnlock()
+	if !ok || entry == nil || entry.store == nil {
+		return nil, false
+	}
+	return entry.store, true
+}
+
 func (r *SwarmBoardRouter) handleDeleteSwarm(w http.ResponseWriter, req *http.Request, swarmID string) {
 	if !validSwarmIDRe.MatchString(swarmID) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid swarm_id"})

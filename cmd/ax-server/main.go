@@ -35,6 +35,7 @@ import (
 	"github.com/google/ax/internal/store/postgres"
 	"github.com/google/ax/internal/substrate"
 	"github.com/google/ax/internal/swarm/mcp"
+	swarmservice "github.com/google/ax/internal/swarm/service"
 	"github.com/google/ax/internal/telemetry"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -71,7 +72,9 @@ func main() {
 		listenAddr              string
 		metricsAddr             string
 		swarmBoardAddr          string
+		swarmBoardPublicURL     string
 		swarmBoardAdminToken    string
+		swarmSandboxVerify      string
 		storeURL                string
 		substrateEndpoint       string
 		substrateAuthority      string
@@ -92,7 +95,9 @@ func main() {
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
 	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Listen address for Prometheus /metrics; empty disables it")
 	flag.StringVar(&swarmBoardAddr, "swarm-board-addr", ":8090", "Listen address for the multi-swarm coordination board HTTP API (env: AX_SWARM_BOARD_ADDR); empty disables it")
+	flag.StringVar(&swarmBoardPublicURL, "swarm-board-public-url", "", "Optional cluster-reachable base URL of the swarm board passed to sandboxed workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090; env: AX_SWARM_BOARD_PUBLIC_URL)")
 	flag.StringVar(&swarmBoardAdminToken, "swarm-board-admin-token", "", "Optional bearer token required to create swarm boards (env: AX_SWARM_BOARD_ADMIN_TOKEN)")
+	flag.StringVar(&swarmSandboxVerify, "swarm-sandbox-verify", "auto", "SwarmService verification mode: auto (local go if present, else ExecSession sandbox), true, or false (env: AX_SWARM_SANDBOX_VERIFY)")
 	flag.StringVar(&storeURL, "store", defaultStoreURL, "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
 	flag.StringVar(&substrateAuthority, "substrate-authority", "api.ate-system.svc", "Authority / TLS ServerName for Substrate endpoint")
@@ -116,8 +121,14 @@ func main() {
 	if envBoardAddr, ok := os.LookupEnv("AX_SWARM_BOARD_ADDR"); ok {
 		swarmBoardAddr = envBoardAddr
 	}
+	if envBoardPublic := os.Getenv("AX_SWARM_BOARD_PUBLIC_URL"); envBoardPublic != "" {
+		swarmBoardPublicURL = envBoardPublic
+	}
 	if envBoardAdmin := os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"); envBoardAdmin != "" {
 		swarmBoardAdminToken = envBoardAdmin
+	}
+	if envSandboxVerify := os.Getenv("AX_SWARM_SANDBOX_VERIFY"); envSandboxVerify != "" {
+		swarmSandboxVerify = envSandboxVerify
 	}
 	// TODO: Reject or warn on passwords embedded in the store URL. They end up
 	// in process args and pod specs; credentials should come from PGPASSWORD,
@@ -248,6 +259,41 @@ func main() {
 	}
 	recoverCancel()
 
+	// Multi-swarm live coordination board runs on its own port so a dedicated
+	// NetworkPolicy can allow atenet-egress onto :8090 while keeping :8080 isolated.
+	var (
+		swarmBoardServer *http.Server
+		swarmBoardRouter *mcp.SwarmBoardRouter
+	)
+	if swarmBoardAddr != "" {
+		swarmBoardRouter = mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{
+			Pool:       backend.Pool(),
+			AdminToken: swarmBoardAdminToken,
+		})
+	}
+
+	inprocClients, err := swarmservice.NewInProcClients(srv, agents)
+	if err != nil {
+		slog.Error("initializing in-process swarm clients", "error", err)
+		os.Exit(1)
+	}
+	swarmSvc := swarmservice.New(swarmservice.Options{
+		Store:              swarmservice.NewPostgresSwarmStore(backend.Pool()),
+		InProc:             inprocClients,
+		BoardRouter:        swarmBoardRouter,
+		LiveBoardPublicURL: swarmBoardPublicURL,
+		DefaultImage:       uniharnessImage,
+		DefaultFastImage:   fastAgentImage,
+		DefaultFidelity:    parsedFidelity,
+		SandboxVerifyMode:  swarmSandboxVerify,
+	})
+	v1alpha1.RegisterSwarmServiceServer(srv.GRPCServer(), swarmSvc)
+	recoverSwarmCtx, recoverSwarmCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := swarmSvc.Recover(recoverSwarmCtx); err != nil {
+		slog.Warn("recovering orphaned swarms", "error", err)
+	}
+	recoverSwarmCancel()
+
 	httpServer := &http.Server{
 		Addr:    listenAddr,
 		Handler: srv.Handler(),
@@ -280,17 +326,7 @@ func main() {
 		}()
 	}
 
-	// Multi-swarm live coordination board runs on its own port so a dedicated
-	// NetworkPolicy can allow atenet-egress onto :8090 while keeping :8080 isolated.
-	var (
-		swarmBoardServer *http.Server
-		swarmBoardRouter *mcp.SwarmBoardRouter
-	)
-	if swarmBoardAddr != "" {
-		swarmBoardRouter = mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{
-			Pool:       backend.Pool(),
-			AdminToken: swarmBoardAdminToken,
-		})
+	if swarmBoardRouter != nil {
 		swarmBoardServer = &http.Server{
 			Addr:              swarmBoardAddr,
 			Handler:           swarmBoardRouter,
@@ -316,6 +352,8 @@ func main() {
 	if swarmBoardServer != nil {
 		_ = swarmBoardServer.Shutdown(shutdownCtx)
 	}
+	swarmSvc.Close()
+	_ = inprocClients.Close()
 	if swarmBoardRouter != nil {
 		_ = swarmBoardRouter.Close()
 	}

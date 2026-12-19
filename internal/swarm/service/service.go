@@ -1,0 +1,1346 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package service
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/ax/internal/swarm/axbackend"
+	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/gate"
+	"github.com/google/ax/internal/swarm/mcp"
+	"github.com/google/ax/internal/swarm/orchestrator"
+	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/google/uuid"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const (
+	defaultSwarmTimeout   = 15 * time.Minute
+	defaultListPageSize   = 50
+	maxListPageSize       = 1000
+	eventSubBufferSize    = 256
+	cancelWaitTimeout     = 5 * time.Second
+	persistCleanupTimeout = 10 * time.Second
+)
+
+var validSwarmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// VerifyRunnerFactory builds an optional pluggable VerifyRunner (and cleanup
+// callback) for a single swarm execution. Returning (nil, nil, nil) uses local
+// command execution inside ax-server.
+type VerifyRunnerFactory func(ctx context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (gate.VerifyRunner, func(context.Context) error, error)
+
+// Options configures a server-side SwarmService instance.
+type Options struct {
+	// Store persists swarms and their event streams. Defaults to an in-memory store.
+	Store SwarmStore
+	// InProc provides zero-hop in-process AXClient and AgentServiceClient access.
+	InProc *InProcClients
+	// BackendFactory optionally overrides worker backend construction (e.g. for tests).
+	BackendFactory BackendFactory
+	// VerifyRunnerFactory optionally overrides verification command execution.
+	VerifyRunnerFactory VerifyRunnerFactory
+	// BoardRouter is ax-server's in-process SwarmBoardRouter for zero-hop live boards.
+	BoardRouter *mcp.SwarmBoardRouter
+	// LiveBoardPublicURL is the cluster-reachable base URL passed to sandboxed workers
+	// (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090).
+	LiveBoardPublicURL string
+	// DefaultImage is the server fallback digest-pinned image when a request omits image.
+	DefaultImage string
+	// DefaultFastImage is the optional slim image fallback for agent="fast".
+	DefaultFastImage string
+	// DefaultFidelity is the fallback SnapshotFidelity when a request omits fidelity.
+	DefaultFidelity ateapipb.SnapshotFidelity
+	// SandboxVerifyMode controls verification execution: "auto" (use local go when
+	// present, otherwise sandbox ExecSession), "true"/"always", or "false"/"local".
+	SandboxVerifyMode string
+	// TempBaseDir holds isolated staging repositories (defaults to os.TempDir()/ax-swarms).
+	TempBaseDir string
+	// DefaultTimeout bounds swarms that omit both timeout_seconds and wall_budget_seconds.
+	DefaultTimeout time.Duration
+}
+
+type activeRun struct {
+	cancel    context.CancelFunc
+	cancelled atomic.Bool
+	done      chan struct{}
+}
+
+type eventSub struct {
+	ch chan *v1alpha1.SwarmEvent
+}
+
+// Service implements v1alpha1.SwarmServiceServer inside ax-server.
+type Service struct {
+	v1alpha1.UnimplementedSwarmServiceServer
+
+	opts           Options
+	store          SwarmStore
+	backendFactory BackendFactory
+	verifyFactory  VerifyRunnerFactory
+	tempBaseDir    string
+	defaultTimeout time.Duration
+
+	runMu  sync.Mutex
+	runs   map[swarmKey]*activeRun
+	closed bool
+	wg     sync.WaitGroup
+
+	subMu   sync.Mutex
+	subs    map[swarmKey]map[uint64]*eventSub
+	nextSub uint64
+}
+
+// New creates a server-side SwarmService.
+func New(opts Options) *Service {
+	st := opts.Store
+	if st == nil {
+		st = NewMemorySwarmStore()
+	}
+	tempBase := strings.TrimSpace(opts.TempBaseDir)
+	if tempBase == "" {
+		tempBase = filepath.Join(os.TempDir(), "ax-swarms")
+	}
+	defTimeout := opts.DefaultTimeout
+	if defTimeout <= 0 {
+		defTimeout = defaultSwarmTimeout
+	}
+	bf := opts.BackendFactory
+	if bf == nil && opts.InProc != nil {
+		bf = NewInProcBackendFactory(opts.InProc, InProcBackendDefaults{
+			Image:            opts.DefaultImage,
+			FastImage:        opts.DefaultFastImage,
+			SnapshotFidelity: opts.DefaultFidelity,
+			IdleGraceSeconds: 60,
+		})
+	}
+	s := &Service{
+		opts:           opts,
+		store:          st,
+		backendFactory: bf,
+		verifyFactory:  opts.VerifyRunnerFactory,
+		tempBaseDir:    tempBase,
+		defaultTimeout: defTimeout,
+		runs:           make(map[swarmKey]*activeRun),
+		subs:           make(map[swarmKey]map[uint64]*eventSub),
+	}
+	if s.verifyFactory == nil {
+		s.verifyFactory = s.defaultVerifyRunnerFactory
+	}
+	return s
+}
+
+// Recover transitions any orphaned PENDING or RUNNING swarms left over from a
+// previous ax-server process into FAILED so clients never block indefinitely.
+func (s *Service) Recover(ctx context.Context) error {
+	for _, st := range []v1alpha1.SwarmState{v1alpha1.SwarmState_SWARM_STATE_PENDING, v1alpha1.SwarmState_SWARM_STATE_RUNNING} {
+		swarms, err := s.store.ListSwarms(ctx, v1alpha1.DefaultAtespace, st, maxListPageSize, 0)
+		if err != nil {
+			return err
+		}
+		for _, sw := range swarms {
+			now := timestamppb.Now()
+			sw.State = v1alpha1.SwarmState_SWARM_STATE_FAILED
+			sw.Error = "ax-server restarted while swarm was active"
+			sw.FinishTime = now
+			sw.UpdateTime = now
+			if err := s.store.UpdateSwarm(ctx, sw, nil); err != nil {
+				slog.Warn("recovering orphaned swarm", "swarm_id", sw.GetId(), "error", err)
+				continue
+			}
+			_, _ = s.publishEvent(ctx, sw.GetAtespace(), sw.GetId(), &v1alpha1.SwarmEvent{
+				Kind:       "state",
+				WorkerId:   "ax-server",
+				Message:    sw.Error,
+				State:      v1alpha1.SwarmState_SWARM_STATE_FAILED,
+				TokensUsed: sw.GetTotalTokens(),
+			})
+		}
+	}
+	return nil
+}
+
+// Close cancels all in-flight swarms and waits for their goroutines to unwind.
+func (s *Service) Close() {
+	s.runMu.Lock()
+	s.closed = true
+	for _, run := range s.runs {
+		run.cancelled.Store(true)
+		run.cancel()
+	}
+	s.runMu.Unlock()
+	s.wg.Wait()
+}
+
+// CreateSwarm validates the request, persists the initial PENDING swarm, starts
+// asynchronous in-process orchestration, and returns the created Swarm.
+func (s *Service) CreateSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequest) (*v1alpha1.Swarm, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	if err := validateCreateSwarmRequest(req); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if s.backendFactory == nil {
+		return nil, status.Error(codes.FailedPrecondition, "swarm worker backend is not configured")
+	}
+
+	atespace := defaultAtespace(req.GetAtespace())
+	id := strings.TrimSpace(req.GetId())
+	if id == "" {
+		id = uuid.NewString()
+	}
+	mode := normalizeMode(req.GetMode())
+	workers := req.GetWorkers()
+	if workers == 0 {
+		if mode == "tournament" || (mode == "auto" && req.GetPreferTournament()) {
+			workers = 2
+		} else {
+			workers = 3
+		}
+	}
+
+	now := timestamppb.Now()
+	sw := &v1alpha1.Swarm{
+		Id:                id,
+		Atespace:          atespace,
+		State:             v1alpha1.SwarmState_SWARM_STATE_PENDING,
+		Mode:              mode,
+		Prompt:            req.GetPrompt(),
+		Workers:           workers,
+		Gateway:           strings.TrimSpace(req.GetGateway()),
+		WorkspaceName:     strings.TrimSpace(req.GetWorkspaceName()),
+		BudgetTokens:      req.GetBudgetTokens(),
+		WallBudgetSeconds: req.GetWallBudgetSeconds(),
+		CreateTime:        now,
+		UpdateTime:        now,
+	}
+
+	key := swarmKey{atespace: atespace, id: id}
+	s.runMu.Lock()
+	if s.closed {
+		s.runMu.Unlock()
+		return nil, status.Error(codes.Unavailable, "swarm service is shutting down")
+	}
+	if err := s.store.CreateSwarm(ctx, sw); err != nil {
+		s.runMu.Unlock()
+		if errors.Is(err, ErrAlreadyExists) {
+			return nil, status.Errorf(codes.AlreadyExists, "swarm %q already exists in atespace %q", id, atespace)
+		}
+		return nil, status.Errorf(codes.Internal, "creating swarm: %v", err)
+	}
+	ev, err := s.publishEvent(ctx, atespace, id, &v1alpha1.SwarmEvent{
+		Kind:     "state",
+		WorkerId: "orchestrator",
+		Message:  fmt.Sprintf("swarm created (mode=%s workers=%d)", mode, workers),
+		State:    v1alpha1.SwarmState_SWARM_STATE_PENDING,
+	})
+	if err == nil && ev != nil {
+		sw.LastSeq = ev.GetSeq()
+		sw.UpdateTime = ev.GetTimestamp()
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	run := &activeRun{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	s.runs[key] = run
+	s.wg.Add(1)
+	s.runMu.Unlock()
+
+	reqCopy := proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
+	reqCopy.Atespace = atespace
+	reqCopy.Id = id
+	reqCopy.Mode = mode
+	reqCopy.Workers = workers
+
+	go s.executeSwarm(runCtx, key, run, reqCopy, proto.Clone(sw).(*v1alpha1.Swarm))
+	return sw, nil
+}
+
+// GetSwarm fetches the persisted Swarm record.
+func (s *Service) GetSwarm(ctx context.Context, req *v1alpha1.GetSwarmRequest) (*v1alpha1.Swarm, error) {
+	if req == nil || strings.TrimSpace(req.GetId()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	rec, err := s.store.GetSwarm(ctx, req.GetAtespace(), strings.TrimSpace(req.GetId()))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "swarm %q not found", req.GetId())
+		}
+		return nil, status.Errorf(codes.Internal, "getting swarm: %v", err)
+	}
+	return rec.Swarm, nil
+}
+
+// ListSwarms returns swarms in the requested atespace ordered newest-first.
+func (s *Service) ListSwarms(ctx context.Context, req *v1alpha1.ListSwarmsRequest) (*v1alpha1.ListSwarmsResponse, error) {
+	if req == nil {
+		req = &v1alpha1.ListSwarmsRequest{}
+	}
+	space := defaultAtespace(req.GetAtespace())
+	limit := int(req.GetPageSize())
+	if limit < 0 {
+		return nil, status.Error(codes.InvalidArgument, "page_size must be non-negative")
+	}
+	if limit == 0 {
+		limit = defaultListPageSize
+	}
+	if limit > maxListPageSize {
+		limit = maxListPageSize
+	}
+	offset, err := decodePageToken(space, req.GetState(), req.GetPageToken())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	swarms, err := s.store.ListSwarms(ctx, space, req.GetState(), limit+1, offset)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "listing swarms: %v", err)
+	}
+	var nextToken string
+	if len(swarms) > limit {
+		swarms = swarms[:limit]
+		nextToken = encodePageToken(space, req.GetState(), offset+limit)
+	}
+	return &v1alpha1.ListSwarmsResponse{
+		Swarms:        swarms,
+		NextPageToken: nextToken,
+	}, nil
+}
+
+// CancelSwarm cancels a pending or running swarm, returning its final state.
+func (s *Service) CancelSwarm(ctx context.Context, req *v1alpha1.CancelSwarmRequest) (*v1alpha1.Swarm, error) {
+	if req == nil || strings.TrimSpace(req.GetId()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	space := defaultAtespace(req.GetAtespace())
+	id := strings.TrimSpace(req.GetId())
+	rec, err := s.store.GetSwarm(ctx, space, id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "swarm %q not found", id)
+		}
+		return nil, status.Errorf(codes.Internal, "getting swarm: %v", err)
+	}
+	if isTerminalState(rec.Swarm.GetState()) {
+		return rec.Swarm, nil
+	}
+
+	key := swarmKey{atespace: space, id: id}
+	s.runMu.Lock()
+	run := s.runs[key]
+	s.runMu.Unlock()
+
+	if run != nil {
+		run.cancelled.Store(true)
+		run.cancel()
+		waitTimer := time.NewTimer(cancelWaitTimeout)
+		defer waitTimer.Stop()
+		select {
+		case <-run.done:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		case <-waitTimer.C:
+		}
+		updated, gerr := s.store.GetSwarm(ctx, space, id)
+		if gerr == nil {
+			return updated.Swarm, nil
+		}
+		rec.Swarm.State = v1alpha1.SwarmState_SWARM_STATE_CANCELLED
+		return rec.Swarm, nil
+	}
+
+	// No live goroutine tracked (e.g. stale DB row); mark cancelled directly.
+	now := timestamppb.Now()
+	rec.Swarm.State = v1alpha1.SwarmState_SWARM_STATE_CANCELLED
+	if rec.Swarm.Error == "" {
+		rec.Swarm.Error = "cancelled"
+	}
+	rec.Swarm.FinishTime = now
+	rec.Swarm.UpdateTime = now
+	if err := s.store.UpdateSwarm(ctx, rec.Swarm, nil); err != nil {
+		return nil, status.Errorf(codes.Internal, "updating cancelled swarm: %v", err)
+	}
+	if ev, perr := s.publishEvent(ctx, space, id, &v1alpha1.SwarmEvent{
+		Kind:       "state",
+		WorkerId:   "orchestrator",
+		Message:    "swarm cancelled",
+		State:      v1alpha1.SwarmState_SWARM_STATE_CANCELLED,
+		TokensUsed: rec.Swarm.GetTotalTokens(),
+	}); perr == nil && ev != nil {
+		rec.Swarm.LastSeq = ev.GetSeq()
+		rec.Swarm.UpdateTime = ev.GetTimestamp()
+	}
+	return rec.Swarm, nil
+}
+
+// GetSwarmDiff returns the final unified diff and token/score summary for a swarm.
+func (s *Service) GetSwarmDiff(ctx context.Context, req *v1alpha1.GetSwarmDiffRequest) (*v1alpha1.GetSwarmDiffResponse, error) {
+	if req == nil || strings.TrimSpace(req.GetId()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	rec, err := s.store.GetSwarm(ctx, req.GetAtespace(), strings.TrimSpace(req.GetId()))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "swarm %q not found", req.GetId())
+		}
+		return nil, status.Errorf(codes.Internal, "getting swarm diff: %v", err)
+	}
+	sw := rec.Swarm
+	strategy := sw.GetResolvedStrategy()
+	if strategy == "" {
+		strategy = sw.GetMode()
+	}
+	return &v1alpha1.GetSwarmDiffResponse{
+		Diff:              rec.Diff,
+		Strategy:          strategy,
+		Merged:            sw.GetMerged(),
+		BestScore:         sw.GetBestScore(),
+		TotalTokens:       sw.GetTotalTokens(),
+		NonCachedTokens:   sw.GetNonCachedTokens(),
+		PromptTokens:      sw.GetPromptTokens(),
+		OutputTokens:      sw.GetOutputTokens(),
+		CachedTokens:      sw.GetCachedTokens(),
+		ThoughtTokens:     sw.GetThoughtTokens(),
+		CancelledSiblings: sw.GetCancelledSiblings(),
+		BestWorker:        sw.GetBestWorker(),
+		Error:             sw.GetError(),
+		State:             sw.GetState(),
+	}, nil
+}
+
+// StreamSwarmEvents replays retained events after since_seq and follows live
+// events until the swarm reaches a terminal state.
+func (s *Service) StreamSwarmEvents(req *v1alpha1.StreamSwarmEventsRequest, stream v1alpha1.SwarmService_StreamSwarmEventsServer) error {
+	if req == nil || strings.TrimSpace(req.GetId()) == "" {
+		return status.Error(codes.InvalidArgument, "id is required")
+	}
+	ctx := stream.Context()
+	space := defaultAtespace(req.GetAtespace())
+	id := strings.TrimSpace(req.GetId())
+	key := swarmKey{atespace: space, id: id}
+
+	if _, err := s.store.GetSwarm(ctx, space, id); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return status.Errorf(codes.NotFound, "swarm %q not found", id)
+		}
+		return status.Errorf(codes.Internal, "getting swarm: %v", err)
+	}
+
+	// Subscribe BEFORE listing retained events so nothing published in between
+	// can be missed. Duplicates are filtered via lastSentSeq.
+	subID, ch := s.subscribe(key)
+	defer s.unsubscribe(key, subID)
+
+	events, err := s.store.ListEvents(ctx, space, id, req.GetSinceSeq())
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return status.Errorf(codes.NotFound, "swarm %q not found", id)
+		}
+		return status.Errorf(codes.Internal, "listing swarm events: %v", err)
+	}
+
+	lastSentSeq := req.GetSinceSeq()
+	for _, ev := range events {
+		if ev.GetSeq() <= lastSentSeq {
+			continue
+		}
+		if err := stream.Send(ev); err != nil {
+			return err
+		}
+		lastSentSeq = ev.GetSeq()
+		if isTerminalState(ev.GetState()) {
+			return nil
+		}
+	}
+
+	// Re-check persisted state in case the swarm finished before subscribe or
+	// the caller passed since_seq >= terminal event seq.
+	rec, err := s.store.GetSwarm(ctx, space, id)
+	if err != nil {
+		return status.Errorf(codes.Internal, "re-checking swarm state: %v", err)
+	}
+	if isTerminalState(rec.Swarm.GetState()) && rec.Swarm.GetLastSeq() <= lastSentSeq {
+		return nil
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if ev.GetSeq() <= lastSentSeq {
+				continue
+			}
+			if err := stream.Send(ev); err != nil {
+				return err
+			}
+			lastSentSeq = ev.GetSeq()
+			if isTerminalState(ev.GetState()) {
+				return nil
+			}
+		}
+	}
+}
+
+func (s *Service) executeSwarm(
+	runCtx context.Context,
+	key swarmKey,
+	run *activeRun,
+	req *v1alpha1.CreateSwarmRequest,
+	sw *v1alpha1.Swarm,
+) {
+	defer func() {
+		s.runMu.Lock()
+		delete(s.runs, key)
+		s.runMu.Unlock()
+		close(run.done)
+		s.wg.Done()
+	}()
+
+	var (
+		finalDiff string
+		finalErr  string
+		res       orchestrator.RunResult
+		budgetHit atomic.Bool
+		budgetMsg atomic.Value
+	)
+
+	// Dedicated child context so central hard token-budget cancellation is
+	// distinguished cleanly from external CancelSwarm cancellation.
+	execCtx, cancelExec := context.WithCancel(runCtx)
+	defer cancelExec()
+
+	persistFinal := func(state v1alpha1.SwarmState, errMsg string) {
+		now := timestamppb.Now()
+		sw.State = state
+		if res.Strategy != "" {
+			sw.ResolvedStrategy = string(res.Strategy)
+		} else if sw.ResolvedStrategy == "" {
+			sw.ResolvedStrategy = sw.Mode
+		}
+		sw.TotalTokens = max(sw.TotalTokens, res.TokensUsed)
+		sw.PromptTokens = max(sw.PromptTokens, res.PromptTokens)
+		sw.OutputTokens = max(sw.OutputTokens, res.OutputTokens)
+		sw.CachedTokens = max(sw.CachedTokens, res.CachedTokens)
+		sw.ThoughtTokens = max(sw.ThoughtTokens, res.ThoughtTokens)
+		sw.NonCachedTokens = max(sw.TotalTokens-sw.CachedTokens, 0)
+		sw.Merged = int32(res.Merged)
+		sw.Rejected = int32(res.Rejected)
+		sw.CancelledSiblings = int32(res.CancelledSiblings)
+		sw.BestWorker = res.BestWorker
+		sw.BestScore = res.BestScore
+		if state == v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED && sw.BestScore == 0 {
+			sw.BestScore = 1.0
+		}
+		sw.Error = errMsg
+		sw.FinishTime = now
+		sw.UpdateTime = now
+
+		pctx, pcancel := context.WithTimeout(context.Background(), persistCleanupTimeout)
+		defer pcancel()
+		if err := s.store.UpdateSwarm(pctx, sw, &finalDiff); err != nil {
+			slog.Warn("persisting terminal swarm state", "swarm_id", key.id, "error", err)
+		}
+		msg := fmt.Sprintf("swarm %s (strategy=%s merged=%d tokens=%d)", strings.ToLower(strings.TrimPrefix(state.String(), "SWARM_STATE_")), sw.ResolvedStrategy, sw.Merged, sw.TotalTokens)
+		if errMsg != "" {
+			msg += ": " + errMsg
+		}
+		_, _ = s.publishEvent(pctx, key.atespace, key.id, &v1alpha1.SwarmEvent{
+			Kind:       "state",
+			WorkerId:   "orchestrator",
+			Message:    msg,
+			State:      state,
+			TokensUsed: sw.TotalTokens,
+		})
+	}
+
+	// Transition PENDING -> RUNNING.
+	if run.cancelled.Load() {
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+		return
+	}
+	startNow := timestamppb.Now()
+	sw.State = v1alpha1.SwarmState_SWARM_STATE_RUNNING
+	sw.StartTime = startNow
+	sw.UpdateTime = startNow
+	if err := s.store.UpdateSwarm(execCtx, sw, nil); err != nil {
+		if run.cancelled.Load() {
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+			return
+		}
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("mark running: %v", err))
+		return
+	}
+	_, _ = s.publishEvent(execCtx, key.atespace, key.id, &v1alpha1.SwarmEvent{
+		Kind:     "state",
+		WorkerId: "orchestrator",
+		Message:  "swarm running",
+		State:    v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+	})
+
+	// Materialize staging repo under os.TempDir()/ax-swarms/<id>.
+	repoDir := filepath.Join(s.tempBaseDir, sanitizeDirName(key.id))
+	if err := os.RemoveAll(repoDir); err != nil {
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("reset staging dir: %v", err))
+		return
+	}
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("create staging dir: %v", err))
+		return
+	}
+	defer func() { _ = os.RemoveAll(repoDir) }()
+
+	files := req.GetFiles()
+	if len(files) == 0 && req.GetWorkspaceName() != "" && s.opts.InProc != nil && s.opts.InProc.AXClient != nil {
+		if ws, werr := s.opts.InProc.AXClient.GetWorkspace(execCtx, &v1alpha1.GetWorkspaceRequest{
+			Atespace: key.atespace,
+			Name:     req.GetWorkspaceName(),
+		}); werr == nil && ws.GetSpec().GetSetup() != nil {
+			files = ws.GetSpec().GetSetup().GetFiles()
+		}
+	}
+	if err := materializeFiles(repoDir, files); err != nil {
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("materialize files: %v", err))
+		return
+	}
+	origSHA, err := initGitBaseline(execCtx, repoDir)
+	if err != nil {
+		if run.cancelled.Load() {
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+			return
+		}
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init staging repo: %v", err))
+		return
+	}
+
+	// Build worker backend and optional sandbox verify runner.
+	rawBackend, closeBackend, err := s.backendFactory(execCtx, key.id, req)
+	if err != nil {
+		if run.cancelled.Load() {
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, "cancelled")
+			return
+		}
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init worker backend: %v", err))
+		return
+	}
+	if closeBackend != nil {
+		defer func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer ccancel()
+			_ = closeBackend(cctx)
+		}()
+	}
+
+	var verifyRunner gate.VerifyRunner
+	if s.verifyFactory != nil {
+		vr, closeVR, verr := s.verifyFactory(execCtx, key.id, req)
+		if verr != nil {
+			persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init verify runner: %v", verr))
+			return
+		}
+		verifyRunner = vr
+		if closeVR != nil {
+			defer func() {
+				cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer ccancel()
+				_ = closeVR(cctx)
+			}()
+		}
+	}
+
+	// Track live token usage and enforce central hard token budget.
+	tracker := &liveTokenTracker{
+		service:      s,
+		key:          key,
+		swarm:        proto.Clone(sw).(*v1alpha1.Swarm),
+		budgetTokens: req.GetBudgetTokens(),
+		cancelBudget: func(reason string) {
+			if budgetHit.CompareAndSwap(false, true) {
+				budgetMsg.Store(reason)
+				cancelExec()
+			}
+		},
+	}
+	trackedBackend := &trackingWorkerBackend{
+		inner:   rawBackend,
+		tracker: tracker,
+	}
+
+	// Mirror board events synchronously into swarm_events + live pubsub.
+	localBoard := board.NewMemoryStore()
+	defer func() { _ = localBoard.Close() }()
+	mirroredBoard := &eventMirrorBoard{
+		local:   localBoard,
+		service: s,
+		key:     key,
+		tracker: tracker,
+	}
+
+	verifyCmd := strings.TrimSpace(req.GetVerifyCmd())
+	if verifyCmd == "" {
+		if _, serr := os.Stat(filepath.Join(repoDir, "go.mod")); serr == nil {
+			verifyCmd = "GOTOOLCHAIN=local go test ./..."
+		}
+	}
+
+	wallBudget := time.Duration(req.GetWallBudgetSeconds()) * time.Second
+	maxWall := time.Duration(req.GetTimeoutSeconds()) * time.Second
+	if maxWall <= 0 {
+		if wallBudget > 0 {
+			maxWall = wallBudget
+		} else {
+			maxWall = s.defaultTimeout
+		}
+	}
+
+	maxRetries := 1
+	if req.MaxRetries != nil {
+		maxRetries = int(req.GetMaxRetries())
+	}
+	withTW := true
+	if req.WithTestWriter != nil {
+		withTW = req.GetWithTestWriter()
+	}
+	withSA := true
+	if req.WithSpecAuditor != nil {
+		withSA = req.GetWithSpecAuditor()
+	}
+	stopFirst := true
+	if req.StopOnFirstPass != nil {
+		stopFirst = req.GetStopOnFirstPass()
+	}
+
+	defaultAgent := strings.ToLower(strings.TrimSpace(req.GetAgent()))
+	if defaultAgent == "" {
+		defaultAgent = "agy"
+	}
+	coordAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentCoordinator())), defaultAgent)
+	workerAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentWorker())), defaultAgent)
+	integAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentIntegrator())), defaultAgent)
+	coordModel := firstNonEmpty(strings.TrimSpace(req.GetModelCoordinator()), strings.TrimSpace(req.GetModel()))
+	workerModel := firstNonEmpty(strings.TrimSpace(req.GetModelWorker()), strings.TrimSpace(req.GetModel()))
+
+	var tempPtr *float64
+	if req.Temperature != nil {
+		v := req.GetTemperature()
+		tempPtr = &v
+	}
+	var tbPtr *int
+	if req.ThinkingBudget != nil {
+		v := int(req.GetThinkingBudget())
+		tbPtr = &v
+	}
+
+	liveBoardURL := strings.TrimSpace(req.GetLiveBoardUrl())
+	if liveBoardURL == "" {
+		liveBoardURL = strings.TrimSpace(s.opts.LiveBoardPublicURL)
+	}
+
+	orch, err := orchestrator.New(orchestrator.Config{
+		RepoDir:             repoDir,
+		Prompt:              req.GetPrompt(),
+		Strategy:            orchestrator.Strategy(req.GetMode()),
+		PreferTournament:    req.GetPreferTournament(),
+		Workers:             int(req.GetWorkers()),
+		MaxRetries:          maxRetries,
+		FastCheck:           shellArgv(req.GetFastCheck()),
+		VerifyCmd:           shellArgv(verifyCmd),
+		VerifyTimeout:       2 * time.Minute,
+		VerifyRunner:        verifyRunner,
+		MaxTokens:           req.GetBudgetTokens(),
+		MaxWallClock:        maxWall,
+		WallBudget:          wallBudget,
+		WithTestWriter:      &withTW,
+		WithSpecAuditor:     &withSA,
+		StopOnFirstPass:     &stopFirst,
+		Rounds:              int(req.GetRounds()),
+		AutoSingleThreshold: int(req.GetAutoSingleThreshold()),
+		MaxTurns:            int(req.GetMaxTurns()),
+		AgentCoordinator:    coordAgent,
+		AgentWorker:         workerAgent,
+		AgentIntegrator:     integAgent,
+		ModelCoordinator:    coordModel,
+		ModelWorker:         workerModel,
+		Temperature:         tempPtr,
+		ThinkingBudget:      tbPtr,
+		ThinkingLevel:       strings.TrimSpace(req.GetThinkingLevel()),
+		ThinkingLevelWorker: strings.TrimSpace(req.GetThinkingLevelWorker()),
+		Board:               mirroredBoard,
+		SwarmID:             key.id,
+		BoardRouter:         s.opts.BoardRouter,
+		LiveBoardURL:        liveBoardURL,
+		Backend:             trackedBackend,
+	})
+	if err != nil {
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init orchestrator: %v", err))
+		return
+	}
+
+	res = orch.Run(execCtx)
+
+	// Capture final unified diff relative to baseline commit.
+	diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if res.BaseSHA != "" && res.BaseSHA != origSHA {
+		if d, derr := gitDiffRange(diffCtx, repoDir, origSHA, res.BaseSHA); derr == nil {
+			finalDiff = d
+		}
+	}
+	diffCancel()
+
+	// Merge tracked token counts with orchestrator result in case a cancelled
+	// turn bypassed budget.AddResult.
+	tTotal, tPrompt, tOut, tCached, tThought := tracker.snapshot()
+	if tTotal > res.TokensUsed {
+		res.TokensUsed = tTotal
+		res.PromptTokens = tPrompt
+		res.OutputTokens = tOut
+		res.CachedTokens = tCached
+		res.ThoughtTokens = tThought
+	}
+
+	switch {
+	case run.cancelled.Load():
+		finalErr = "cancelled"
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, finalErr)
+	case budgetHit.Load():
+		if msg, ok := budgetMsg.Load().(string); ok && msg != "" {
+			finalErr = msg
+		} else {
+			finalErr = fmt.Sprintf("token budget exceeded (%d/%d)", res.TokensUsed, req.GetBudgetTokens())
+		}
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, finalErr)
+	case res.Success:
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED, "")
+	default:
+		finalErr = res.Error
+		if finalErr == "" {
+			finalErr = "swarm did not succeed"
+		}
+		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, finalErr)
+	}
+}
+
+func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (gate.VerifyRunner, func(context.Context) error, error) {
+	mode := strings.ToLower(strings.TrimSpace(s.opts.SandboxVerifyMode))
+	if mode == "" {
+		mode = "auto"
+	}
+	useSandbox := false
+	switch mode {
+	case "false", "local", "off", "0":
+		useSandbox = false
+	case "true", "always", "sandbox", "1":
+		useSandbox = true
+	case "auto":
+		if _, err := exec.LookPath("go"); err != nil {
+			useSandbox = true
+		}
+	default:
+		return nil, nil, fmt.Errorf("invalid sandbox verify mode %q (want auto, true, or false)", mode)
+	}
+	if !useSandbox {
+		return nil, nil, nil
+	}
+	if s.opts.InProc == nil || s.opts.InProc.AgentClient == nil {
+		// Fall back to local runner when no in-process AgentClient is wired.
+		return nil, nil, nil
+	}
+	// The verifier session always runs agent="fast", so prefer the slim
+	// AX_FAST_AGENT_IMAGE (pre-warmed /opt/go-cache) whenever configured.
+	image := firstNonEmpty(s.opts.DefaultFastImage, strings.TrimSpace(req.GetImage()), s.opts.DefaultImage)
+	fidelity := s.opts.DefaultFidelity
+	if f := strings.TrimSpace(req.GetFidelity()); f != "" {
+		if parsed, err := axbackend.ParseSnapshotFidelity(f); err == nil {
+			fidelity = parsed
+		}
+	}
+	runner, err := NewSandboxVerifyRunner(SandboxVerifyConfig{
+		AXClient:         s.opts.InProc.AXClient,
+		AgentClient:      s.opts.InProc.AgentClient,
+		Atespace:         defaultAtespace(req.GetAtespace()),
+		SwarmID:          swarmID,
+		Image:            image,
+		WorkspaceName:    strings.TrimSpace(req.GetWorkspaceName()),
+		Gateway:          strings.TrimSpace(req.GetGateway()),
+		Agent:            "fast",
+		SnapshotFidelity: fidelity,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return runner.Run, runner.Close, nil
+}
+
+func (s *Service) publishEvent(ctx context.Context, atespace, id string, ev *v1alpha1.SwarmEvent) (*v1alpha1.SwarmEvent, error) {
+	saved, err := s.store.AppendEvent(ctx, atespace, id, ev)
+	if err != nil {
+		return nil, err
+	}
+	key := swarmKey{atespace: defaultAtespace(atespace), id: id}
+	s.subMu.Lock()
+	for _, sub := range s.subs[key] {
+		cloned := proto.Clone(saved).(*v1alpha1.SwarmEvent)
+		select {
+		case sub.ch <- cloned:
+		default:
+			// Slow subscriber: drop oldest event so recent/terminal events always deliver.
+			select {
+			case <-sub.ch:
+			default:
+			}
+			select {
+			case sub.ch <- cloned:
+			default:
+			}
+		}
+	}
+	s.subMu.Unlock()
+	return saved, nil
+}
+
+func (s *Service) subscribe(key swarmKey) (uint64, <-chan *v1alpha1.SwarmEvent) {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	id := s.nextSub
+	s.nextSub++
+	sub := &eventSub{ch: make(chan *v1alpha1.SwarmEvent, eventSubBufferSize)}
+	if s.subs[key] == nil {
+		s.subs[key] = make(map[uint64]*eventSub)
+	}
+	s.subs[key][id] = sub
+	return id, sub.ch
+}
+
+func (s *Service) unsubscribe(key swarmKey, id uint64) {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if m := s.subs[key]; m != nil {
+		delete(m, id)
+		if len(m) == 0 {
+			delete(s.subs, key)
+		}
+	}
+}
+
+type liveTokenTracker struct {
+	service      *Service
+	key          swarmKey
+	swarm        *v1alpha1.Swarm
+	budgetTokens int64
+	cancelBudget func(reason string)
+
+	mu            sync.Mutex
+	totalTokens   int64
+	promptTokens  int64
+	outputTokens  int64
+	cachedTokens  int64
+	thoughtTokens int64
+}
+
+func (t *liveTokenTracker) currentTotal() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.totalTokens
+}
+
+func (t *liveTokenTracker) snapshot() (total, prompt, output, cached, thought int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.totalTokens, t.promptTokens, t.outputTokens, t.cachedTokens, t.thoughtTokens
+}
+
+func (t *liveTokenTracker) exceeded() (bool, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.budgetTokens > 0 && t.totalTokens >= t.budgetTokens {
+		return true, fmt.Sprintf("token budget exceeded (%d/%d)", t.totalTokens, t.budgetTokens)
+	}
+	return false, ""
+}
+
+func (t *liveTokenTracker) record(wres orchestrator.WorkerResult) (int64, bool, string) {
+	t.mu.Lock()
+	if wres.Tokens > 0 {
+		t.totalTokens += wres.Tokens
+	}
+	if wres.PromptTokens > 0 {
+		t.promptTokens += wres.PromptTokens
+	}
+	if wres.OutputTokens > 0 {
+		t.outputTokens += wres.OutputTokens
+	}
+	if wres.CachedTokens > 0 {
+		t.cachedTokens += wres.CachedTokens
+	}
+	if wres.ThoughtTokens > 0 {
+		t.thoughtTokens += wres.ThoughtTokens
+	}
+	total := t.totalTokens
+	prompt := t.promptTokens
+	output := t.outputTokens
+	cached := t.cachedTokens
+	thought := t.thoughtTokens
+	over := t.budgetTokens > 0 && total >= t.budgetTokens
+	reason := ""
+	if over {
+		reason = fmt.Sprintf("token budget exceeded (%d/%d)", total, t.budgetTokens)
+	}
+	t.swarm.TotalTokens = total
+	t.swarm.PromptTokens = prompt
+	t.swarm.OutputTokens = output
+	t.swarm.CachedTokens = cached
+	t.swarm.ThoughtTokens = thought
+	t.swarm.NonCachedTokens = max(total-cached, 0)
+	snap := proto.Clone(t.swarm).(*v1alpha1.Swarm)
+	t.mu.Unlock()
+
+	uctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = t.service.store.UpdateSwarm(uctx, snap, nil)
+	cancel()
+	return total, over, reason
+}
+
+type trackingWorkerBackend struct {
+	inner   orchestrator.WorkerBackend
+	tracker *liveTokenTracker
+}
+
+func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+	if over, reason := b.tracker.exceeded(); over {
+		b.tracker.cancelBudget(reason)
+		return orchestrator.WorkerResult{Error: reason}, errors.New(reason)
+	}
+
+	evCtx := context.WithoutCancel(ctx)
+	_, _ = b.tracker.service.publishEvent(evCtx, b.tracker.key.atespace, b.tracker.key.id, &v1alpha1.SwarmEvent{
+		Kind:       "worker",
+		WorkerId:   task.WorkerID,
+		Message:    fmt.Sprintf("started (role=%s attempt=%d)", task.Role, task.Attempt),
+		State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+		TokensUsed: b.tracker.currentTotal(),
+	})
+
+	wres, err := b.inner.RunWorker(ctx, task)
+	total, over, reason := b.tracker.record(wres)
+
+	msg := fmt.Sprintf("finished (role=%s tokens=%d)", task.Role, wres.Tokens)
+	if err != nil {
+		msg = fmt.Sprintf("failed (role=%s tokens=%d): %v", task.Role, wres.Tokens, err)
+	} else if s := strings.TrimSpace(wres.Summary); s != "" {
+		if len(s) > 200 {
+			s = s[:200] + "..."
+		}
+		msg += ": " + s
+	}
+	_, _ = b.tracker.service.publishEvent(evCtx, b.tracker.key.atespace, b.tracker.key.id, &v1alpha1.SwarmEvent{
+		Kind:       "worker",
+		WorkerId:   task.WorkerID,
+		Message:    msg,
+		State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+		TokensUsed: total,
+	})
+	if over {
+		_, _ = b.tracker.service.publishEvent(evCtx, b.tracker.key.atespace, b.tracker.key.id, &v1alpha1.SwarmEvent{
+			Kind:       "budget",
+			WorkerId:   "orchestrator",
+			Message:    reason,
+			State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+			TokensUsed: total,
+		})
+		b.tracker.cancelBudget(reason)
+	}
+	return wres, err
+}
+
+// eventMirrorBoard wraps a local board.Store and synchronously mirrors every
+// Post into SwarmService's persistent event stream and live subscribers.
+type eventMirrorBoard struct {
+	local   board.Store
+	service *Service
+	key     swarmKey
+	tracker *liveTokenTracker
+}
+
+func (m *eventMirrorBoard) Post(ctx context.Context, entry board.Entry) (board.Entry, error) {
+	saved, err := m.local.Post(ctx, entry)
+	if err != nil {
+		return saved, err
+	}
+	_, _ = m.service.publishEvent(context.WithoutCancel(ctx), m.key.atespace, m.key.id, &v1alpha1.SwarmEvent{
+		Kind:       string(saved.Kind),
+		WorkerId:   saved.From,
+		Message:    saved.Body,
+		State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
+		TokensUsed: m.tracker.currentTotal(),
+	})
+	return saved, nil
+}
+
+func (m *eventMirrorBoard) Read(ctx context.Context, sinceSeq int64, filter board.Filter) ([]board.Entry, error) {
+	return m.local.Read(ctx, sinceSeq, filter)
+}
+
+func (m *eventMirrorBoard) Subscribe(ctx context.Context, target string) (<-chan board.Entry, error) {
+	return m.local.Subscribe(ctx, target)
+}
+
+func (m *eventMirrorBoard) Claim(ctx context.Context, worker string, paths []string, ttl time.Duration) ([]board.Claim, error) {
+	return m.local.Claim(ctx, worker, paths, ttl)
+}
+
+func (m *eventMirrorBoard) Release(ctx context.Context, worker string, paths []string) error {
+	return m.local.Release(ctx, worker, paths)
+}
+
+func (m *eventMirrorBoard) Renew(ctx context.Context, worker string, paths []string, ttl time.Duration) ([]board.Claim, error) {
+	return m.local.Renew(ctx, worker, paths, ttl)
+}
+
+func (m *eventMirrorBoard) ListClaims(ctx context.Context) ([]board.Claim, error) {
+	return m.local.ListClaims(ctx)
+}
+
+func (m *eventMirrorBoard) Close() error {
+	return m.local.Close()
+}
+
+func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
+	if strings.TrimSpace(req.GetPrompt()) == "" {
+		return errors.New("prompt is required")
+	}
+	if id := strings.TrimSpace(req.GetId()); id != "" && !validSwarmIDRe.MatchString(id) {
+		return fmt.Errorf("invalid id %q", id)
+	}
+	mode := normalizeMode(req.GetMode())
+	switch mode {
+	case "auto", "collab", "speculative", "tournament", "single":
+	default:
+		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, tournament, or single)", req.GetMode())
+	}
+	for name, val := range map[string]string{
+		"agent":             req.GetAgent(),
+		"agent_coordinator": req.GetAgentCoordinator(),
+		"agent_worker":      req.GetAgentWorker(),
+		"agent_integrator":  req.GetAgentIntegrator(),
+	} {
+		v := strings.ToLower(strings.TrimSpace(val))
+		if v == "" {
+			continue
+		}
+		switch v {
+		case "fast", "agy", "claude", "codex":
+		default:
+			return fmt.Errorf("unsupported %s %q (want fast, agy, claude, or codex)", name, val)
+		}
+	}
+	if req.GetWorkers() < 0 {
+		return errors.New("workers must be non-negative")
+	}
+	if req.GetRounds() < 0 {
+		return errors.New("rounds must be non-negative")
+	}
+	if req.GetBudgetTokens() < 0 {
+		return errors.New("budget_tokens must be non-negative")
+	}
+	if req.GetWallBudgetSeconds() < 0 {
+		return errors.New("wall_budget_seconds must be non-negative")
+	}
+	if req.GetTimeoutSeconds() < 0 {
+		return errors.New("timeout_seconds must be non-negative")
+	}
+	if req.GetMaxTurns() < 0 {
+		return errors.New("max_turns must be non-negative")
+	}
+	if req.MaxRetries != nil && req.GetMaxRetries() < 0 {
+		return errors.New("max_retries must be non-negative")
+	}
+	for _, f := range req.GetFiles() {
+		if _, err := cleanRelativeFilePath(f.GetPath()); err != nil {
+			return fmt.Errorf("invalid file path %q: %w", f.GetPath(), err)
+		}
+	}
+	return nil
+}
+
+func cleanRelativeFilePath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", errors.New("path is empty")
+	}
+	if strings.ContainsRune(p, '\x00') {
+		return "", errors.New("path contains NUL byte")
+	}
+	slashed := strings.ReplaceAll(p, "\\", "/")
+	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(p) {
+		return "", errors.New("path must be relative")
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(slashed))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", errors.New("path escapes repository root")
+	}
+	slashClean := filepath.ToSlash(cleaned)
+	if slashClean == ".git" || strings.HasPrefix(slashClean, ".git/") {
+		return "", errors.New("path must not target .git")
+	}
+	return cleaned, nil
+}
+
+func materializeFiles(repoDir string, files []*v1alpha1.File) error {
+	for _, f := range files {
+		rel, err := cleanRelativeFilePath(f.GetPath())
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return fmt.Errorf("mkdir for %s: %w", rel, err)
+		}
+		if err := os.WriteFile(dst, []byte(f.GetContent()), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+func initGitBaseline(ctx context.Context, dir string) (string, error) {
+	steps := [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "ax-swarm"},
+		{"config", "user.email", "ax-swarm@local"},
+		{"add", "-A"},
+		{"commit", "--allow-empty", "-m", "baseline"},
+	}
+	for _, args := range steps {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git %v: %v (%s)", args, err, strings.TrimSpace(string(out)))
+		}
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse HEAD: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func gitDiffRange(ctx context.Context, dir, fromSHA, toSHA string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "diff", fromSHA, toSHA).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func normalizeMode(mode string) string {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		return "auto"
+	}
+	return m
+}
+
+func isTerminalState(st v1alpha1.SwarmState) bool {
+	switch st {
+	case v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED,
+		v1alpha1.SwarmState_SWARM_STATE_FAILED,
+		v1alpha1.SwarmState_SWARM_STATE_CANCELLED:
+		return true
+	default:
+		return false
+	}
+}
+
+func shellArgv(cmd string) []string {
+	if strings.TrimSpace(cmd) == "" {
+		return nil
+	}
+	return []string{"bash", "-c", cmd}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func sanitizeDirName(id string) string {
+	var sb strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	if sb.Len() == 0 {
+		return "swarm"
+	}
+	return sb.String()
+}
+
+type swarmPageCursor struct {
+	Atespace string              `json:"a"`
+	State    v1alpha1.SwarmState `json:"s,omitempty"`
+	Offset   int                 `json:"o"`
+}
+
+func encodePageToken(atespace string, st v1alpha1.SwarmState, offset int) string {
+	raw, _ := json.Marshal(swarmPageCursor{Atespace: atespace, State: st, Offset: offset})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodePageToken(atespace string, st v1alpha1.SwarmState, token string) (int, error) {
+	if token == "" {
+		return 0, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return 0, errors.New("invalid page_token")
+	}
+	var cur swarmPageCursor
+	if err := json.Unmarshal(raw, &cur); err != nil {
+		return 0, errors.New("invalid page_token")
+	}
+	if cur.Atespace != atespace || cur.State != st || cur.Offset < 0 {
+		return 0, errors.New("page_token does not match request filters")
+	}
+	return cur.Offset, nil
+}
