@@ -44,6 +44,7 @@ const (
 	AgentService_DeleteSession_FullMethodName    = "/ax.v1alpha1.AgentService/DeleteSession"
 	AgentService_ListSessions_FullMethodName     = "/ax.v1alpha1.AgentService/ListSessions"
 	AgentService_ForkSession_FullMethodName      = "/ax.v1alpha1.AgentService/ForkSession"
+	AgentService_ExecSession_FullMethodName      = "/ax.v1alpha1.AgentService/ExecSession"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -98,6 +99,9 @@ type AgentServiceClient interface {
 	// Forks an idle session by snapshotting and tagging its backing actor and
 	// creating a new child session initialized from that tag.
 	ForkSession(ctx context.Context, in *ForkSessionRequest, opts ...grpc.CallOption) (*Session, error)
+	// Executes a command directly inside a debug-enabled session's sandbox
+	// via the guest daemon without invoking the agent LLM.
+	ExecSession(ctx context.Context, in *ExecSessionRequest, opts ...grpc.CallOption) (*ExecSessionResponse, error)
 }
 
 type agentServiceClient struct {
@@ -217,6 +221,16 @@ func (c *agentServiceClient) ForkSession(ctx context.Context, in *ForkSessionReq
 	return out, nil
 }
 
+func (c *agentServiceClient) ExecSession(ctx context.Context, in *ExecSessionRequest, opts ...grpc.CallOption) (*ExecSessionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExecSessionResponse)
+	err := c.cc.Invoke(ctx, AgentService_ExecSession_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -269,6 +283,9 @@ type AgentServiceServer interface {
 	// Forks an idle session by snapshotting and tagging its backing actor and
 	// creating a new child session initialized from that tag.
 	ForkSession(context.Context, *ForkSessionRequest) (*Session, error)
+	// Executes a command directly inside a debug-enabled session's sandbox
+	// via the guest daemon without invoking the agent LLM.
+	ExecSession(context.Context, *ExecSessionRequest) (*ExecSessionResponse, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -308,6 +325,9 @@ func (UnimplementedAgentServiceServer) ListSessions(context.Context, *ListSessio
 }
 func (UnimplementedAgentServiceServer) ForkSession(context.Context, *ForkSessionRequest) (*Session, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForkSession not implemented")
+}
+func (UnimplementedAgentServiceServer) ExecSession(context.Context, *ExecSessionRequest) (*ExecSessionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExecSession not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -503,6 +523,24 @@ func _AgentService_ForkSession_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_ExecSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExecSessionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).ExecSession(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_ExecSession_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).ExecSession(ctx, req.(*ExecSessionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -545,6 +583,10 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForkSession",
 			Handler:    _AgentService_ForkSession_Handler,
+		},
+		{
+			MethodName: "ExecSession",
+			Handler:    _AgentService_ExecSession_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

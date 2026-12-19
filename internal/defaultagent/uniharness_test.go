@@ -23,12 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/guest"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
 	uharness "github.com/google/ax/internal/uniharness/harness"
 	userver "github.com/google/ax/internal/uniharness/server"
 	usession "github.com/google/ax/internal/uniharness/session"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -809,5 +811,81 @@ func TestH1_BudgetListForkAndAllowBypass(t *testing.T) {
 	})
 	if err != nil || len(list.GetSessions()) != 1 || list.GetSessions()[0].GetId() != forked.Id {
 		t.Fatalf("ListSessions = %v, err=%v", list, err)
+	}
+}
+
+func TestExecSessionAndDefaultFidelity(t *testing.T) {
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	var gotOpts guest.ExecOptions
+	var gotStdin string
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:                   "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		AllowExec:               true,
+		DefaultSnapshotFidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		IdleSuspendGrace:        -time.Second,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+		ExecActor: func(_ context.Context, _, _ string, opts guest.ExecOptions) (int, error) {
+			gotOpts = opts
+			if opts.Stdin != nil {
+				b, _ := io.ReadAll(opts.Stdin)
+				gotStdin = string(b)
+			}
+			_, _ = opts.Stdout.Write([]byte("diff-out"))
+			return 0, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := t.Context()
+	// Non-debug session must reject ExecSession.
+	plain, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession plain: %v", err)
+	}
+	plainTask := tasks.tasks["default/"+SessionTaskName(plain.Id)]
+	if plainTask.GetSpec().GetProfile().GetSnapshotFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		t.Fatalf("default fidelity = %v, want MEMORY", plainTask.GetSpec().GetProfile().GetSnapshotFidelity())
+	}
+	if err := st.SaveTask(ctx, plainTask); err != nil {
+		t.Fatalf("SaveTask plain: %v", err)
+	}
+	if _, err := srv.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		SessionId: plain.Id,
+		Command:   []string{"true"},
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for non-debug session, got %v", err)
+	}
+
+	// Debug session executes command, resumes suspended task, and propagates stdin/stdout.
+	dbg, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Debug: true})
+	if err != nil {
+		t.Fatalf("CreateSession debug: %v", err)
+	}
+	dbgTask := tasks.tasks["default/"+SessionTaskName(dbg.Id)]
+	if !dbgTask.GetSpec().GetDebug() {
+		t.Fatal("expected Debug=true on backing task")
+	}
+	if err := st.SaveTask(ctx, dbgTask); err != nil {
+		t.Fatalf("SaveTask debug: %v", err)
+	}
+	resp, err := srv.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		SessionId: dbg.Id,
+		Command:   []string{"sh", "-c", "git apply -"},
+		Stdin:     []byte("patch-data"),
+	})
+	if err != nil {
+		t.Fatalf("ExecSession: %v", err)
+	}
+	if resp.GetExitCode() != 0 || string(resp.GetStdout()) != "diff-out" {
+		t.Fatalf("unexpected ExecSession response: %+v", resp)
+	}
+	if gotOpts.Cwd != v1alpha1.DefaultWorkspacePath || gotStdin != "patch-data" {
+		t.Fatalf("unexpected exec opts: cwd=%q stdin=%q", gotOpts.Cwd, gotStdin)
+	}
+	if tasks.resumed["default/"+SessionTaskName(dbg.Id)] != 1 {
+		t.Fatalf("expected suspended task to be resumed once, got %d", tasks.resumed["default/"+SessionTaskName(dbg.Id)])
 	}
 }

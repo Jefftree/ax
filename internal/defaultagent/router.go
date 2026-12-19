@@ -150,3 +150,7 @@ func (c *routedAgentClient) ListSessions(ctx context.Context, in *v1alpha1.ListS
 func (c *routedAgentClient) ForkSession(ctx context.Context, in *v1alpha1.ForkSessionRequest, opts ...grpc.CallOption) (*v1alpha1.Session, error) {
 	return c.client.ForkSession(c.withTarget(ctx), in, opts...)
 }
+
+func (c *routedAgentClient) ExecSession(ctx context.Context, in *v1alpha1.ExecSessionRequest, opts ...grpc.CallOption) (*v1alpha1.ExecSessionResponse, error) {
+	return c.client.ExecSession(c.withTarget(ctx), in, opts...)
+}

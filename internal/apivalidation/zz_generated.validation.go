@@ -622,6 +622,34 @@ func Validate_CreateSessionRequest(
 		errs = append(errs, fn(fldPath.Child("snapshot_fidelity"), &obj.SnapshotFidelity, oldVal, oldObj != nil)...)
 	}
 
+	{ // field v1alpha1.CreateSessionRequest.Debug
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *bool,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *bool {
+				return &oldObj.Debug
+			})
+		errs = append(errs, fn(fldPath.Child("debug"), &obj.Debug, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 
@@ -750,6 +778,50 @@ func Validate_DeleteSessionRequest(
 		errs = append(errs, fn(fldPath.Child("session_id"), &obj.SessionId, oldVal, oldObj != nil)...)
 	}
 
+	return errs
+}
+
+// Validate_ExecSessionRequest validates an instance of ExecSessionRequest according
+// to declarative validation rules in the API schema.
+func Validate_ExecSessionRequest(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *v1alpha1.ExecSessionRequest) (errs field.ErrorList) {
+
+	// field v1alpha1.ExecSessionRequest.Atespace has no validation
+
+	{ // field v1alpha1.ExecSessionRequest.SessionId
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.ExecSessionRequest) *string {
+				return &oldObj.SessionId
+			})
+		errs = append(errs, fn(fldPath.Child("session_id"), &obj.SessionId, oldVal, oldObj != nil)...)
+	}
+
+	// field v1alpha1.ExecSessionRequest.Command has no validation
+	// field v1alpha1.ExecSessionRequest.Cwd has no validation
+	// field v1alpha1.ExecSessionRequest.Stdin has no validation
+	// field v1alpha1.ExecSessionRequest.Env has no validation
 	return errs
 }
 

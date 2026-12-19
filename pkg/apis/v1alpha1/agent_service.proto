@@ -84,6 +84,10 @@ service AgentService {
   // Forks an idle session by snapshotting and tagging its backing actor and
   // creating a new child session initialized from that tag.
   rpc ForkSession(ForkSessionRequest) returns (Session);
+
+  // Executes a command directly inside a debug-enabled session's sandbox
+  // via the guest daemon without invoking the agent LLM.
+  rpc ExecSession(ExecSessionRequest) returns (ExecSessionResponse);
 }
 
 // Session is a conversation with the default agent.
@@ -320,6 +324,10 @@ message CreateSessionRequest {
   // +k8s:optional
   // +k8s:opaqueType
   substrate.ateapi.v1.SnapshotFidelity snapshot_fidelity = 15;
+  // Enable the in-sandbox guest daemon (spec.debug on the backing Task) so
+  // callers can use ExecSession or ax ssh.
+  // +k8s:optional
+  bool debug = 16;
 }
 
 message SendEventsRequest {
@@ -425,4 +433,26 @@ message ForkSessionRequest {
   string session_id = 3;
   // Optional labels for the forked child session.
   map<string, string> labels = 4;
+}
+
+message ExecSessionRequest {
+  // Atespace of the session. Defaults to "default".
+  string atespace = 1;
+  // Session to execute the command in.
+  // +k8s:required
+  string session_id = 2;
+  // Command and arguments to run inside the sandbox.
+  repeated string command = 3;
+  // Optional working directory inside the sandbox (defaults to "/workspace").
+  string cwd = 4;
+  // Optional stdin bytes piped to the command before closing stdin.
+  bytes stdin = 5;
+  // Optional additional environment variables for the command.
+  map<string, string> env = 6;
+}
+
+message ExecSessionResponse {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
 }

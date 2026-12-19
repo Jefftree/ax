@@ -82,6 +82,7 @@ type WorkerTask struct {
 	Prompt     string
 	WorkDir    string
 	BaseSHA    string
+	BasePatch  string
 	OwnedPaths []string
 	Attempt    int
 	Feedback   string
@@ -94,6 +95,7 @@ type WorkerResult struct {
 	Summary   string `json:"summary,omitempty"`
 	Tokens    int64  `json:"tokens,omitempty"`
 	Submitted bool   `json:"submitted,omitempty"`
+	Patch     string `json:"patch,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
 
@@ -364,10 +366,16 @@ func (o *Orchestrator) runCollab(
 					return
 				}
 				baseSHA := g.BaseSHA()
+				var basePatch string
 				if attempt > 0 {
 					if err := resetWorktree(ctx, wt, baseSHA); err != nil {
 						stall.RecordError(spec.WorkerID, err.Error())
 						return
+					}
+					if baseSHA != g.OrigBaseSHA() {
+						if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
+							basePatch = p
+						}
 					}
 				}
 				task := WorkerTask{
@@ -375,6 +383,7 @@ func (o *Orchestrator) runCollab(
 					Prompt:     buildCollabPrompt(spec, o.cfg.Prompt, feedback),
 					WorkDir:    wt,
 					BaseSHA:    baseSHA,
+					BasePatch:  basePatch,
 					OwnedPaths: spec.OwnedPaths,
 					Attempt:    attempt,
 					Feedback:   feedback,
@@ -396,13 +405,17 @@ func (o *Orchestrator) runCollab(
 					stall.RecordProgress(spec.WorkerID)
 					return
 				}
-				patch, err := gate.CaptureDiff(ctx, wt)
-				if err != nil {
-					feedback = err.Error()
-					if stall.RecordError(spec.WorkerID, feedback) {
-						return
+				patch := wres.Patch
+				if patch == "" {
+					var perr error
+					patch, perr = gate.CaptureDiff(ctx, wt)
+					if perr != nil {
+						feedback = perr.Error()
+						if stall.RecordError(spec.WorkerID, feedback) {
+							return
+						}
+						continue
 					}
-					continue
 				}
 				if strings.TrimSpace(patch) == "" {
 					return
@@ -491,8 +504,15 @@ func (o *Orchestrator) runSpeculative(
 				stall.RecordProgress(id)
 				return
 			}
-			patch, err := gate.CaptureDiff(ctx, wt)
-			if err != nil || strings.TrimSpace(patch) == "" {
+			patch := wres.Patch
+			if patch == "" {
+				var perr error
+				patch, perr = gate.CaptureDiff(ctx, wt)
+				if perr != nil {
+					return
+				}
+			}
+			if strings.TrimSpace(patch) == "" {
 				return
 			}
 			gres := g.Submit(ctx, gate.Submission{
@@ -608,6 +628,14 @@ func resetWorktree(ctx context.Context, wt, sha string) error {
 func removeWorktree(repoDir, wt string) {
 	_, _ = exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", wt).CombinedOutput()
 	_ = os.RemoveAll(wt)
+}
+
+func gitDiffBetween(ctx context.Context, repoDir, fromSHA, toSHA string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", "-C", repoDir, "diff", fromSHA, toSHA).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 func randomToken() (string, error) {

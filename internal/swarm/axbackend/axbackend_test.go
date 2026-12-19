@@ -1,0 +1,448 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package axbackend
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/ax/internal/swarm/orchestrator"
+	"github.com/google/ax/pkg/apis/v1alpha1"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+type mockExecCall struct {
+	sessionID string
+	command   []string
+	cwd       string
+	stdin     string
+}
+
+type mockAXServer struct {
+	v1alpha1.UnimplementedAXServer
+	v1alpha1.UnimplementedAgentServiceServer
+
+	mu              sync.Mutex
+	workspaces      map[string]*v1alpha1.Workspace
+	createWSCount   int
+	getWSCount      int
+	sessions        map[string]*v1alpha1.Session
+	createReqs      []*v1alpha1.CreateSessionRequest
+	forkReqs        []*v1alpha1.ForkSessionRequest
+	sendReqs        []*v1alpha1.SendEventsRequest
+	deletedSessions []string
+	execCalls       []mockExecCall
+
+	// Stream scripting per sessionID.
+	eventsBySession map[string][]*v1alpha1.Event
+	streamDrops     map[string][]error // injected once per StreamEvents call when non-empty
+	diffBySession   map[string]string
+	streamSinceSeqs []int64
+}
+
+func newMockAXServer() *mockAXServer {
+	return &mockAXServer{
+		workspaces:      make(map[string]*v1alpha1.Workspace),
+		sessions:        make(map[string]*v1alpha1.Session),
+		eventsBySession: make(map[string][]*v1alpha1.Event),
+		streamDrops:     make(map[string][]error),
+		diffBySession:   make(map[string]string),
+	}
+}
+
+func (m *mockAXServer) GetWorkspace(_ context.Context, req *v1alpha1.GetWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.getWSCount++
+	ws, ok := m.workspaces[req.GetName()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "workspace %s not found", req.GetName())
+	}
+	return proto.CloneOf(ws), nil
+}
+
+func (m *mockAXServer) CreateWorkspace(_ context.Context, req *v1alpha1.CreateWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ws := proto.CloneOf(req.GetWorkspace())
+	name := ws.GetMetadata().GetName()
+	if _, exists := m.workspaces[name]; exists {
+		return nil, status.Errorf(codes.AlreadyExists, "workspace %s already exists", name)
+	}
+	m.createWSCount++
+	ws.Status = &v1alpha1.WorkspaceStatus{Phase: v1alpha1.WorkspacePhaseReady}
+	m.workspaces[name] = ws
+	return proto.CloneOf(ws), nil
+}
+
+func (m *mockAXServer) CreateSession(_ context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.createReqs = append(m.createReqs, proto.CloneOf(req))
+	sess := &v1alpha1.Session{
+		Id:       req.GetSessionId(),
+		Atespace: req.GetAtespace(),
+		State:    v1alpha1.SessionState_SESSION_STATE_IDLE,
+		Labels:   req.GetLabels(),
+	}
+	m.sessions[sess.Id] = sess
+	return proto.CloneOf(sess), nil
+}
+
+func (m *mockAXServer) ForkSession(_ context.Context, req *v1alpha1.ForkSessionRequest) (*v1alpha1.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sessions[req.GetSourceSessionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "source session %s not found", req.GetSourceSessionId())
+	}
+	m.forkReqs = append(m.forkReqs, proto.CloneOf(req))
+	sess := &v1alpha1.Session{
+		Id:              req.GetSessionId(),
+		Atespace:        req.GetAtespace(),
+		State:           v1alpha1.SessionState_SESSION_STATE_IDLE,
+		ParentSessionId: req.GetSourceSessionId(),
+		Labels:          req.GetLabels(),
+	}
+	m.sessions[sess.Id] = sess
+	return proto.CloneOf(sess), nil
+}
+
+func (m *mockAXServer) SendEvents(_ context.Context, req *v1alpha1.SendEventsRequest) (*v1alpha1.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[req.GetSessionId()]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "session %s not found", req.GetSessionId())
+	}
+	m.sendReqs = append(m.sendReqs, proto.CloneOf(req))
+	baseSeq := int64(len(m.eventsBySession[sess.Id]))
+	// Append default scripted events if caller didn't pre-populate beyond baseSeq.
+	m.eventsBySession[sess.Id] = append(m.eventsBySession[sess.Id],
+		&v1alpha1.Event{
+			Seq:  baseSeq + 1,
+			Type: &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{State: v1alpha1.SessionState_SESSION_STATE_RUNNING}},
+		},
+		&v1alpha1.Event{
+			Seq:  baseSeq + 2,
+			Type: &v1alpha1.Event_Output{Output: &v1alpha1.OutputEvent{Text: "part1-"}},
+		},
+		&v1alpha1.Event{
+			Seq:  baseSeq + 3,
+			Type: &v1alpha1.Event_Output{Output: &v1alpha1.OutputEvent{Text: "part2"}},
+		},
+		&v1alpha1.Event{
+			Seq: baseSeq + 4,
+			Type: &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{
+				State: v1alpha1.SessionState_SESSION_STATE_IDLE,
+				Usage: &v1alpha1.Usage{TotalTokens: 1234},
+			}},
+		},
+	)
+	out := proto.CloneOf(sess)
+	out.State = v1alpha1.SessionState_SESSION_STATE_RUNNING
+	out.LastSeq = baseSeq
+	return out, nil
+}
+
+func (m *mockAXServer) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.ServerStreamingServer[v1alpha1.Event]) error {
+	m.mu.Lock()
+	id := req.GetSessionId()
+	m.streamSinceSeqs = append(m.streamSinceSeqs, req.GetSinceSeq())
+	var events []*v1alpha1.Event
+	for _, ev := range m.eventsBySession[id] {
+		if ev.GetSeq() > req.GetSinceSeq() {
+			events = append(events, proto.CloneOf(ev))
+		}
+	}
+	var dropErr error
+	if drops := m.streamDrops[id]; len(drops) > 0 {
+		dropErr = drops[0]
+		m.streamDrops[id] = drops[1:]
+	}
+	m.mu.Unlock()
+
+	for i, ev := range events {
+		if err := stream.Send(ev); err != nil {
+			return err
+		}
+		if dropErr != nil && i == 1 {
+			return dropErr
+		}
+	}
+	if dropErr != nil {
+		return dropErr
+	}
+	return nil
+}
+
+func (m *mockAXServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.execCalls = append(m.execCalls, mockExecCall{
+		sessionID: req.GetSessionId(),
+		command:   append([]string(nil), req.GetCommand()...),
+		cwd:       req.GetCwd(),
+		stdin:     string(req.GetStdin()),
+	})
+	if strings.Contains(strings.Join(req.GetCommand(), " "), "git diff") {
+		diff := m.diffBySession[req.GetSessionId()]
+		if diff == "" {
+			diff = "diff --git a/main.go b/main.go\n+edited\n"
+		}
+		return &v1alpha1.ExecSessionResponse{ExitCode: 0, Stdout: []byte(diff)}, nil
+	}
+	return &v1alpha1.ExecSessionResponse{ExitCode: 0}, nil
+}
+
+func (m *mockAXServer) DeleteSession(_ context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deletedSessions = append(m.deletedSessions, req.GetSessionId())
+	delete(m.sessions, req.GetSessionId())
+	return &emptypb.Empty{}, nil
+}
+
+func startMockServer(t *testing.T) (*mockAXServer, v1alpha1.AXClient, v1alpha1.AgentServiceClient) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	mock := newMockAXServer()
+	v1alpha1.RegisterAXServer(srv, mock)
+	v1alpha1.RegisterAgentServiceServer(srv, mock)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return mock, v1alpha1.NewAXClient(conn), v1alpha1.NewAgentServiceClient(conn)
+}
+
+func makeStarterDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "go.mod"), "module example.com/t\n\ngo 1.22\n")
+	mustWrite(t, filepath.Join(dir, "main.go"), "package main\nfunc main() {}\n")
+	mustWrite(t, filepath.Join(dir, ".git", "HEAD"), "ref: refs/heads/main\n")
+	mustWrite(t, filepath.Join(dir, "verify", "hidden_test.go"), "package main\n")
+	return dir
+}
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceCachingAndFork(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	dir := makeStarterDir(t)
+
+	b, err := New(Config{
+		AXClient:           axClient,
+		AgentClient:        agentClient,
+		Gateway:            "gemini-gw",
+		Agent:              "agy",
+		Model:              "gemini-2.5-pro",
+		Image:              "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		UseFork:            true,
+		SnapshotFidelity:   ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		IdleGraceSeconds:   60,
+		ReconnectBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx := context.Background()
+	res1, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "w1", Prompt: "fix a", WorkDir: dir})
+	if err != nil {
+		t.Fatalf("RunWorker w1: %v", err)
+	}
+	res2, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "w2", Prompt: "fix b", WorkDir: dir})
+	if err != nil {
+		t.Fatalf("RunWorker w2: %v", err)
+	}
+
+	if res1.Summary != "part1-part2" || res1.Tokens != 1234 || !strings.Contains(res1.Patch, "+edited") {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	if res2.Tokens != 1234 {
+		t.Fatalf("unexpected res2: %+v", res2)
+	}
+
+	if mock.createWSCount != 1 {
+		t.Fatalf("createWSCount = %d, want 1", mock.createWSCount)
+	}
+	for _, ws := range mock.workspaces {
+		if len(ws.GetSpec().GetSetup().GetFiles()) != 2 {
+			t.Fatalf("expected 2 inline files (excluding .git and verify), got %d", len(ws.GetSpec().GetSetup().GetFiles()))
+		}
+		if len(ws.GetSpec().GetSetup().GetCommands()) != 1 || !strings.Contains(ws.GetSpec().GetSetup().GetCommands()[0], "git init") {
+			t.Fatalf("expected git init command, got %v", ws.GetSpec().GetSetup().GetCommands())
+		}
+	}
+
+	// Fork mode: 1 base CreateSession + 2 ForkSessions.
+	if len(mock.createReqs) != 1 {
+		t.Fatalf("createReqs = %d, want 1 base session", len(mock.createReqs))
+	}
+	if !mock.createReqs[0].GetDebug() {
+		t.Fatal("expected base session Debug=true")
+	}
+	if mock.createReqs[0].GetGateway().GetName() != "gemini-gw" {
+		t.Fatalf("gateway = %q, want gemini-gw", mock.createReqs[0].GetGateway().GetName())
+	}
+	if mock.createReqs[0].GetSnapshotFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		t.Fatalf("fidelity = %v, want MEMORY", mock.createReqs[0].GetSnapshotFidelity())
+	}
+	if len(mock.forkReqs) != 2 {
+		t.Fatalf("forkReqs = %d, want 2", len(mock.forkReqs))
+	}
+
+	// A second backend instance should reuse the server-side Workspace without recreating it.
+	b2, err := New(Config{
+		AXClient:           axClient,
+		AgentClient:        agentClient,
+		Image:              "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		UseFork:            false,
+		ReconnectBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New b2: %v", err)
+	}
+	if _, err := b2.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "w3", Prompt: "fix c", WorkDir: dir}); err != nil {
+		t.Fatalf("RunWorker w3: %v", err)
+	}
+	if mock.createWSCount != 1 {
+		t.Fatalf("expected server-side workspace cache hit, createWSCount = %d", mock.createWSCount)
+	}
+	// Non-fork mode created 1 additional CreateSession (total 2), 0 additional forks (total 2).
+	if len(mock.createReqs) != 2 || len(mock.forkReqs) != 2 {
+		t.Fatalf("createReqs=%d forkReqs=%d, want 2 and 2", len(mock.createReqs), len(mock.forkReqs))
+	}
+
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// 2 worker sessions + 1 base session deleted.
+	if len(mock.deletedSessions) != 3 {
+		t.Fatalf("deletedSessions = %d, want 3", len(mock.deletedSessions))
+	}
+}
+
+func TestStreamReconnectAndRetryPatchSync(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	dir := makeStarterDir(t)
+
+	b, err := New(Config{
+		AXClient:           axClient,
+		AgentClient:        agentClient,
+		Image:              "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		UseFork:            false,
+		ReconnectBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Pre-create workspace and inject a stream drop on first StreamEvents call for the next session.
+	ctx := context.Background()
+	wsName, err := b.ensureWorkspace(ctx, dir)
+	if err != nil {
+		t.Fatalf("ensureWorkspace: %v", err)
+	}
+	ws, err := b.ensureWorkerSession(ctx, "w1", wsName)
+	if err != nil {
+		t.Fatalf("ensureWorkerSession: %v", err)
+	}
+	mock.mu.Lock()
+	mock.streamDrops[ws.id] = []error{
+		status.Error(codes.Unavailable, "transient router reset"),
+		io.EOF,
+	}
+	mock.mu.Unlock()
+
+	res, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "w1", Prompt: "attempt 0", WorkDir: dir, Attempt: 0})
+	if err != nil {
+		t.Fatalf("attempt 0: %v", err)
+	}
+	if res.Summary != "part1-part2" || res.Tokens != 1234 {
+		t.Fatalf("unexpected attempt 0 result: %+v", res)
+	}
+	// Should have called StreamEvents with advancing since_seq (0 -> 2 -> 4 or similar).
+	if len(mock.streamSinceSeqs) < 2 || mock.streamSinceSeqs[1] != 2 {
+		t.Fatalf("expected reconnect with since_seq=2, got %v", mock.streamSinceSeqs)
+	}
+	if mock.sendReqs[0].GetPermissionMode() != v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS {
+		t.Fatalf("permission mode = %v, want BYPASS", mock.sendReqs[0].GetPermissionMode())
+	}
+	if mock.sendReqs[0].GetIdempotencyKey() == "" {
+		t.Fatal("expected non-empty idempotency key")
+	}
+
+	// Retry attempt 1 with an updated BasePatch.
+	basePatch := "diff --git a/other.go b/other.go\n+merged\n"
+	mock.mu.Lock()
+	mock.diffBySession[ws.id] = "diff --git a/main.go b/main.go\n+retry-fix\n"
+	mock.mu.Unlock()
+
+	resRetry, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID:  "w1",
+		Prompt:    "attempt 1",
+		WorkDir:   dir,
+		Attempt:   1,
+		BasePatch: basePatch,
+	})
+	if err != nil {
+		t.Fatalf("attempt 1: %v", err)
+	}
+	if !strings.Contains(resRetry.Patch, "+retry-fix") {
+		t.Fatalf("unexpected retry patch: %q", resRetry.Patch)
+	}
+	// Session must be reused across retries.
+	if len(mock.createReqs) != 1 {
+		t.Fatalf("expected session reuse, createReqs = %d", len(mock.createReqs))
+	}
+	// Expect 3 ExecSession calls: diff(a0), sync(a1), diff(a1).
+	if len(mock.execCalls) != 3 {
+		t.Fatalf("execCalls = %d, want 3", len(mock.execCalls))
+	}
+	if mock.execCalls[1].stdin != basePatch || !strings.Contains(strings.Join(mock.execCalls[1].command, " "), "git apply") {
+		t.Fatalf("expected sync patch exec call, got %+v", mock.execCalls[1])
+	}
+}

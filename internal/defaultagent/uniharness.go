@@ -17,6 +17,7 @@
 package defaultagent
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/apivalidation"
+	"github.com/google/ax/internal/guest"
 	"github.com/google/ax/internal/lock"
 	"github.com/google/ax/internal/metadata"
 	"github.com/google/ax/internal/model"
@@ -125,6 +127,10 @@ type TaskSnapshotter interface {
 // ActorDialer opens an AgentServiceClient routed to a session's Task actor.
 type ActorDialer func(ctx context.Context, atespace, taskName string) (client v1alpha1.AgentServiceClient, closeFn func(), err error)
 
+// ActorExecer runs a command inside a debug-enabled session's Task actor via
+// the guest daemon.
+type ActorExecer func(ctx context.Context, atespace, taskName string, opts guest.ExecOptions) (int, error)
+
 // UniharnessOptions configures a UniharnessServer.
 type UniharnessOptions struct {
 	// Locker serializes session transitions across ax-server replicas.
@@ -153,6 +159,14 @@ type UniharnessOptions struct {
 	// AllowBypass passes -allow-bypass when launching uniharness inside session
 	// Tasks so sessions can use PERMISSION_MODE_BYPASS.
 	AllowBypass bool
+	// AllowExec enables ExecSession on sessions created with debug: true.
+	AllowExec bool
+	// ExecActor overrides how UniharnessServer executes commands inside a
+	// session's Task actor (used in unit tests).
+	ExecActor ActorExecer
+	// DefaultSnapshotFidelity sets the snapshot fidelity for session Tasks when
+	// CreateSessionRequest.snapshot_fidelity is unspecified.
+	DefaultSnapshotFidelity ateapipb.SnapshotFidelity
 	// DefaultBudgetTokens sets an optional default token budget ceiling for the
 	// default atespace (0 means unlimited).
 	DefaultBudgetTokens int64
@@ -166,16 +180,19 @@ type UniharnessOptions struct {
 type UniharnessServer struct {
 	v1alpha1.UnimplementedAgentServiceServer
 
-	store            store.Store
-	locker           lock.Locker
-	tasks            TaskLifecycle
-	image            string
-	dial             ActorDialer
-	closeDialer      func()
-	startupTimeout   time.Duration
-	pollInterval     time.Duration
-	idleSuspendGrace time.Duration
-	allowBypass      bool
+	store                   store.Store
+	locker                  lock.Locker
+	tasks                   TaskLifecycle
+	image                   string
+	dial                    ActorDialer
+	closeDialer             func()
+	execActor               ActorExecer
+	startupTimeout          time.Duration
+	pollInterval            time.Duration
+	idleSuspendGrace        time.Duration
+	allowBypass             bool
+	allowExec               bool
+	defaultSnapshotFidelity ateapipb.SnapshotFidelity
 
 	mu          sync.Mutex
 	closed      bool
@@ -206,6 +223,10 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 	if dial == nil {
 		dial, closeDialer = NewPooledRouterDialer(opts.RouterURL, opts.RouterTLS)
 	}
+	execActor := opts.ExecActor
+	if execActor == nil {
+		execActor = newRouterExecer(opts.RouterURL, opts.RouterTLS)
+	}
 	startupTimeout := opts.StartupTimeout
 	if startupTimeout <= 0 {
 		startupTimeout = defaultStartupTimeout
@@ -215,22 +236,25 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 		pollInterval = defaultEventPollInterval
 	}
 	srv := &UniharnessServer{
-		store:            s,
-		locker:           opts.Locker,
-		tasks:            tasks,
-		image:            opts.Image,
-		dial:             dial,
-		closeDialer:      closeDialer,
-		startupTimeout:   startupTimeout,
-		pollInterval:     pollInterval,
-		idleSuspendGrace: opts.IdleSuspendGrace,
-		allowBypass:      opts.AllowBypass,
-		watchers:         make(map[string]*watcher),
-		idleTimers:       make(map[string]*time.Timer),
-		subscribers:      make(map[string]map[chan struct{}]struct{}),
-		budgetLimit:      make(map[string]int64),
-		budgetReserved:   make(map[string]int64),
-		budgetUsed:       make(map[string]int64),
+		store:                   s,
+		locker:                  opts.Locker,
+		tasks:                   tasks,
+		image:                   opts.Image,
+		dial:                    dial,
+		closeDialer:             closeDialer,
+		execActor:               execActor,
+		startupTimeout:          startupTimeout,
+		pollInterval:            pollInterval,
+		idleSuspendGrace:        opts.IdleSuspendGrace,
+		allowBypass:             opts.AllowBypass,
+		allowExec:               opts.AllowExec,
+		defaultSnapshotFidelity: opts.DefaultSnapshotFidelity,
+		watchers:                make(map[string]*watcher),
+		idleTimers:              make(map[string]*time.Timer),
+		subscribers:             make(map[string]map[chan struct{}]struct{}),
+		budgetLimit:             make(map[string]int64),
+		budgetReserved:          make(map[string]int64),
+		budgetUsed:              make(map[string]int64),
 	}
 	if opts.DefaultBudgetTokens > 0 {
 		srv.SetBudget(v1alpha1.DefaultAtespace, opts.DefaultBudgetTokens)
@@ -414,6 +438,10 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		gwRef = &v1alpha1.GatewayRef{Name: profile.gatewayName}
 	}
 	envVars := mergeSessionEnv(profile.envVar, req.GetEnv())
+	fidelity := req.GetSnapshotFidelity()
+	if fidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+		fidelity = s.defaultSnapshotFidelity
+	}
 	task := &v1alpha1.Task{
 		ApiVersion: v1alpha1.APIVersion,
 		Kind:       v1alpha1.KindTask,
@@ -426,7 +454,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 			Profile: &v1alpha1.Profile{
 				Image:            s.image,
 				Resources:        req.SessionResources(),
-				SnapshotFidelity: req.GetSnapshotFidelity(),
+				SnapshotFidelity: fidelity,
 			},
 			Commands:  cmd,
 			Gateway:   gwRef,
@@ -434,6 +462,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 			SourceTag: req.GetSourceTag(),
 			Env:       envVars,
 			SessionId: id,
+			Debug:     req.GetDebug(),
 		},
 	}
 	if _, err := s.tasks.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: task}); err != nil {
@@ -852,7 +881,111 @@ func (s *UniharnessServer) ForkSession(ctx context.Context, req *v1alpha1.ForkSe
 		ParentSessionId:    sourceID,
 		IdleSuspendSeconds: srcState.IdleSuspendSeconds,
 		SnapshotFidelity:   srcTask.GetSpec().GetProfile().GetSnapshotFidelity(),
+		Debug:              srcTask.GetSpec().GetDebug(),
 	})
+}
+
+func newRouterExecer(routerURL string, routerTLS *tls.Config) ActorExecer {
+	useTLS := strings.HasPrefix(routerURL, "https://")
+	return func(ctx context.Context, atespace, taskName string, opts guest.ExecOptions) (int, error) {
+		if routerURL == "" {
+			return 1, status.Error(codes.FailedPrecondition, "router URL is not configured")
+		}
+		var tlsCfg *tls.Config
+		if useTLS {
+			if routerTLS != nil {
+				tlsCfg = routerTLS.Clone()
+			} else {
+				tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+		}
+		gc, err := guest.DialTLS(routerURL, atespace+"/"+taskName, tlsCfg)
+		if err != nil {
+			return 1, status.Errorf(codes.Unavailable, "dialing guest daemon for %s/%s: %v", atespace, taskName, err)
+		}
+		defer gc.Close()
+		return gc.Exec(ctx, opts)
+	}
+}
+
+// ExecSession implements v1alpha1.AgentServiceServer. It runs a command inside
+// a debug-enabled session's sandbox via the guest daemon without invoking the
+// agent LLM, resuming the backing Task on demand if it was suspended.
+func (s *UniharnessServer) ExecSession(ctx context.Context, req *v1alpha1.ExecSessionRequest) (*v1alpha1.ExecSessionResponse, error) {
+	if !s.allowExec {
+		return nil, status.Error(codes.FailedPrecondition, "session exec is disabled on this server")
+	}
+	id := req.GetSessionId()
+	if id == "" {
+		return nil, status.Error(codes.InvalidArgument, "session_id: required")
+	}
+	if len(req.GetCommand()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "command: required")
+	}
+	atespace := atespaceOrDefault(req.GetAtespace())
+	rec, err := s.store.GetSession(ctx, atespace, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "session %q not found in atespace %q", id, atespace)
+		}
+		return nil, status.Errorf(codes.Internal, "getting session: %v", err)
+	}
+	taskName := SessionTaskName(id)
+	storedTask, err := s.store.GetTask(ctx, atespace, taskName)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "task for session %q not found", id)
+		}
+		return nil, status.Errorf(codes.Internal, "getting session task: %v", err)
+	}
+	if !storedTask.GetSpec().GetDebug() {
+		return nil, status.Errorf(codes.FailedPrecondition, "session %q was not created with debug enabled", id)
+	}
+
+	s.cancelIdleTimer(atespace, id)
+	liveTask, err := s.tasks.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: taskName})
+	if err != nil {
+		return nil, err
+	}
+	resumed := false
+	if liveTask.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		if _, err := s.tasks.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: atespace, Name: taskName}); err != nil {
+			return nil, fmt.Errorf("resuming task for session %s: %w", id, err)
+		}
+		resumed = true
+	}
+	defer func() {
+		if resumed || rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_IDLE {
+			if st, lErr := s.loadState(context.WithoutCancel(ctx), rec); lErr == nil {
+				s.scheduleIdleSuspend(atespace, id, rec.Version, st)
+			}
+		}
+	}()
+
+	cwd := req.GetCwd()
+	if cwd == "" {
+		cwd = v1alpha1.DefaultWorkspacePath
+	}
+	var stdout, stderr bytes.Buffer
+	opts := guest.ExecOptions{
+		Command: req.GetCommand(),
+		Cwd:     cwd,
+		Env:     req.GetEnv(),
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	}
+	if len(req.GetStdin()) > 0 {
+		opts.Stdin = bytes.NewReader(req.GetStdin())
+	}
+	code, err := s.execActor(ctx, atespace, taskName, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &v1alpha1.ExecSessionResponse{
+		ExitCode: int32(code),
+		Stdout:   stdout.Bytes(),
+		Stderr:   stderr.Bytes(),
+	}, nil
 }
 
 func (s *UniharnessServer) idleSuspendGraceFor(state harnessState) time.Duration {

@@ -33,11 +33,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/gate"
 	"github.com/google/ax/internal/swarm/mcp"
 	"github.com/google/ax/internal/swarm/orchestrator"
+	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func main() {
@@ -170,15 +174,37 @@ func runSwarm(ctx context.Context, args []string) error {
 	taskDir := fs.String("task-dir", defaultEnv("WORKDIR", "."), "target repository or Tier 2 task directory")
 	promptPath := fs.String("prompt", os.Getenv("PROMPT"), "path to PROMPT.md (defaults to <task-dir>/PROMPT.md)")
 	strategy := fs.String("strategy", string(orchestrator.StrategyAuto), "strategy: auto, collab, speculative")
+	mode := fs.String("mode", "", "execution mode: auto, collab, speculative, single (overrides --strategy)")
 	workers := fs.Int("workers", 3, "number of parallel workers")
 	maxRetries := fs.Int("max-retries", 1, "max retries per worker on gate rejection")
-	workerCmd := fs.String("worker-cmd", os.Getenv("AX_SWARM_WORKER_CMD"), "shell command to execute each worker")
+	backendKind := fs.String("backend", "subprocess", "worker backend: subprocess or ax")
+	workerCmd := fs.String("worker-cmd", os.Getenv("AX_SWARM_WORKER_CMD"), "shell command to execute each worker (subprocess backend)")
+	axServer := fs.String("ax-server", defaultEnv("AX_SERVER", "127.0.0.1:8080"), "ax-server gRPC address (ax backend)")
+	atespace := fs.String("atespace", v1alpha1.DefaultAtespace, "AX atespace (ax backend)")
+	gateway := fs.String("gateway", "gemini-gw", "AX egress gateway name (ax backend)")
+	agentName := fs.String("agent", "agy", "agent harness name: agy, claude, or codex (ax backend)")
+	modelName := fs.String("model", "", "optional model override (ax backend)")
+	image := fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image for creating cached workspaces (ax backend)")
+	workspaceName := fs.String("workspace", "", "optional pre-created AX Workspace name (ax backend)")
+	useFork := fs.Bool("fork", true, "spawn workers via ForkSession from a shared base session (ax backend)")
+	fidelity := fs.String("fidelity", "memory", "snapshot fidelity: memory, rootfs, or volumes (ax backend)")
+	idleGrace := fs.Int("idle-grace", 60, "session idle-suspend grace period in seconds (ax backend)")
 	verifyCmd := fs.String("verify", "", "verify command (executed via bash -c; defaults to 'go test ./...' if go.mod exists)")
 	fastCheck := fs.String("fast-check", "", "optional fast pre-check command (executed via bash -c)")
 	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	effectiveMode := strings.ToLower(strings.TrimSpace(*mode))
+	if effectiveMode == "" {
+		effectiveMode = strings.ToLower(strings.TrimSpace(*strategy))
+	}
+	switch effectiveMode {
+	case "auto", "collab", "speculative", "single":
+	default:
+		return fmt.Errorf("unsupported mode %q (want auto, collab, speculative, or single)", effectiveMode)
 	}
 
 	absDir, err := filepath.Abs(*taskDir)
@@ -192,6 +218,87 @@ func runSwarm(ctx context.Context, args []string) error {
 	promptBytes, err := os.ReadFile(pp)
 	if err != nil {
 		return fmt.Errorf("read prompt %s: %w", pp, err)
+	}
+
+	var backend orchestrator.WorkerBackend
+	switch strings.ToLower(strings.TrimSpace(*backendKind)) {
+	case "subprocess":
+		backend = &orchestrator.SubprocessBackend{Command: *workerCmd}
+	case "ax":
+		parsedFidelity, ferr := axbackend.ParseSnapshotFidelity(*fidelity)
+		if ferr != nil {
+			return ferr
+		}
+		target := strings.TrimPrefix(*axServer, "http://")
+		conn, derr := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if derr != nil {
+			return fmt.Errorf("dial ax-server %s: %w", *axServer, derr)
+		}
+		defer conn.Close()
+		var extraEnv map[string]string
+		if *modelName != "" && *agentName == "agy" {
+			extraEnv = map[string]string{"AGY_MODEL": *modelName}
+		}
+		axb, berr := axbackend.New(axbackend.Config{
+			AXClient:         v1alpha1.NewAXClient(conn),
+			AgentClient:      v1alpha1.NewAgentServiceClient(conn),
+			Atespace:         *atespace,
+			Gateway:          *gateway,
+			Agent:            *agentName,
+			Model:            *modelName,
+			Image:            *image,
+			WorkspaceName:    *workspaceName,
+			UseFork:          *useFork && effectiveMode != "single",
+			SnapshotFidelity: parsedFidelity,
+			IdleGraceSeconds: int32(*idleGrace),
+			Env:              extraEnv,
+		})
+		if berr != nil {
+			return berr
+		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = axb.Close(cleanCtx)
+		}()
+		backend = axb
+	default:
+		return fmt.Errorf("unsupported backend %q (want subprocess or ax)", *backendKind)
+	}
+
+	if effectiveMode == "single" {
+		runCtx := ctx
+		if *timeout > 0 {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeout(ctx, *timeout)
+			defer cancel()
+		}
+		wres, werr := backend.RunWorker(runCtx, orchestrator.WorkerTask{
+			WorkerID: "single-1",
+			Prompt:   string(promptBytes),
+			WorkDir:  absDir,
+		})
+		merged := 0
+		errMsg := wres.Error
+		if werr != nil {
+			if errMsg == "" {
+				errMsg = werr.Error()
+			}
+		} else if strings.TrimSpace(wres.Patch) != "" {
+			if aerr := applyPatch(runCtx, absDir, wres.Patch); aerr != nil {
+				errMsg = aerr.Error()
+				werr = aerr
+			} else {
+				merged = 1
+			}
+		} else {
+			merged = 1
+		}
+		emitRunJSON(wres.Tokens, errMsg, "single", merged)
+		if werr != nil {
+			return fmt.Errorf("single worker failed: %w", werr)
+		}
+		return nil
 	}
 
 	vCmd := *verifyCmd
@@ -212,7 +319,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	orch, err := orchestrator.New(orchestrator.Config{
 		RepoDir:       absDir,
 		Prompt:        string(promptBytes),
-		Strategy:      orchestrator.Strategy(*strategy),
+		Strategy:      orchestrator.Strategy(effectiveMode),
 		Workers:       *workers,
 		MaxRetries:    *maxRetries,
 		FastCheck:     shellArgv(*fastCheck),
@@ -220,29 +327,43 @@ func runSwarm(ctx context.Context, args []string) error {
 		VerifyTimeout: 2 * time.Minute,
 		MaxTokens:     *maxTokens,
 		MaxWallClock:  *timeout,
-		Backend:       &orchestrator.SubprocessBackend{Command: *workerCmd},
+		Backend:       backend,
 	})
 	if err != nil {
 		return err
 	}
 
 	res := orch.Run(ctx)
+	emitRunJSON(res.TokensUsed, res.Error, string(res.Strategy), res.Merged)
+	if !res.Success {
+		return fmt.Errorf("swarm did not succeed: %s", res.Error)
+	}
+	return nil
+}
+
+func emitRunJSON(tokens int64, errMsg, strategy string, merged int) {
 	// Emit Tier 2 runner's expected final JSON line: {"tokens": N, "error": "..."}.
 	resp := struct {
-		Tokens   int64                 `json:"tokens"`
-		Error    string                `json:"error,omitempty"`
-		Strategy orchestrator.Strategy `json:"strategy"`
-		Merged   int                   `json:"merged"`
+		Tokens   int64  `json:"tokens"`
+		Error    string `json:"error,omitempty"`
+		Strategy string `json:"strategy"`
+		Merged   int    `json:"merged"`
 	}{
-		Tokens:   res.TokensUsed,
-		Error:    res.Error,
-		Strategy: res.Strategy,
-		Merged:   res.Merged,
+		Tokens:   tokens,
+		Error:    errMsg,
+		Strategy: strategy,
+		Merged:   merged,
 	}
 	raw, _ := json.Marshal(resp)
 	fmt.Println(string(raw))
-	if !res.Success {
-		return fmt.Errorf("swarm did not succeed: %s", res.Error)
+}
+
+func applyPatch(ctx context.Context, dir, patch string) error {
+	cmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(patch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git apply: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

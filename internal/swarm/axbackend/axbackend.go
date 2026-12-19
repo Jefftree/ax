@@ -1,0 +1,576 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package axbackend implements orchestrator.WorkerBackend against a live AX
+// control plane (AXClient + AgentServiceClient), using content-addressed
+// Workspace caching, optional ForkSession copy-on-write spawning, streaming
+// reconnects via since_seq, and zero-token diff/patch sync via ExecSession.
+package axbackend
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/ax/internal/swarm/orchestrator"
+	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/google/uuid"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	defaultReconnectBaseDelay = 200 * time.Millisecond
+	maxReconnectDelay         = 5 * time.Second
+
+	gitInitScript = `git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty`
+
+	gitDiffScript = `TMPIDX=$(mktemp) && (cp .git/index "$TMPIDX" 2>/dev/null || rm -f "$TMPIDX") && GIT_INDEX_FILE="$TMPIDX" git add -A -- . ':!.ax' ':!.uniharness' && GIT_INDEX_FILE="$TMPIDX" git diff --cached HEAD -- . ':!.ax' ':!.uniharness'; RC=$?; rm -f "$TMPIDX"; exit $RC`
+
+	gitResetScript = `git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness`
+
+	gitSyncPatchScript = `set -e; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness && git apply --whitespace=nowarn - && git add -A -- . ':!.ax' ':!.uniharness' && git commit -q -m sync-base --allow-empty`
+)
+
+// Config configures an AXBackend.
+type Config struct {
+	AXClient           v1alpha1.AXClient
+	AgentClient        v1alpha1.AgentServiceClient
+	Atespace           string
+	Gateway            string
+	Agent              string
+	Model              string
+	Image              string
+	WorkspaceName      string
+	UseFork            bool
+	SnapshotFidelity   ateapipb.SnapshotFidelity
+	IdleGraceSeconds   int32
+	Env                map[string]string
+	ReconnectBaseDelay time.Duration
+}
+
+type workerSession struct {
+	id      string
+	lastSeq int64
+}
+
+// AXBackend executes swarm workers as remote AX AgentService sessions.
+type AXBackend struct {
+	cfg   Config
+	runID string
+
+	mu           sync.Mutex
+	wsCache      map[string]string         // content hash -> workspace name
+	baseSessions map[string]string         // workspace name -> warm base session ID
+	sessions     map[string]*workerSession // workerID -> active session state
+}
+
+// New constructs an AXBackend with defaults applied.
+func New(cfg Config) (*AXBackend, error) {
+	if cfg.AXClient == nil {
+		return nil, errors.New("axbackend: AXClient is required")
+	}
+	if cfg.AgentClient == nil {
+		return nil, errors.New("axbackend: AgentClient is required")
+	}
+	if cfg.Atespace == "" {
+		cfg.Atespace = v1alpha1.DefaultAtespace
+	}
+	if cfg.Agent == "" {
+		cfg.Agent = "agy"
+	}
+	if cfg.SnapshotFidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+		cfg.SnapshotFidelity = ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	}
+	if cfg.ReconnectBaseDelay <= 0 {
+		cfg.ReconnectBaseDelay = defaultReconnectBaseDelay
+	}
+	return &AXBackend{
+		cfg:          cfg,
+		runID:        uuid.NewString()[:8],
+		wsCache:      make(map[string]string),
+		baseSessions: make(map[string]string),
+		sessions:     make(map[string]*workerSession),
+	}, nil
+}
+
+// ParseSnapshotFidelity parses "memory", "rootfs", or "volumes".
+func ParseSnapshotFidelity(v string) (ateapipb.SnapshotFidelity, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "memory":
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, nil
+	case "rootfs":
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS, nil
+	case "volumes":
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES, nil
+	default:
+		return ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED, fmt.Errorf("invalid snapshot fidelity %q (want memory, rootfs, or volumes)", v)
+	}
+}
+
+// RunWorker executes one worker turn on a remote AX session, syncing any
+// updated base patch on retry and extracting the resulting git diff via
+// ExecSession without spending LLM tokens.
+func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+	if task.WorkerID == "" {
+		return orchestrator.WorkerResult{}, errors.New("axbackend: worker ID is required")
+	}
+	wsName, err := b.ensureWorkspace(ctx, task.WorkDir)
+	if err != nil {
+		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring workspace for %s: %w", task.WorkerID, err)
+	}
+
+	ws, err := b.ensureWorkerSession(ctx, task.WorkerID, wsName)
+	if err != nil {
+		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
+	}
+
+	if task.Attempt > 0 || task.BasePatch != "" {
+		if err := b.syncBasePatch(ctx, ws.id, task.BasePatch); err != nil {
+			return orchestrator.WorkerResult{}, fmt.Errorf("syncing base patch for %s: %w", task.WorkerID, err)
+		}
+	}
+
+	idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
+	sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		Atespace:       b.cfg.Atespace,
+		SessionId:      ws.id,
+		PermissionMode: v1alpha1.PermissionMode_PERMISSION_MODE_BYPASS,
+		IdempotencyKey: idemKey,
+		Event: &v1alpha1.SendEventsRequest_Input{
+			Input: &v1alpha1.InputEvent{Text: task.Prompt},
+		},
+	})
+	if err != nil {
+		return orchestrator.WorkerResult{}, fmt.Errorf("sending prompt to %s: %w", task.WorkerID, err)
+	}
+
+	sinceSeq := max(ws.lastSeq, sent.GetLastSeq())
+	summary, tokens, nextSeq, turnErr := b.streamTurn(ctx, ws.id, sinceSeq)
+	b.mu.Lock()
+	ws.lastSeq = nextSeq
+	b.mu.Unlock()
+	if turnErr != nil {
+		return orchestrator.WorkerResult{
+			Summary: summary,
+			Tokens:  tokens,
+			Error:   turnErr.Error(),
+		}, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
+	}
+
+	patch, err := b.captureDiff(ctx, ws.id)
+	if err != nil {
+		return orchestrator.WorkerResult{
+			Summary: summary,
+			Tokens:  tokens,
+			Error:   err.Error(),
+		}, fmt.Errorf("capturing diff for %s: %w", task.WorkerID, err)
+	}
+
+	return orchestrator.WorkerResult{
+		Summary: summary,
+		Tokens:  tokens,
+		Patch:   patch,
+	}, nil
+}
+
+// Close deletes all worker and cached base sessions created by this backend.
+// Cached Workspaces are intentionally preserved for reuse across runs/reps.
+func (b *AXBackend) Close(ctx context.Context) error {
+	b.mu.Lock()
+	ids := make([]string, 0, len(b.sessions)+len(b.baseSessions))
+	for _, ws := range b.sessions {
+		ids = append(ids, ws.id)
+	}
+	for _, id := range b.baseSessions {
+		ids = append(ids, id)
+	}
+	b.sessions = make(map[string]*workerSession)
+	b.baseSessions = make(map[string]string)
+	b.mu.Unlock()
+
+	var errs []error
+	for _, id := range ids {
+		if _, err := b.cfg.AgentClient.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{
+			Atespace:  b.cfg.Atespace,
+			SessionId: id,
+		}); err != nil && status.Code(err) != codes.NotFound {
+			errs = append(errs, fmt.Errorf("deleting session %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (b *AXBackend) ensureWorkspace(ctx context.Context, workDir string) (string, error) {
+	if b.cfg.WorkspaceName != "" {
+		return b.cfg.WorkspaceName, nil
+	}
+	if workDir == "" {
+		return "", errors.New("workDir is required when WorkspaceName is not set")
+	}
+
+	hash, files, err := hashAndCollectFiles(workDir)
+	if err != nil {
+		return "", err
+	}
+
+	b.mu.Lock()
+	if cached, ok := b.wsCache[hash]; ok {
+		b.mu.Unlock()
+		return cached, nil
+	}
+	b.mu.Unlock()
+
+	wsName := "swarm-ws-" + hash[:16]
+	existing, err := b.cfg.AXClient.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{
+		Atespace: b.cfg.Atespace,
+		Name:     wsName,
+	})
+	if err == nil && existing.GetStatus().GetPhase() != v1alpha1.WorkspacePhaseFailed {
+		b.cacheWorkspace(hash, wsName)
+		return wsName, nil
+	}
+	if err != nil && status.Code(err) != codes.NotFound {
+		return "", fmt.Errorf("getting workspace %s: %w", wsName, err)
+	}
+
+	if b.cfg.Image == "" {
+		return "", fmt.Errorf("image is required to create workspace %s (set --image or AX_UNIHARNESS_IMAGE, or pass --workspace)", wsName)
+	}
+
+	ws := &v1alpha1.Workspace{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindWorkspace,
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:     wsName,
+			Atespace: b.cfg.Atespace,
+			Labels:   map[string]string{"ax-swarm/content-sha256": hash[:16]},
+		},
+		Spec: &v1alpha1.WorkspaceSpec{
+			Profile: &v1alpha1.Profile{
+				Image:            b.cfg.Image,
+				SnapshotFidelity: b.cfg.SnapshotFidelity,
+			},
+			Setup: &v1alpha1.WorkspaceSetup{
+				Files:    files,
+				Commands: []string{gitInitScript},
+			},
+		},
+	}
+	if _, err := b.cfg.AXClient.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: ws}); err != nil && status.Code(err) != codes.AlreadyExists {
+		return "", fmt.Errorf("creating workspace %s: %w", wsName, err)
+	}
+	b.cacheWorkspace(hash, wsName)
+	return wsName, nil
+}
+
+func (b *AXBackend) cacheWorkspace(hash, wsName string) {
+	b.mu.Lock()
+	b.wsCache[hash] = wsName
+	b.mu.Unlock()
+}
+
+func (b *AXBackend) ensureBaseSession(ctx context.Context, wsName string) (string, error) {
+	b.mu.Lock()
+	if id, ok := b.baseSessions[wsName]; ok {
+		b.mu.Unlock()
+		return id, nil
+	}
+	b.mu.Unlock()
+
+	req := b.newCreateSessionRequest(wsName, map[string]string{
+		"ax-swarm/role":      "base",
+		"ax-swarm/run":       b.runID,
+		"ax-swarm/workspace": wsName,
+	})
+	sess, err := b.cfg.AgentClient.CreateSession(ctx, req)
+	if err != nil {
+		return "", fmt.Errorf("creating base session for %s: %w", wsName, err)
+	}
+
+	b.mu.Lock()
+	if existing, ok := b.baseSessions[wsName]; ok {
+		b.mu.Unlock()
+		// Another concurrent worker won the race; clean up our extra base session.
+		_, _ = b.cfg.AgentClient.DeleteSession(context.WithoutCancel(ctx), &v1alpha1.DeleteSessionRequest{
+			Atespace:  b.cfg.Atespace,
+			SessionId: sess.GetId(),
+		})
+		return existing, nil
+	}
+	b.baseSessions[wsName] = sess.GetId()
+	b.mu.Unlock()
+	return sess.GetId(), nil
+}
+
+func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName string) (*workerSession, error) {
+	b.mu.Lock()
+	if ws, ok := b.sessions[workerID]; ok {
+		b.mu.Unlock()
+		return ws, nil
+	}
+	b.mu.Unlock()
+
+	labels := map[string]string{
+		"ax-swarm/role":   "worker",
+		"ax-swarm/run":    b.runID,
+		"ax-swarm/worker": workerID,
+	}
+
+	var sess *v1alpha1.Session
+	var err error
+	if b.cfg.UseFork {
+		baseID, berr := b.ensureBaseSession(ctx, wsName)
+		if berr != nil {
+			return nil, berr
+		}
+		sess, err = b.cfg.AgentClient.ForkSession(ctx, &v1alpha1.ForkSessionRequest{
+			Atespace:        b.cfg.Atespace,
+			SourceSessionId: baseID,
+			SessionId:       uuid.NewString(),
+			Labels:          labels,
+		})
+	} else {
+		sess, err = b.cfg.AgentClient.CreateSession(ctx, b.newCreateSessionRequest(wsName, labels))
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	ws := &workerSession{id: sess.GetId(), lastSeq: sess.GetLastSeq()}
+	b.mu.Lock()
+	b.sessions[workerID] = ws
+	b.mu.Unlock()
+	return ws, nil
+}
+
+func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
+	idle := b.cfg.IdleGraceSeconds
+	req := &v1alpha1.CreateSessionRequest{
+		Atespace:           b.cfg.Atespace,
+		Agent:              b.cfg.Agent,
+		SessionId:          uuid.NewString(),
+		Model:              b.cfg.Model,
+		Workspace:          &v1alpha1.WorkspaceRef{Name: wsName},
+		Labels:             labels,
+		IdleSuspendSeconds: &idle,
+		SnapshotFidelity:   b.cfg.SnapshotFidelity,
+		Debug:              true,
+	}
+	if b.cfg.Gateway != "" {
+		req.Gateway = &v1alpha1.GatewayRef{Name: b.cfg.Gateway}
+	}
+	if len(b.cfg.Env) > 0 {
+		keys := make([]string, 0, len(b.cfg.Env))
+		for k := range b.cfg.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			req.Env = append(req.Env, &v1alpha1.EnvVar{Name: k, Value: b.cfg.Env[k]})
+		}
+	}
+	return req
+}
+
+func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq int64) (string, int64, int64, error) {
+	var (
+		out   strings.Builder
+		delay = b.cfg.ReconnectBaseDelay
+	)
+	for {
+		stream, err := b.cfg.AgentClient.StreamEvents(ctx, &v1alpha1.StreamEventsRequest{
+			Atespace:  b.cfg.Atespace,
+			SessionId: sessionID,
+			SinceSeq:  sinceSeq,
+		})
+		if err != nil {
+			if isRetryableStreamErr(ctx, err) {
+				if err := sleepWithContext(ctx, delay); err != nil {
+					return strings.TrimSpace(out.String()), 0, sinceSeq, err
+				}
+				delay = min(delay*2, maxReconnectDelay)
+				continue
+			}
+			return strings.TrimSpace(out.String()), 0, sinceSeq, err
+		}
+
+		for {
+			ev, err := stream.Recv()
+			if err != nil {
+				if isRetryableStreamErr(ctx, err) {
+					break
+				}
+				return strings.TrimSpace(out.String()), 0, sinceSeq, err
+			}
+			if ev.GetSeq() <= sinceSeq {
+				continue
+			}
+			sinceSeq = ev.GetSeq()
+			delay = b.cfg.ReconnectBaseDelay
+
+			if o := ev.GetOutput(); o != nil {
+				out.WriteString(o.GetText())
+			}
+			if st := ev.GetState(); st != nil {
+				switch st.GetState() {
+				case v1alpha1.SessionState_SESSION_STATE_IDLE:
+					tokens := extractTokens(st.GetUsage())
+					if st.GetError() != "" {
+						return strings.TrimSpace(out.String()), tokens, sinceSeq, errors.New(st.GetError())
+					}
+					return strings.TrimSpace(out.String()), tokens, sinceSeq, nil
+				case v1alpha1.SessionState_SESSION_STATE_CLOSED:
+					return strings.TrimSpace(out.String()), extractTokens(st.GetUsage()), sinceSeq, errors.New("session closed while running")
+				}
+			}
+		}
+
+		if err := sleepWithContext(ctx, delay); err != nil {
+			return strings.TrimSpace(out.String()), 0, sinceSeq, err
+		}
+		delay = min(delay*2, maxReconnectDelay)
+	}
+}
+
+func (b *AXBackend) captureDiff(ctx context.Context, sessionID string) (string, error) {
+	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		Atespace:  b.cfg.Atespace,
+		SessionId: sessionID,
+		Command:   []string{"sh", "-c", gitDiffScript},
+		Cwd:       v1alpha1.DefaultWorkspacePath,
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp.GetExitCode() != 0 {
+		return "", fmt.Errorf("git diff exited %d: %s", resp.GetExitCode(), strings.TrimSpace(string(resp.GetStderr())))
+	}
+	return string(resp.GetStdout()), nil
+}
+
+func (b *AXBackend) syncBasePatch(ctx context.Context, sessionID, basePatch string) error {
+	script := gitResetScript
+	var stdin []byte
+	if basePatch != "" {
+		script = gitSyncPatchScript
+		stdin = []byte(basePatch)
+	}
+	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		Atespace:  b.cfg.Atespace,
+		SessionId: sessionID,
+		Command:   []string{"sh", "-c", script},
+		Cwd:       v1alpha1.DefaultWorkspacePath,
+		Stdin:     stdin,
+	})
+	if err != nil {
+		return err
+	}
+	if resp.GetExitCode() != 0 {
+		return fmt.Errorf("sync base patch exited %d: %s", resp.GetExitCode(), strings.TrimSpace(string(resp.GetStderr())))
+	}
+	return nil
+}
+
+func extractTokens(u *v1alpha1.Usage) int64 {
+	if u == nil {
+		return 0
+	}
+	if u.GetTotalTokens() > 0 {
+		return u.GetTotalTokens()
+	}
+	return u.GetInputTokens() + u.GetOutputTokens()
+}
+
+func isRetryableStreamErr(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func hashAndCollectFiles(root string) (string, []*v1alpha1.File, error) {
+	var rels []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", ".ax", ".uniharness", "verify", "vendor":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rels = append(rels, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("walking workspace %s: %w", root, err)
+	}
+	sort.Strings(rels)
+
+	h := sha256.New()
+	files := make([]*v1alpha1.File, 0, len(rels))
+	for _, rel := range rels {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", nil, fmt.Errorf("reading %s: %w", rel, err)
+		}
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00", rel, len(data))
+		_, _ = h.Write(data)
+		files = append(files, &v1alpha1.File{
+			Path:    rel,
+			Content: string(data),
+		})
+	}
+	return hex.EncodeToString(h.Sum(nil)), files, nil
+}
