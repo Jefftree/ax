@@ -93,12 +93,14 @@ type ReleaseRequest struct {
 	Paths  []string `json:"paths,omitempty"`
 }
 
-// BudgetInfo summarizes remaining token and wall-clock budget.
+// BudgetInfo summarizes remaining token, USD cost, and wall-clock budget.
 type BudgetInfo struct {
-	TokensUsed      int64 `json:"tokens_used"`
-	MaxTokens       int64 `json:"max_tokens,omitempty"`
-	BudgetRemaining int64 `json:"budget_remaining,omitempty"`
-	WallClockSec    int64 `json:"wall_clock_s"`
+	TokensUsed       int64   `json:"tokens_used"`
+	MaxTokens        int64   `json:"max_tokens,omitempty"`
+	BudgetRemaining  int64   `json:"budget_remaining,omitempty"`
+	WallClockSec     int64   `json:"wall_clock_s"`
+	EstimatedCostUSD float64 `json:"estimated_cost_usd,omitempty"`
+	MaxCostUSD       float64 `json:"max_cost_usd,omitempty"`
 }
 
 // StatusResponse is returned by GET /v1/status and swarm_status.

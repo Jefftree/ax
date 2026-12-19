@@ -492,3 +492,152 @@ func TestAXSwarmCLILiveProgressAndDualOracleFlag(t *testing.T) {
 func WorkerResultWithTokens(summary string, total, cached int64) orchestrator.WorkerResult {
 	return orchestrator.WorkerResult{Summary: summary, Tokens: total, CachedTokens: cached}
 }
+
+func TestAXSwarmCLIGitRepoOutDiffEscalationAndCostMetrics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Build a local bare file:// git repo with a feature branch.
+	work := t.TempDir()
+	bare := filepath.Join(t.TempDir(), "greeter.git")
+	runGit := func(dir string, args ...string) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("", "init", "--bare", bare)
+	runGit(work, "init", "-b", "main")
+	runGit(work, "config", "user.name", "tester")
+	runGit(work, "config", "user.email", "tester@example.com")
+	for rel, content := range map[string]string{
+		"go.mod":        "module example.com/greeter\n\ngo 1.22\n",
+		"greet.go":      "package greeter\n\nfunc Greet(name string) string { return \"bye \" + name }\n",
+		"greet_test.go": "package greeter\n\nimport \"testing\"\n\nfunc TestGreet(t *testing.T) {\n\tif Greet(\"ax\") != \"hello ax\" { t.Fatal(\"bad\") }\n}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(work, rel), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	runGit(work, "add", "-A")
+	runGit(work, "commit", "-m", "init")
+	runGit(work, "remote", "add", "origin", "file://"+bare)
+	runGit(work, "push", "origin", "main")
+
+	sc := startTestSwarmCLI(t, func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		switch task.WorkerID {
+		case "w-test-spec":
+			src := "package greeter\nimport \"testing\"\nfunc TestSpec_Greet(t *testing.T) { if Greet(\"ax\") != \"hello ax\" { t.Fatal(\"bad\") } }\n"
+			return orchestrator.WorkerResult{Summary: "spec", Tokens: 100_000, PromptTokens: 100_000},
+				os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(src), 0o644)
+		case "w-test-chaos":
+			src := "package greeter\nimport \"testing\"\nfunc TestChaos_Greet(t *testing.T) { if Greet(\"world\") != \"hello world\" { t.Fatal(\"bad\") } }\n"
+			return orchestrator.WorkerResult{Summary: "chaos", Tokens: 100_000, PromptTokens: 100_000},
+				os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(src), 0o644)
+		case "b1", "b2", "synth-r2":
+			// Stay broken so synth-escalate fires!
+			src := "package greeter\nfunc Greet(name string) string { return \"nope \" + name }\n"
+			return orchestrator.WorkerResult{Summary: "still wrong", Tokens: 100_000, PromptTokens: 100_000},
+				os.WriteFile(filepath.Join(task.WorkDir, "greet.go"), []byte(src), 0o644)
+		case "synth-escalate", "single-1":
+			src := "package greeter\nfunc Greet(name string) string { return \"hello \" + name }\n"
+			return orchestrator.WorkerResult{Summary: "fixed Greet", Tokens: 200_000, PromptTokens: 150_000, OutputTokens: 50_000},
+				os.WriteFile(filepath.Join(task.WorkDir, "greet.go"), []byte(src), 0o644)
+		default:
+			return orchestrator.WorkerResult{}, nil
+		}
+	})
+
+	// 1. Run with --repo + --ref + --out-diff (no --dir needed) + escalation cascade + --budget-usd.
+	outDiffPath := filepath.Join(t.TempDir(), "fix.diff")
+	var stdout, stderr bytes.Buffer
+	err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-repo-esc-1",
+		"--repo", "file://" + bare,
+		"--ref", "main",
+		"--prompt", "Fix Greet to return hello + name",
+		"--mode", "tournament",
+		"--workers", "2",
+		"--agent", "fast",
+		"--model", "gemini-3-flash-preview",
+		"--escalation-model", "gemini-pro-latest",
+		"--budget-usd", "5.00",
+		"--wall-budget", "300s",
+		"--with-spec-auditor=false",
+		"--out-diff", outDiffPath,
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("ax swarm run --repo: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	var runOut swarmRunJSON
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &runOut); err != nil {
+		t.Fatalf("unmarshal run JSON %q: %v", stdout.String(), err)
+	}
+	if !runOut.Escalated || !runOut.EscalationImproved || runOut.EstimatedCostUSD <= 0 {
+		t.Fatalf("unexpected escalation/cost run JSON: %+v", runOut)
+	}
+	diffBytes, err := os.ReadFile(outDiffPath)
+	if err != nil || !strings.Contains(string(diffBytes), `+func Greet(name string) string { return "hello " + name }`) {
+		t.Fatalf("unexpected --out-diff file: err=%v content=%q", err, string(diffBytes))
+	}
+	for _, want := range []string{"[ESCAL  ]", "Est. Cost USD:", "Escalated:"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+
+	// 2. Run with --repo and WITHOUT --out-diff: diff should be printed to stderr cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-repo-print-1",
+		"--repo", "file://" + bare,
+		"--prompt", "Fix Greet",
+		"--mode", "single",
+		"--model", "gemini-3-flash-preview",
+		"--with-test-writer=false",
+		"--with-spec-auditor=false",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm run --repo print diff: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "--- Verified Diff ---") || !strings.Contains(stderr.String(), `+func Greet(name string) string { return "hello " + name }`) {
+		t.Fatalf("expected verified diff printed to stderr when --repo has no --out-diff:\n%s", stderr.String())
+	}
+
+	// 3. Verify `ax swarm metrics` shows total USD, avg USD/swarm, and USD/passing-swarm.
+	stdout.Reset()
+	stderr.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "metrics", nil, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm metrics: %v", err)
+	}
+	metricsText := stdout.String()
+	for _, want := range []string{"Cost (USD):", "/swarm", "/passing-swarm", "TOTAL_USD", "AVG_USD", "Escalations:"} {
+		if !strings.Contains(metricsText, want) {
+			t.Fatalf("metrics human output missing %q:\n%s", want, metricsText)
+		}
+	}
+
+	stdout.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "metrics", []string{"--json"}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm metrics --json: %v", err)
+	}
+	var fleet swarmFleetMetricsJSON
+	if err := json.Unmarshal(stdout.Bytes(), &fleet); err != nil {
+		t.Fatalf("unmarshal fleet metrics: %v", err)
+	}
+	if fleet.TotalSwarms != 2 || fleet.Succeeded != 2 || fleet.TotalCostUSD <= 0 || fleet.AvgCostUSD <= 0 || fleet.CostPerPassingUSD <= 0 || fleet.Escalated != 1 {
+		t.Fatalf("unexpected fleet cost/escalation metrics: %+v", fleet)
+	}
+
+	// 4. Verify CLI rejects --ref without --repo and negative --budget-usd.
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{"--ref", "main", "--prompt", "x"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for --ref without --repo")
+	}
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{"--budget-usd", "-1", "--prompt", "x"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for negative --budget-usd")
+	}
+}

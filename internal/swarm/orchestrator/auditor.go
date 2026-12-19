@@ -71,7 +71,8 @@ func (o *Orchestrator) runSpecAudit(
 	if ctx.Err() != nil {
 		return
 	}
-	if exceeded, _ := budget.Exceeded(); exceeded {
+	if exceeded, reason := budget.Exceeded(); exceeded {
+		postBoardFinding(ctx, b, "spec auditor (w-review) skipped: "+reason)
 		return
 	}
 	if !pb.hasSpecAuditorBudget(time.Now()) {
@@ -103,10 +104,12 @@ func (o *Orchestrator) runSpecAudit(
 
 	auditCtx, cancelAudit := withPhaseTimeout(ctx, pb.auditorTimeout(time.Now()))
 	auditPrompt := buildSpecAuditPrompt(o.cfg.Prompt, diff, contractTests)
+	auditAgent := o.agentForRole("auditor")
+	auditModel := o.modelForAuditor()
 	wres, werr := o.cfg.Backend.RunWorker(auditCtx, WorkerTask{
 		WorkerID:       "w-review",
 		Role:           "auditor",
-		Agent:          o.agentForRole("auditor"),
+		Agent:          auditAgent,
 		AllowTextOnly:  true,
 		Prompt:         auditPrompt,
 		WorkDir:        wt,
@@ -114,7 +117,7 @@ func (o *Orchestrator) runSpecAudit(
 		BasePatch:      basePatch,
 		BoardURL:       boardURL,
 		Token:          token,
-		Model:          o.modelForAuditor(),
+		Model:          auditModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.workerThinkingLevel(),
@@ -122,7 +125,7 @@ func (o *Orchestrator) runSpecAudit(
 	})
 	cancelAudit()
 	removeWorktree(o.cfg.RepoDir, wt)
-	budget.AddResult(wres)
+	budget.AddWorkerResult("w-review", CostModelHint(auditModel, auditAgent), wres)
 
 	if werr != nil {
 		postBoardFinding(ctx, b, "spec auditor (w-review) skipped: "+werr.Error())
@@ -142,7 +145,8 @@ func (o *Orchestrator) runSpecAudit(
 	if ctx.Err() != nil {
 		return
 	}
-	if exceeded, _ := budget.Exceeded(); exceeded {
+	if exceeded, reason := budget.Exceeded(); exceeded {
+		postBoardFinding(ctx, b, "integrator-audit skipped: "+reason)
 		return
 	}
 
@@ -152,10 +156,12 @@ func (o *Orchestrator) runSpecAudit(
 		return
 	}
 	repairPrompt := buildAuditRepairPrompt(o.cfg.Prompt, audit.Gaps, FormatStarterFiles(iwt), contractFilenames)
+	integAgent := o.agentForRole("integrator")
+	integModel := o.modelForIntegrator(o.cfg.ModelWorker)
 	ires, ierr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 		WorkerID:       "integrator-audit",
 		Role:           "integrator",
-		Agent:          o.agentForRole("integrator"),
+		Agent:          integAgent,
 		Prompt:         repairPrompt,
 		WorkDir:        iwt,
 		BaseSHA:        preAuditSHA,
@@ -163,13 +169,13 @@ func (o *Orchestrator) runSpecAudit(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+		Model:          integModel,
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 		MaxTurns:       o.maxTurnsForRole("integrator"),
 	})
-	budget.AddResult(ires)
+	budget.AddWorkerResult("integrator-audit", CostModelHint(integModel, integAgent), ires)
 
 	patch := ires.Patch
 	salvaged := ierr != nil && ctx.Err() == nil && strings.TrimSpace(patch) != ""

@@ -210,10 +210,11 @@ func (o *Orchestrator) startContractTests(
 				} else {
 					prompt = buildDualTestWriterPrompt(j.Lens, o.cfg.Prompt, starterSection, sharedTypes, committedPath, subtasks, origTestFiles, false)
 				}
+				twAgent := o.agentForRole("test-writer")
 				wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 					WorkerID:       j.WorkerID,
 					Role:           "test-writer",
-					Agent:          o.agentForRole("test-writer"),
+					Agent:          twAgent,
 					Prompt:         prompt,
 					WorkDir:        wt,
 					BaseSHA:        baseSHA,
@@ -228,7 +229,7 @@ func (o *Orchestrator) startContractTests(
 					ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
 					MaxTurns:       j.MaxTurns,
 				})
-				budget.AddResult(wres)
+				budget.AddWorkerResult(j.WorkerID, CostModelHint(o.cfg.ModelWorker, twAgent), wres)
 				if err != nil && strings.TrimSpace(wres.Patch) == "" {
 					errSlots[idx] = fmt.Sprintf("%s skipped: %v", j.WorkerID, err)
 					return
@@ -478,6 +479,7 @@ func (o *Orchestrator) runContractTestBarrier(
 	contractTests []contractTestFile,
 	incomplete []incompleteSubtask,
 	merged *atomic.Int64,
+	res *RunResult,
 ) (bool, string) {
 	var installed []contractTestFile
 	for _, cf := range contractTests {
@@ -588,10 +590,12 @@ func (o *Orchestrator) runContractTestBarrier(
 		starterSection := FormatStarterFiles(wt)
 		prompt := buildContractRepairPrompt(o.cfg.Prompt, round, installedNames, failingTests, vres.Error, vres.Output, repoStatus, starterSection, remainingIncomplete)
 
+		integAgent := o.agentForRole("integrator")
+		integModel := o.modelForIntegrator(o.cfg.ModelWorker)
 		wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       workerID,
 			Role:           "integrator",
-			Agent:          o.agentForRole("integrator"),
+			Agent:          integAgent,
 			Prompt:         prompt,
 			WorkDir:        wt,
 			BaseSHA:        baseSHA,
@@ -599,13 +603,13 @@ func (o *Orchestrator) runContractTestBarrier(
 			BoardURL:       boardURL,
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
-			Model:          o.modelForIntegrator(o.cfg.ModelWorker),
+			Model:          integModel,
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
 			MaxTurns:       o.maxTurnsForRole("integrator"),
 		})
-		budget.AddResult(wres)
+		budget.AddWorkerResult(workerID, CostModelHint(integModel, integAgent), wres)
 
 		var patch string
 		if werr == nil {
@@ -682,6 +686,34 @@ func (o *Orchestrator) runContractTestBarrier(
 	if g.BaseSHA() != bestSHA {
 		_ = g.ResetBase(context.WithoutCancel(ctx), bestSHA)
 	}
+
+	// Failure-Aware Escalation Cascade in collab mode: if integrator-r2 finished
+	// with failing contract tests and budget allows, run ONE focused synth-escalate pass.
+	if o.hasEscalation() && ctx.Err() == nil {
+		if exceeded, reason := budget.Exceeded(); exceeded {
+			postBoardFinding(ctx, b, "collab synth-escalate skipped: "+reason)
+		} else if !o.hasEscalationWallBudget(pb) {
+			postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate skipped: remaining wall budget below %s", minEscalationRemaining))
+		} else {
+			if res != nil {
+				res.Escalated = true
+			}
+			improved, allPass := o.runCollabEscalation(
+				ctx, b, g, budget, boardURL, liveBoardURL, token,
+				bestSHA, bestMatrix, installedNames, vres.Error, remainingIncomplete, merged,
+			)
+			if res != nil && improved {
+				res.EscalationImproved = true
+			}
+			if allPass {
+				postBoardFinding(ctx, b, "contract tests passed under -race after synth-escalate")
+				o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
+				cleanup()
+				return true, ""
+			}
+		}
+	}
+
 	cleanup()
 	postBoardFinding(ctx, b, fmt.Sprintf("contract tests did not converge after %d repair rounds; verifying clean repo", maxContractRepairRounds))
 	if len(o.cfg.VerifyCmd) > 0 && ctx.Err() == nil {
@@ -691,6 +723,199 @@ func (o *Orchestrator) runContractTestBarrier(
 		}
 	}
 	return false, ""
+}
+
+func (o *Orchestrator) runCollabEscalation(
+	ctx context.Context,
+	b board.Store,
+	g *gate.Gate,
+	budget *BudgetTracker,
+	boardURL, liveBoardURL, token string,
+	bestSHA string,
+	bestMatrix testMatrix,
+	installedNames []string,
+	gateErr string,
+	remainingIncomplete []incompleteSubtask,
+	merged *atomic.Int64,
+) (improved bool, allPass bool) {
+	escAgent, escModel := o.escalationTarget(o.modelForIntegrator(o.cfg.ModelWorker))
+	postBoardFinding(ctx, b, fmt.Sprintf("escalating to synth-escalate (agent=%s model=%s) after integrator-r%d left %d/%d passing",
+		escAgent, escModel, maxContractRepairRounds, bestMatrix.passCount, bestMatrix.totalCount))
+
+	wt, err := createWorktree(ctx, o.cfg.RepoDir, bestSHA)
+	if err != nil {
+		return false, false
+	}
+	var basePatch string
+	if bestSHA != g.OrigBaseSHA() {
+		if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), bestSHA); perr == nil {
+			basePatch = p
+		}
+	}
+	failingTests := bestMatrix.failedTests
+	if len(failingTests) == 0 {
+		failingTests = extractFailingTests(bestMatrix.output)
+	}
+	repoStatus := captureRepoStatus(ctx, wt, g.OrigBaseSHA(), bestSHA)
+	starterSection := FormatStarterFiles(wt)
+	prompt := buildCollabEscalationPrompt(o.cfg.Prompt, installedNames, failingTests, gateErr, bestMatrix.output, repoStatus, starterSection, remainingIncomplete)
+
+	wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
+		WorkerID:       "synth-escalate",
+		Role:           "integrator",
+		Agent:          escAgent,
+		Prompt:         prompt,
+		WorkDir:        wt,
+		BaseSHA:        bestSHA,
+		BasePatch:      basePatch,
+		BoardURL:       boardURL,
+		LiveBoardURL:   liveBoardURL,
+		Token:          token,
+		Model:          escModel,
+		Temperature:    o.cfg.Temperature,
+		ThinkingBudget: o.cfg.ThinkingBudget,
+		ThinkingLevel:  strings.TrimSpace(o.cfg.ThinkingLevel),
+		MaxTurns:       o.maxTurnsForEscalation(),
+	})
+	budget.AddWorkerResult("synth-escalate", CostModelHint(escModel, escAgent), wres)
+
+	var patch string
+	salvaged := werr != nil && strings.TrimSpace(wres.Patch) != ""
+	if salvaged {
+		patch = wres.Patch
+	} else if werr == nil {
+		patch = wres.Patch
+		if patch == "" {
+			patch, werr = gate.CaptureDiff(ctx, wt)
+		}
+	}
+	removeWorktree(o.cfg.RepoDir, wt)
+
+	if (werr != nil && !salvaged) || strings.TrimSpace(patch) == "" {
+		if werr != nil {
+			postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate failed: %v; keeping best commit (%d/%d)", werr, bestMatrix.passCount, bestMatrix.totalCount))
+		}
+		return false, false
+	}
+	if deletedFile, ok := patchDeletesAnyFile(patch, installedNames); ok {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate rejected: attempted to delete %s", deletedFile))
+		return false, false
+	}
+
+	evalWT, err := createWorktree(ctx, o.cfg.RepoDir, bestSHA)
+	if err != nil {
+		return false, false
+	}
+	defer removeWorktree(o.cfg.RepoDir, evalWT)
+
+	if out, aerr := applyPatchInDir(ctx, evalWT, patch); aerr != nil {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate patch apply failed (%s)", truncateError(out, 200)))
+		return false, false
+	}
+	_, _ = gate.StripNewTestFilesFromDir(evalWT, g.OrigTestFiles(), installedNames...)
+	if badFile, ok := invalidContractTestFile(evalWT, installedNames); ok {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate rejected: removed all tests from %s", badFile))
+		return false, false
+	}
+
+	env := withLocalToolchainEnv(o.cfg.Env)
+	hasGo := hasRootGoMod(evalWT)
+	if hasGo {
+		buildOut, buildErr := o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, "go", "build", "./...")
+		if buildErr != nil {
+			if cleaned, cerr := gate.CleanUnusedImports(evalWT, buildOut); cerr == nil && cleaned {
+				buildOut, buildErr = o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, "go", "build", "./...")
+			}
+		}
+		if buildErr != nil {
+			postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate broke compilation (%s); kept best commit", truncateError(buildOut, 240)))
+			return false, false
+		}
+	}
+
+	apiViolations := gate.CheckExportedAPI(g.OrigAPI(), evalWT)
+	if len(apiViolations) > 0 {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate violated exported API (%s); kept best commit", truncateError(gate.FormatAPIViolations(apiViolations), 240)))
+		return false, false
+	}
+
+	var escMatrix testMatrix
+	if hasGo {
+		testOut, testErr := o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+		if testErr != nil {
+			if cleaned, cerr := gate.CleanUnusedImports(evalWT, testOut); cerr == nil && cleaned {
+				testOut, testErr = o.runEvalCmd(ctx, evalWT, env, tournamentEvalCmdTimeout, contractTestCmd[0], contractTestCmd[1:]...)
+			}
+		}
+		escMatrix = parseGoTestMatrix(testOut, true, testErr)
+	} else {
+		escMatrix = testMatrix{compiles: true, testCompiles: true, testCmdOK: true, passedTests: make(map[string]bool)}
+	}
+
+	if !isEscalationImproved(bestMatrix, escMatrix) {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate did not improve (%d/%d vs best %d/%d); kept best commit",
+			escMatrix.passCount, escMatrix.totalCount, bestMatrix.passCount, bestMatrix.totalCount))
+		return false, false
+	}
+
+	cleanPatch, cerr := gate.CaptureDiff(ctx, evalWT)
+	if cerr != nil || strings.TrimSpace(cleanPatch) == "" {
+		return false, false
+	}
+	gres := g.Submit(ctx, gate.Submission{
+		Worker:     "synth-escalate",
+		BaseSHA:    bestSHA,
+		Patch:      cleanPatch,
+		Summary:    wres.Summary,
+		SkipVerify: true,
+	})
+	if !gres.Accepted {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate commit rejected (%s); kept best commit", gres.Error))
+		return false, false
+	}
+	merged.Add(1)
+	postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate improved: %d/%d -> %d/%d",
+		bestMatrix.passCount, bestMatrix.totalCount, escMatrix.passCount, escMatrix.totalCount))
+	return true, isTournamentAllPass(escMatrix) || (escMatrix.compiles && escMatrix.testCmdOK && len(escMatrix.failedTests) == 0 && !escMatrix.hasDataRace)
+}
+
+func buildCollabEscalationPrompt(rootPrompt string, contractFiles, failingTests []string, errMsg, testOutput, repoStatus, starterSection string, incomplete []incompleteSubtask) string {
+	var sb strings.Builder
+	sb.WriteString(rootPrompt)
+	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
+	if incSection := formatIncompleteSubtasks(incomplete); incSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", incSection)
+	}
+	filesLabel := contractTestFilename
+	if len(contractFiles) > 0 {
+		filesLabel = strings.Join(contractFiles, ", ")
+	}
+	fmt.Fprintf(&sb, "\nFAILURE-AWARE ESCALATION REPAIR (synth-escalate): %d fast integration repair rounds did not converge against %s.\n", maxContractRepairRounds, filesLabel)
+	sb.WriteString("You have ONE focused escalation pass to diagnose and fix the remaining root causes without breaking passing tests or exported API signatures.\n")
+	if len(failingTests) > 0 {
+		fmt.Fprintf(&sb, "\nExact failing tests to fix: %s\n", strings.Join(failingTests, ", "))
+	}
+	if strings.TrimSpace(errMsg) != "" {
+		fmt.Fprintf(&sb, "\nGate error: %s\n", truncateError(errMsg, 1024))
+	}
+	if testOutput = fastagent.DistillGoroutineDump(strings.TrimSpace(testOutput)); testOutput != "" {
+		fmt.Fprintf(&sb, "\nDistilled test / deadlock / race / compiler output:\n```\n%s\n```\n", truncateHeadTailError(testOutput, maxRepairOutputBytes))
+	}
+	if strings.TrimSpace(repoStatus) != "" {
+		fmt.Fprintf(&sb, "\nRepository status:\n```\n%s\n```\n", repoStatus)
+	}
+	sb.WriteString("\nEscalation instructions:\n")
+	if len(incomplete) > 0 {
+		sb.WriteString("- Write any missing files and implement the incomplete subtask contracts listed above.\n")
+	}
+	sb.WriteString("- Fix the root cause of every failing test, deadlock, race, or compile error in the implementation files.\n")
+	sb.WriteString("- Preserve ALL passing tests and ALL starter exported signatures (regressions or API drift are rolled back automatically).\n")
+	fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
+	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until all tests pass, then call done immediately.\n")
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n%s\n", starterSection)
+	}
+	return sb.String()
 }
 
 func buildContractRepairPrompt(rootPrompt string, round int, contractFiles, failingTests []string, errMsg, testOutput, repoStatus, starterSection string, incomplete []incompleteSubtask) string {

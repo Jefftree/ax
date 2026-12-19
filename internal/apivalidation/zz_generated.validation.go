@@ -765,6 +765,12 @@ func Validate_CreateSwarmRequest(
 	// field v1alpha1.CreateSwarmRequest.BuilderAgents has no validation
 	// field v1alpha1.CreateSwarmRequest.StragglerGraceSeconds has no validation
 	// field v1alpha1.CreateSwarmRequest.WithDualTestOracle has no validation
+	// field v1alpha1.CreateSwarmRequest.EscalationModel has no validation
+	// field v1alpha1.CreateSwarmRequest.EscalationAgent has no validation
+	// field v1alpha1.CreateSwarmRequest.BudgetUsd has no validation
+	// field v1alpha1.CreateSwarmRequest.GitRepo has no validation
+	// field v1alpha1.CreateSwarmRequest.GitRef has no validation
+	// field v1alpha1.CreateSwarmRequest.GitSubdir has no validation
 	return errs
 }
 

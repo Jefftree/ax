@@ -77,10 +77,11 @@ func (o *Orchestrator) startEquivOracle(
 		defer removeWorktree(o.cfg.RepoDir, wt)
 
 		prompt := buildEquivOraclePrompt(o.cfg.Prompt, starterSection)
+		twAgent := o.agentForRole("test-writer")
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       "w-equiv",
 			Role:           "test-writer",
-			Agent:          o.agentForRole("test-writer"),
+			Agent:          twAgent,
 			Prompt:         prompt,
 			WorkDir:        wt,
 			BaseSHA:        origSHA,
@@ -94,7 +95,7 @@ func (o *Orchestrator) startEquivOracle(
 			ThinkingLevel:  o.workerThinkingLevel(),
 			MaxTurns:       DefaultEquivOracleMaxTurns,
 		})
-		budget.AddResult(wres)
+		budget.AddWorkerResult("w-equiv", CostModelHint(o.cfg.ModelWorker, twAgent), wres)
 		if err != nil {
 			ch <- testWriterOutcome{err: err}
 			return

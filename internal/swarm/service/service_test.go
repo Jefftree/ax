@@ -1025,3 +1025,317 @@ func TestSwarmServiceValidationStragglerGraceNegative(t *testing.T) {
 		t.Fatalf("expected straggler_grace_seconds validation error, got %v", err)
 	}
 }
+
+func TestSwarmServiceH20ValidationAndImageSelection(t *testing.T) {
+	// Verify allSwarmAgentsFast requires full uniharness image when escalation uses non-fast harness.
+	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", EscalationAgent: "agy"}, "fast") {
+		t.Fatal("expected EscalationAgent=agy to require full uniharness Image")
+	}
+	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", EscalationModel: "agy/gemini-3.1-pro-low"}, "fast") {
+		t.Fatal("expected EscalationModel=agy/... to require full uniharness Image")
+	}
+	if !allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", EscalationModel: "gemini-pro-latest"}, "fast") {
+		t.Fatal("expected EscalationModel on fast harness to keep FastImage")
+	}
+
+	cases := []struct {
+		name string
+		req  *v1alpha1.CreateSwarmRequest
+	}{
+		{"negative budget_usd", &v1alpha1.CreateSwarmRequest{Prompt: "p", BudgetUsd: -0.01}},
+		{"bad escalation_agent", &v1alpha1.CreateSwarmRequest{Prompt: "p", EscalationAgent: "bogus"}},
+		{"http scheme rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "http://example.com/repo.git"}},
+		{"ssh scheme rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "ssh://git@github.com/a/b.git"}},
+		{"ext scheme rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "ext::sh -c id"}},
+		{"bare path rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "/tmp/some-repo"}},
+		{"shell metachars in repo", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "https://github.com/a/b;rm"}},
+		{"git_ref without git_repo", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRef: "main"}},
+		{"git_ref leading dash", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "https://github.com/a/b.git", GitRef: "--upload-pack=evil"}},
+		{"git_ref double dot", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "https://github.com/a/b.git", GitRef: "main..evil"}},
+		{"git_subdir without git_repo", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitSubdir: "pkg"}},
+		{"git_subdir traversal", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "https://github.com/a/b.git", GitSubdir: "../etc"}},
+		{"git_subdir dotgit", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "https://github.com/a/b.git", GitSubdir: ".git/hooks"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateCreateSwarmRequest(tc.req); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func createLocalBareGitRepo(t *testing.T) (bareURL, branchName, branchSHA string) {
+	t.Helper()
+	ctx := context.Background()
+	work := t.TempDir()
+	bare := filepath.Join(t.TempDir(), "remote.git")
+
+	runGit := func(dir string, args ...string) string {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("", "init", "--bare", bare)
+	runGit(work, "init", "-b", "main")
+	runGit(work, "config", "user.name", "tester")
+	runGit(work, "config", "user.email", "tester@example.com")
+
+	writeFile := func(rel, content string) {
+		dst := filepath.Join(work, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Commit on main with Multiply bug + subpkg with Sub bug.
+	writeFile("go.mod", "module example.com/gitcalc\n\ngo 1.22\n")
+	writeFile("calc.go", "package gitcalc\n\nfunc Calc(a, b int) int { return a - b }\n")
+	writeFile("calc_test.go", "package gitcalc\n\nimport \"testing\"\n\nfunc TestCalc(t *testing.T) {\n\tif Calc(2, 3) != 5 { t.Fatal(\"want 5\") }\n}\n")
+	writeFile("subpkg/go.mod", "module example.com/subpkg\n\ngo 1.22\n")
+	writeFile("subpkg/sub.go", "package subpkg\n\nfunc Double(n int) int { return n }\n")
+	writeFile("subpkg/sub_test.go", "package subpkg\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(4) != 8 { t.Fatal(\"want 8\") }\n}\n")
+	runGit(work, "add", "-A")
+	runGit(work, "commit", "-m", "init main")
+	runGit(work, "remote", "add", "origin", "file://"+bare)
+	runGit(work, "push", "origin", "main")
+
+	// Branch feature-mul has a distinct bug so we prove the exact branch was checked out.
+	branchName = "feature-mul"
+	runGit(work, "checkout", "-b", branchName)
+	writeFile("calc.go", "package gitcalc\n\nfunc Calc(a, b int) int { return a + b } // feature-mul marker\n")
+	writeFile("calc_test.go", "package gitcalc\n\nimport \"testing\"\n\nfunc TestCalc(t *testing.T) {\n\tif Calc(3, 4) != 12 { t.Fatal(\"want 12\") }\n}\n")
+	runGit(work, "add", "-A")
+	runGit(work, "commit", "-m", "feature-mul")
+	branchSHA = runGit(work, "rev-parse", "HEAD")
+	runGit(work, "push", "origin", branchName)
+
+	return "file://" + bare, branchName, branchSHA
+}
+
+func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
+	bareURL, branchName, branchSHA := createLocalBareGitRepo(t)
+
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				if data, err := os.ReadFile(filepath.Join(task.WorkDir, "calc.go")); err == nil && strings.Contains(string(data), "feature-mul marker") {
+					fixed := "package gitcalc\n\nfunc Calc(a, b int) int { return a * b } // feature-mul marker\n"
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
+						return orchestrator.WorkerResult{}, err
+					}
+					return orchestrator.WorkerResult{
+						Summary:      "fixed feature-mul Calc",
+						Tokens:       100_000,
+						PromptTokens: 80_000,
+						OutputTokens: 20_000,
+					}, nil
+				}
+				if _, err := os.Stat(filepath.Join(task.WorkDir, "sub.go")); err == nil {
+					fixed := "package subpkg\n\nfunc Double(n int) int { return n * 2 }\n"
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "sub.go"), []byte(fixed), 0o644); err != nil {
+						return orchestrator.WorkerResult{}, err
+					}
+					return orchestrator.WorkerResult{
+						Summary:      "fixed subpkg Double",
+						Tokens:       50_000,
+						PromptTokens: 40_000,
+						OutputTokens: 10_000,
+					}, nil
+				}
+				return orchestrator.WorkerResult{}, errors.New("unexpected cloned workspace contents")
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	drainStream := func(id string) {
+		st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: id})
+		if err != nil {
+			t.Fatalf("StreamSwarmEvents %s: %v", id, err)
+		}
+		for {
+			_, err := st.Recv()
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("Recv %s: %v", id, err)
+			}
+		}
+	}
+
+	// 1. Clone specific branch via file:// URL (no inline Files, no WorkspaceName).
+	withTW := false
+	withSA := false
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-git-branch",
+		Prompt:          "Fix Calc in feature-mul branch",
+		Mode:            "single",
+		Model:           "gemini-3-flash-preview",
+		GitRepo:         bareURL,
+		GitRef:          branchName,
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm git branch: %v", err)
+	}
+	drainStream(sw.GetId())
+
+	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm: %v", err)
+	}
+	if got.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("state = %v (err=%q), want SUCCEEDED", got.GetState(), got.GetError())
+	}
+	if got.GetGitRepo() != bareURL || got.GetGitRef() != branchName {
+		t.Fatalf("unexpected git metadata: repo=%q ref=%q", got.GetGitRepo(), got.GetGitRef())
+	}
+	if got.GetEstimatedCostUsd() <= 0 {
+		t.Fatalf("expected positive EstimatedCostUsd, got %f", got.GetEstimatedCostUsd())
+	}
+	diffResp, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff: %v", err)
+	}
+	if !strings.Contains(diffResp.GetDiff(), "+func Calc(a, b int) int { return a * b }") {
+		t.Fatalf("unexpected git-repo diff:\n%s", diffResp.GetDiff())
+	}
+	if diffResp.GetEstimatedCostUsd() != got.GetEstimatedCostUsd() {
+		t.Fatalf("GetSwarmDiff cost %.6f != GetSwarm cost %.6f", diffResp.GetEstimatedCostUsd(), got.GetEstimatedCostUsd())
+	}
+
+	// 2. Clone by explicit commit SHA.
+	swSHA, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-git-sha",
+		Prompt:          "Fix Calc at explicit SHA",
+		Mode:            "single",
+		Model:           "gemini-3-flash-preview",
+		GitRepo:         bareURL,
+		GitRef:          branchSHA,
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm git sha: %v", err)
+	}
+	drainStream(swSHA.GetId())
+	gotSHA, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: swSHA.GetId()})
+	if err != nil || gotSHA.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("git sha swarm failed: state=%v err=%q rpcErr=%v", gotSHA.GetState(), gotSHA.GetError(), err)
+	}
+
+	// 3. Clone with git_subdir targeting subpkg/.
+	swSub, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-git-subdir",
+		Prompt:          "Fix Double in subpkg",
+		Mode:            "single",
+		Model:           "gemini-3-flash-preview",
+		GitRepo:         bareURL,
+		GitRef:          "main",
+		GitSubdir:       "subpkg",
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm git subdir: %v", err)
+	}
+	drainStream(swSub.GetId())
+	diffSub, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: swSub.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff subdir: %v", err)
+	}
+	if diffSub.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED || !strings.Contains(diffSub.GetDiff(), "+func Double(n int) int { return n * 2 }") {
+		t.Fatalf("unexpected subdir diff/state: state=%v err=%q diff=%s", diffSub.GetState(), diffSub.GetError(), diffSub.GetDiff())
+	}
+}
+
+func TestSwarmServiceBudgetUSDHardCapBlocksRetries(t *testing.T) {
+	var calls atomic.Int32
+	svc := New(Options{
+		Store:       NewMemorySwarmStore(),
+		TempBaseDir: t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				calls.Add(1)
+				// On gemini-pro-latest: 100k output tokens = $1.00 (> $0.50 cap).
+				return orchestrator.WorkerResult{
+					Summary:      "expensive attempt",
+					Tokens:       100_000,
+					OutputTokens: 100_000,
+				}, errors.New("retryable error")
+			}}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	withTW := false
+	withSA := false
+	retries := int32(3)
+	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
+		Id:              "swarm-budget-usd-1",
+		Prompt:          "Fix bug",
+		Mode:            "single",
+		Model:           "gemini-pro-latest",
+		BudgetUsd:       0.50,
+		MaxRetries:      &retries,
+		Files:           sampleGoFiles(),
+		WithTestWriter:  &withTW,
+		WithSpecAuditor: &withSA,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm: %v", err)
+	}
+
+	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	sawUSDBudgetEvent := false
+	for {
+		ev, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if ev.GetKind() == "budget" && strings.Contains(ev.GetMessage(), "USD budget exceeded") {
+			sawUSDBudgetEvent = true
+		}
+	}
+	if !sawUSDBudgetEvent {
+		t.Fatal("expected budget event mentioning USD budget exceeded")
+	}
+	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: sw.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarm: %v", err)
+	}
+	if got.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+		t.Fatalf("state = %v, want FAILED", got.GetState())
+	}
+	if got.GetEstimatedCostUsd() < 0.99 {
+		t.Fatalf("EstimatedCostUsd = %.4f, want >= 1.00", got.GetEstimatedCostUsd())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("worker calls = %d, want 1 (USD cap must stop retries)", calls.Load())
+	}
+}
