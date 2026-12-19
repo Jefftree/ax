@@ -1588,12 +1588,13 @@ func (o *Orchestrator) runTournamentRepairPass(
 	}
 
 	hints := collectCrossPollinationHints(best, allCandidates)
+	culpritFiles := localizeFailingFiles(wt, best.matrix.output)
 	starterSection := FormatStarterFiles(wt)
 	var prompt string
 	if spec.escalate {
-		prompt = buildTournamentEscalationPrompt(o.cfg.Prompt, best, hints, starterSection, installedFiles)
+		prompt = buildTournamentEscalationPrompt(o.cfg.Prompt, best, hints, culpritFiles, starterSection, installedFiles)
 	} else {
-		prompt = buildTournamentSynthPrompt(o.cfg.Prompt, spec.round, best, hints, starterSection, installedFiles)
+		prompt = buildTournamentSynthPrompt(o.cfg.Prompt, spec.round, best, hints, culpritFiles, starterSection, installedFiles)
 	}
 
 	wres, werr := o.cfg.Backend.RunWorker(ctx, WorkerTask{
@@ -1868,6 +1869,7 @@ func buildTournamentSynthPrompt(
 	round int,
 	best tournamentCandidate,
 	hints []crossPollinationHint,
+	culpritFiles []string,
 	starterSection string,
 	installedFiles []string,
 ) string {
@@ -1894,6 +1896,12 @@ func buildTournamentSynthPrompt(
 	if len(best.matrix.failedTests) > 0 {
 		fmt.Fprintf(&sb, "\nFailing tests: %s\n", strings.Join(best.matrix.failedTests, ", "))
 	}
+	if len(culpritFiles) > 0 {
+		if len(best.matrix.failedTests) == 0 {
+			sb.WriteString("\n")
+		}
+		fmt.Fprintf(&sb, "Culprit files referenced in failing tests/traces: [%s]\n", strings.Join(culpritFiles, ", "))
+	}
 	if best.matrix.hasDataRace {
 		sb.WriteString("Data race detected under `go test -race`.\n")
 	}
@@ -1904,19 +1912,24 @@ func buildTournamentSynthPrompt(
 	if len(hints) > 0 {
 		sb.WriteString("\nCross-pollination from runner-up builders that passed tests you failed:\n")
 		for _, h := range hints {
+			filteredPatch := FilterUnifiedDiffByFiles(h.patch, culpritFiles, maxCrossPollinationDiffBytes)
+			diffScope := "truncated to 24 KB"
+			if len(culpritFiles) > 0 && filteredPatch != truncateError(h.patch, maxCrossPollinationDiffBytes) {
+				diffScope = "filtered to culprit files, max 24 KB"
+			}
 			if len(h.solvedTests) == 1 {
 				tname := h.solvedTests[0]
-				fmt.Fprintf(&sb, "\nBuilder %s PASSED %s! Here is %s's diff (truncated to 24 KB) — inspect how it solved %s and graft the fix cleanly.\n",
-					h.worker, tname, h.worker, tname)
+				fmt.Fprintf(&sb, "\nBuilder %s PASSED %s! Here is %s's diff (%s) — inspect how it solved %s and graft the fix cleanly.\n",
+					h.worker, tname, h.worker, diffScope, tname)
 			} else {
 				for _, tname := range h.solvedTests {
 					fmt.Fprintf(&sb, "\nBuilder %s PASSED %s!", h.worker, tname)
 				}
-				fmt.Fprintf(&sb, "\nHere is %s's diff (truncated to 24 KB) — inspect how it solved %s and graft the fix cleanly.\n",
-					h.worker, strings.Join(h.solvedTests, ", "))
+				fmt.Fprintf(&sb, "\nHere is %s's diff (%s) — inspect how it solved %s and graft the fix cleanly.\n",
+					h.worker, diffScope, strings.Join(h.solvedTests, ", "))
 			}
 			sb.WriteString("```diff\n")
-			sb.WriteString(truncateError(h.patch, maxCrossPollinationDiffBytes))
+			sb.WriteString(filteredPatch)
 			sb.WriteString("\n```\n")
 		}
 	}
@@ -1938,6 +1951,7 @@ func buildTournamentEscalationPrompt(
 	rootPrompt string,
 	best tournamentCandidate,
 	hints []crossPollinationHint,
+	culpritFiles []string,
 	starterSection string,
 	installedFiles []string,
 ) string {
@@ -1961,6 +1975,12 @@ func buildTournamentEscalationPrompt(
 	if len(best.matrix.failedTests) > 0 {
 		fmt.Fprintf(&sb, "\nExact failing tests to fix: %s\n", strings.Join(best.matrix.failedTests, ", "))
 	}
+	if len(culpritFiles) > 0 {
+		if len(best.matrix.failedTests) == 0 {
+			sb.WriteString("\n")
+		}
+		fmt.Fprintf(&sb, "Culprit files referenced in failing tests/traces: [%s]\n", strings.Join(culpritFiles, ", "))
+	}
 	if best.matrix.hasDataRace {
 		sb.WriteString("Data race detected under `go test -race` — inspect all shared state locks and atomic accesses.\n")
 	}
@@ -1971,10 +1991,15 @@ func buildTournamentEscalationPrompt(
 	if len(hints) > 0 {
 		sb.WriteString("\nPassing sibling diff snippets (other builders that passed tests currently failing here):\n")
 		for _, h := range hints {
-			fmt.Fprintf(&sb, "\nSibling %s PASSED %s — inspect its diff (truncated to 24 KB) and graft only the verified fix:\n",
-				h.worker, strings.Join(h.solvedTests, ", "))
+			filteredPatch := FilterUnifiedDiffByFiles(h.patch, culpritFiles, maxCrossPollinationDiffBytes)
+			diffScope := "truncated to 24 KB"
+			if len(culpritFiles) > 0 && filteredPatch != truncateError(h.patch, maxCrossPollinationDiffBytes) {
+				diffScope = "filtered to culprit files, max 24 KB"
+			}
+			fmt.Fprintf(&sb, "\nSibling %s PASSED %s — inspect its diff (%s) and graft only the verified fix:\n",
+				h.worker, strings.Join(h.solvedTests, ", "), diffScope)
 			sb.WriteString("```diff\n")
-			sb.WriteString(truncateError(h.patch, maxCrossPollinationDiffBytes))
+			sb.WriteString(filteredPatch)
 			sb.WriteString("\n```\n")
 		}
 	}
