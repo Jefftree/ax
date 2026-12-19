@@ -389,6 +389,10 @@ func (s *Server) handleTaskPush(w http.ResponseWriter, r *http.Request) {
 			return nil, "runner is setting up a workspace"
 		}
 		if s.taskJob != nil && !sameObject(s.taskJob.meta, task.GetMetadata()) {
+			if s.taskJob.isDone() && s.taskJob.err == nil && strings.HasPrefix(task.GetSpec().GetSourceTag(), "fork-") {
+				s.taskJob.meta = task.GetMetadata()
+				return s.taskJob, ""
+			}
 			return nil, "runner is running another task"
 		}
 		return s.taskJob, ""
