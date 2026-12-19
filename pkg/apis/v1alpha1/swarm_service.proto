@@ -204,6 +204,9 @@ message CreateSwarmRequest {
   repeated string builder_models = 39;
   // Optional round-robin agent harness list for parallel tournament/speculative builders.
   repeated string builder_agents = 40;
+  // Optional grace period in seconds before cancelling straggler builders once
+  // quorum is reached in 3+ builder tournaments (default 30 when unset; 0 disables).
+  optional int32 straggler_grace_seconds = 41;
 }
 
 message GetSwarmRequest {

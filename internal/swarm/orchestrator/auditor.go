@@ -37,6 +37,8 @@ const (
 	maxAuditGaps           = 5
 )
 
+var auditRaceVerifyCmd = []string{"go", "test", "-race", "-count=1", "-timeout", "45s", "./..."}
+
 // SpecAuditResult is the structured JSON verdict returned by w-review.
 type SpecAuditResult struct {
 	Verdict string   `json:"verdict"`
@@ -172,17 +174,18 @@ func (o *Orchestrator) runSpecAudit(
 	})
 	budget.AddResult(ires)
 
-	var patch string
-	if ierr == nil {
-		patch = ires.Patch
-		if patch == "" {
-			patch, ierr = gate.CaptureDiff(ctx, iwt)
-		}
+	patch := ires.Patch
+	salvaged := ierr != nil && ctx.Err() == nil && strings.TrimSpace(patch) != ""
+	if ierr == nil && patch == "" {
+		patch, ierr = gate.CaptureDiff(ctx, iwt)
 	}
 	removeWorktree(o.cfg.RepoDir, iwt)
 
-	if ierr != nil || strings.TrimSpace(patch) == "" {
+	if (ierr != nil && !salvaged) || strings.TrimSpace(patch) == "" {
 		return
+	}
+	if salvaged {
+		postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from integrator-audit (%d bytes) after: %s", len(patch), truncateError(ierr.Error(), 160)))
 	}
 	if hasContractTest && patchDeletesFile(patch, contractTestFilename) {
 		postBoardFinding(ctx, b, "integrator-audit rejected: attempted to delete "+contractTestFilename)
@@ -211,14 +214,14 @@ func (o *Orchestrator) runSpecAudit(
 		return
 	}
 
-	vres := g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
-	if !vres.Accepted {
+	vres := g.VerifyWith(ctx, auditRaceVerifyCmd, "GOTOOLCHAIN=local")
+	if !vres.Accepted || strings.Contains(vres.Output, "WARNING: DATA RACE") {
 		_ = g.ResetBase(context.WithoutCancel(ctx), preAuditSHA)
-		postBoardFinding(ctx, b, "integrator-audit failed -race verification; rolled back to pre-audit passing commit")
+		postBoardFinding(ctx, b, "integrator-audit failed `go test -race -count=1 -timeout 45s ./...` verification; rolled back to pre-audit passing commit")
 		return
 	}
 	merged.Add(1)
-	postBoardFinding(ctx, b, fmt.Sprintf("integrator-audit resolved %d spec audit gap(s) and passed under -race", len(audit.Gaps)))
+	postBoardFinding(ctx, b, fmt.Sprintf("integrator-audit resolved %d spec audit gap(s) and passed under -race -count=1", len(audit.Gaps)))
 }
 
 func buildSpecAuditPrompt(rootPrompt, diff, contractTest string) string {
@@ -257,14 +260,16 @@ func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection str
 	}
 	sb.WriteString("\nInstructions:\n")
 	if hasContractTest {
-		fmt.Fprintf(&sb, "- Add targeted, -race-safe tests to %s covering each gap above.\n", contractTestFilename)
+		fmt.Fprintf(&sb, "- Add targeted, concurrent `-race` stress tests (spawning multiple goroutines exercising every newly-fixed gap, flush/compaction/background/lifecycle, and read/write path concurrently — not just single-threaded tests) to %s covering each gap above.\n", contractTestFilename)
+	} else {
+		sb.WriteString("- Add temporary concurrent `-race` stress tests (multiple goroutines exercising every newly-fixed gap and background/read/write path concurrently) to verify your changes before calling done.\n")
 	}
-	sb.WriteString("- Fix any uncovered bugs or missing requirements in the implementation files.\n")
+	sb.WriteString("- Fix any uncovered bugs or missing requirements in the implementation files without introducing data races (never mix atomic and non-atomic access on shared fields or read mutable shared state outside the protecting lock).\n")
 	sb.WriteString("- Do NOT change or remove any starter exported function, method, struct field, or interface signature.\n")
 	if hasContractTest {
 		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken existing passing tests.\n", contractTestFilename)
 	}
-	sb.WriteString("- Run `go test -race -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
+	sb.WriteString("- Run `go test -race -count=1 -timeout 45s ./...` at the repo root until all tests pass with zero data races, then call done.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}

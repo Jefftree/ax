@@ -2614,3 +2614,204 @@ func SumByService(rows []Row, service string) int {
 		t.Fatalf("unexpected final diff:\n%s", string(diffOut))
 	}
 }
+
+func TestSpeculativePartialDiffSalvage(t *testing.T) {
+	orig := map[string]string{
+		"go.mod": "module example.com/specsalvage\n\ngo 1.22\n",
+		"lib.go": "package specsalvage\n\nfunc Compute() int { return 0 }\n",
+		"lib_test.go": `package specsalvage
+
+import "testing"
+
+func TestCompute(t *testing.T) {
+	if Compute() != 42 {
+		t.Fatalf("got %d, want 42", Compute())
+	}
+}
+`,
+	}
+	repo := initGoRepo(t, orig)
+	goodPatch := makeGitDiff(t, orig, map[string]string{
+		"lib.go": "package specsalvage\n\nfunc Compute() int { return 42 }\n",
+	})
+
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "spec-1":
+			return WorkerResult{
+				Summary: "salvaged fix",
+				Tokens:  100,
+				Partial: true,
+				Patch:   goodPatch,
+				Error:   "max turns reached (32)",
+			}, errors.New("worker spec-1 turn failed (salvaged=true): max turns reached (32)")
+		default:
+			return WorkerResult{Tokens: 50}, errors.New("failed with no edits")
+		}
+	}}
+
+	withTW := false
+	orch, err := New(Config{
+		RepoDir:        repo,
+		Prompt:         "Fix bug so Compute() returns 42.",
+		Strategy:       StrategySpeculative,
+		Workers:        2,
+		WithTestWriter: &withTW,
+		VerifyCmd:      []string{"go", "test", "-race", "./..."},
+		Env:            []string{"GOTOOLCHAIN=local"},
+		Backend:        backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success || res.BestWorker != "spec-1" {
+		t.Fatalf("expected speculative salvage to pass with spec-1, got %+v", res)
+	}
+}
+
+func TestSpecAuditorRaceRegressionGuard(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/auditrace\n\ngo 1.22\n",
+		"store.go": `package auditrace
+
+import "sync"
+
+type Store struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (s *Store) Inc() {
+	s.mu.Lock()
+	s.n++
+	s.mu.Unlock()
+}
+
+func (s *Store) Get() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n
+}
+`,
+	})
+
+	var (
+		mu          sync.Mutex
+		auditPrompt string
+	)
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "b1", "b2":
+			clean := `package auditrace
+
+import "sync"
+
+type Store struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (s *Store) Inc() {
+	s.mu.Lock()
+	s.n++
+	s.mu.Unlock()
+}
+
+func (s *Store) Get() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.n
+}
+`
+			return WorkerResult{Summary: "clean", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(clean+"// ok\n"), 0o644)
+		case "w-test":
+			testSrc := `package auditrace
+
+import (
+	"sync"
+	"testing"
+)
+
+func TestConcurrentStore(t *testing.T) {
+	var s Store
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				s.Inc()
+				_ = s.Get()
+			}
+		}()
+	}
+	wg.Wait()
+}
+`
+			return WorkerResult{Summary: "race tests", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"), []byte(testSrc), 0o644)
+		case "w-review":
+			return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["Optimize Get lock contention"]}`, Tokens: 10}, nil
+		case "integrator-audit":
+			mu.Lock()
+			auditPrompt = task.Prompt
+			mu.Unlock()
+			// Introduce a real DATA RACE in Get() (reads s.n without holding s.mu).
+			racy := `package auditrace
+
+import "sync"
+
+type Store struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (s *Store) Inc() {
+	s.mu.Lock()
+	s.n++
+	s.mu.Unlock()
+}
+
+func (s *Store) Get() int {
+	return s.n
+}
+`
+			return WorkerResult{Summary: "racy optimization", Tokens: 25}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(racy), 0o644)
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+
+	withAudit := true
+	orch, err := New(Config{
+		RepoDir:         repo,
+		Prompt:          "Implement concurrent Store.",
+		Strategy:        StrategyTournament,
+		Workers:         2,
+		WallBudget:      180 * time.Second,
+		WithSpecAuditor: &withAudit,
+		VerifyCmd:       []string{"go", "test", "-race", "-count=1", "./..."},
+		Env:             []string{"GOTOOLCHAIN=local"},
+		Backend:         backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success {
+		t.Fatalf("expected rollback of racy integrator-audit to preserve clean commit, got %+v", res)
+	}
+	mu.Lock()
+	gotPrompt := auditPrompt
+	mu.Unlock()
+	if !strings.Contains(gotPrompt, "go test -race -count=1 -timeout 45s ./...") || !strings.Contains(gotPrompt, "concurrent `-race` stress tests") {
+		t.Fatalf("expected integrator-audit prompt to require -race -count=1 and concurrent stress tests, got:\n%s", gotPrompt)
+	}
+	finalSrc, err := os.ReadFile(filepath.Join(repo, "store.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(finalSrc), "defer s.mu.Unlock()") {
+		t.Fatalf("expected racy integrator-audit change to be rolled back, got:\n%s", string(finalSrc))
+	}
+}

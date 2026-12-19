@@ -549,8 +549,11 @@ type CreateSwarmRequest struct {
 	BuilderModels []string `protobuf:"bytes,39,rep,name=builder_models,json=builderModels,proto3" json:"builder_models,omitempty"`
 	// Optional round-robin agent harness list for parallel tournament/speculative builders.
 	BuilderAgents []string `protobuf:"bytes,40,rep,name=builder_agents,json=builderAgents,proto3" json:"builder_agents,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional grace period in seconds before cancelling straggler builders once
+	// quorum is reached in 3+ builder tournaments (default 30 when unset; 0 disables).
+	StragglerGraceSeconds *int32 `protobuf:"varint,41,opt,name=straggler_grace_seconds,json=stragglerGraceSeconds,proto3,oneof" json:"straggler_grace_seconds,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -861,6 +864,13 @@ func (x *CreateSwarmRequest) GetBuilderAgents() []string {
 		return x.BuilderAgents
 	}
 	return nil
+}
+
+func (x *CreateSwarmRequest) GetStragglerGraceSeconds() int32 {
+	if x != nil && x.StragglerGraceSeconds != nil {
+		return *x.StragglerGraceSeconds
+	}
+	return 0
 }
 
 type GetSwarmRequest struct {
@@ -1705,7 +1715,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\xaf\f\n" +
+	"tokensUsed\"\x88\r\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1750,14 +1760,16 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\x10model_integrator\x18% \x01(\tR\x0fmodelIntegrator\x12#\n" +
 	"\rmodel_auditor\x18& \x01(\tR\fmodelAuditor\x12%\n" +
 	"\x0ebuilder_models\x18' \x03(\tR\rbuilderModels\x12%\n" +
-	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgentsB\x13\n" +
+	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgents\x12;\n" +
+	"\x17straggler_grace_seconds\x18) \x01(\x05H\aR\x15stragglerGraceSeconds\x88\x01\x01B\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
 	"\f_max_retriesB\x15\n" +
 	"\x13_stop_on_first_passB\x0e\n" +
 	"\f_temperatureB\x12\n" +
-	"\x10_thinking_budget\"=\n" +
+	"\x10_thinking_budgetB\x1a\n" +
+	"\x18_straggler_grace_seconds\"=\n" +
 	"\x0fGetSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\"\x9a\x01\n" +

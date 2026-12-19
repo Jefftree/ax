@@ -1014,3 +1014,14 @@ func TestSwarmServiceGetSwarmBoardSingleModeStoreFallback(t *testing.T) {
 		t.Fatalf("expected artifact entry, got %+v", boardResp.GetEntries()[0])
 	}
 }
+
+func TestSwarmServiceValidationStragglerGraceNegative(t *testing.T) {
+	neg := int32(-1)
+	err := validateCreateSwarmRequest(&v1alpha1.CreateSwarmRequest{
+		Prompt:                "fix bug",
+		StragglerGraceSeconds: &neg,
+	})
+	if err == nil || !strings.Contains(err.Error(), "straggler_grace_seconds") {
+		t.Fatalf("expected straggler_grace_seconds validation error, got %v", err)
+	}
+}

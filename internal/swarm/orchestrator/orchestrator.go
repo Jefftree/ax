@@ -56,10 +56,12 @@ const (
 	StrategyTournament  Strategy = "tournament"
 	StrategySingle      Strategy = "single"
 
-	DefaultWorkerMaxTurns      = 25
-	DefaultCoordinatorMaxTurns = 3
-	DefaultIntegratorMaxTurns  = 30
-	DefaultSingleMaxTurns      = 30
+	DefaultWorkerMaxTurns            = 25
+	DefaultTournamentBuilderMaxTurns = 32
+	DefaultCoordinatorMaxTurns       = 3
+	DefaultIntegratorMaxTurns        = 30
+	DefaultSingleMaxTurns            = 30
+	DefaultStragglerGrace            = 30 * time.Second
 )
 
 // InPlaceEditRule instructs workers to modify existing root files rather than
@@ -292,6 +294,7 @@ type WorkerResult struct {
 	CachedTokens  int64  `json:"cached_tokens,omitempty"`
 	ThoughtTokens int64  `json:"thought_tokens,omitempty"`
 	Submitted     bool   `json:"submitted,omitempty"`
+	Partial       bool   `json:"partial,omitempty"`
 	Patch         string `json:"patch,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
@@ -418,6 +421,7 @@ type Config struct {
 	MaxTokens           int64
 	MaxWallClock        time.Duration
 	WallBudget          time.Duration
+	StragglerGrace      time.Duration
 	StallTimeout        time.Duration
 	StallMaxRepeats     int
 	ClaimTTL            time.Duration
@@ -600,6 +604,8 @@ func (o *Orchestrator) maxTurnsForRole(role string) int {
 		return o.cfg.MaxTurns
 	}
 	switch role {
+	case "builder":
+		return DefaultTournamentBuilderMaxTurns
 	case "integrator":
 		return DefaultIntegratorMaxTurns
 	case "single":
@@ -1223,9 +1229,21 @@ func (o *Orchestrator) runSpeculative(
 	origTestFiles := g.OrigTestFiles()
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	useEquiv := o.useEquivOracle(isOpt)
+	specCtx, cancelSpec := context.WithCancel(roundCtx)
+	defer cancelSpec()
+	quorum := newStragglerQuorum(o.cfg.StragglerGrace, o.cfg.Workers, useEquiv, cancelSpec)
+	defer quorum.stop()
+
 	var equivCh <-chan testWriterOutcome
 	if useEquiv {
-		equivCh = o.startEquivOracle(roundCtx, origSHA, origTestFiles, budget, boardURL, liveBoardURL, token, starterSection)
+		rawEquivCh := o.startEquivOracle(roundCtx, origSHA, origTestFiles, budget, boardURL, liveBoardURL, token, starterSection)
+		wrappedEquivCh := make(chan testWriterOutcome, 1)
+		go func() {
+			defer close(wrappedEquivCh)
+			defer quorum.markAuxDone()
+			wrappedEquivCh <- <-rawEquivCh
+		}()
+		equivCh = wrappedEquivCh
 	}
 
 	type pendingSpecCandidate struct {
@@ -1238,6 +1256,11 @@ func (o *Orchestrator) runSpeculative(
 		pending   []pendingSpecCandidate
 	)
 
+	specMaxTurns := o.maxTurnsForRole("speculative")
+	if o.cfg.Strategy == StrategyTournament && o.cfg.MaxTurns <= 0 {
+		specMaxTurns = DefaultTournamentBuilderMaxTurns
+	}
+
 	for i := 0; i < o.cfg.Workers; i++ {
 		workerID := fmt.Sprintf("spec-%d", i+1)
 		persona := speculativePersona(i, isOpt)
@@ -1246,20 +1269,23 @@ func (o *Orchestrator) runSpeculative(
 		wg.Add(1)
 		go func(id string, p specPersona, agentName, modelName string) {
 			defer wg.Done()
+			hasValidPatch := false
+			defer func() { quorum.markBuilderDone(hasValidPatch) }()
+
 			if exceeded, _ := budget.Exceeded(); exceeded {
 				return
 			}
-			if roundCtx.Err() != nil {
-				if earlyStopped.Load() && ctx.Err() == nil {
+			if specCtx.Err() != nil {
+				if (earlyStopped.Load() || quorum.wasTriggered()) && ctx.Err() == nil {
 					cancelledSiblings.Add(1)
 				}
 				return
 			}
-			wt, err := createWorktree(roundCtx, o.cfg.RepoDir, origSHA)
+			wt, err := createWorktree(specCtx, o.cfg.RepoDir, origSHA)
 			if err != nil {
-				if earlyStopped.Load() && ctx.Err() == nil {
+				if (earlyStopped.Load() || quorum.wasTriggered()) && ctx.Err() == nil {
 					cancelledSiblings.Add(1)
-				} else if roundCtx.Err() == nil {
+				} else if specCtx.Err() == nil {
 					stall.RecordError(id, err.Error())
 				}
 				return
@@ -1273,7 +1299,7 @@ func (o *Orchestrator) runSpeculative(
 			if liveBoardURL != "" {
 				prompt += "\n" + liveBoardWorkerPromptHint
 			}
-			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
+			wres, err := o.cfg.Backend.RunWorker(specCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
 				Agent:          agentName,
@@ -1287,21 +1313,22 @@ func (o *Orchestrator) runSpeculative(
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
-				MaxTurns:       o.maxTurnsForRole("speculative"),
+				MaxTurns:       specMaxTurns,
 			})
 			budget.AddResult(wres)
-			if err != nil {
-				if roundCtx.Err() != nil && ctx.Err() == nil {
-					// Cancelled early because a sibling already passed with Score >= 1.0
-					// or Round 1 hit its phase budget ceiling.
-					if earlyStopped.Load() {
+			salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
+			if err != nil && !salvaged {
+				if specCtx.Err() != nil && ctx.Err() == nil {
+					// Cancelled early because a sibling already passed with Score >= 1.0,
+					// straggler quorum fired, or Round 1 hit its phase budget ceiling.
+					if earlyStopped.Load() || quorum.wasTriggered() {
 						cancelledSiblings.Add(1)
 					}
 					return
 				}
 				rejected.Add(1)
 				stall.RecordError(id, err.Error())
-				_, _ = b.Post(roundCtx, board.Entry{
+				_, _ = b.Post(context.WithoutCancel(roundCtx), board.Entry{
 					Kind: board.KindFinding,
 					From: id,
 					To:   "@all",
@@ -1310,6 +1337,7 @@ func (o *Orchestrator) runSpeculative(
 				return
 			}
 			if wres.Submitted {
+				hasValidPatch = true
 				accepted.Add(1)
 				stall.RecordProgress(id)
 				if stopOnFirst {
@@ -1319,8 +1347,15 @@ func (o *Orchestrator) runSpeculative(
 				}
 				return
 			}
-			if roundCtx.Err() != nil {
-				if earlyStopped.Load() && ctx.Err() == nil {
+			if earlyStopped.Load() && ctx.Err() == nil {
+				cancelledSiblings.Add(1)
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !salvaged && specCtx.Err() != nil {
+				if quorum.wasTriggered() {
 					cancelledSiblings.Add(1)
 				}
 				return
@@ -1330,21 +1365,23 @@ func (o *Orchestrator) runSpeculative(
 				var perr error
 				patch, perr = gate.CaptureDiff(roundCtx, wt)
 				if perr != nil {
-					if earlyStopped.Load() && roundCtx.Err() != nil && ctx.Err() == nil {
+					if (earlyStopped.Load() || quorum.wasTriggered()) && specCtx.Err() != nil && ctx.Err() == nil {
 						cancelledSiblings.Add(1)
 					}
 					return
 				}
 			}
-			if roundCtx.Err() != nil {
-				if earlyStopped.Load() && ctx.Err() == nil {
-					cancelledSiblings.Add(1)
-				}
+			if earlyStopped.Load() && ctx.Err() == nil {
+				cancelledSiblings.Add(1)
 				return
 			}
 			if strings.TrimSpace(patch) == "" {
 				return
 			}
+			if salvaged {
+				postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", id, len(patch), truncateError(err.Error(), 160)))
+			}
+			hasValidPatch = true
 			if useEquiv {
 				pendingMu.Lock()
 				pending = append(pending, pendingSpecCandidate{
@@ -1355,7 +1392,11 @@ func (o *Orchestrator) runSpeculative(
 				pendingMu.Unlock()
 				return
 			}
-			gres := g.Submit(roundCtx, gate.Submission{
+			submitCtx := roundCtx
+			if (salvaged || roundCtx.Err() != nil) && ctx.Err() == nil {
+				submitCtx = ctx
+			}
+			gres := g.Submit(submitCtx, gate.Submission{
 				Worker:  id,
 				BaseSHA: origSHA,
 				Patch:   patch,
@@ -1378,7 +1419,7 @@ func (o *Orchestrator) runSpeculative(
 					triggerEarlyStop()
 				}
 			} else {
-				if roundCtx.Err() == nil {
+				if submitCtx.Err() == nil {
 					rejected.Add(1)
 					stall.RecordError(id, gres.Error)
 				} else if earlyStopped.Load() && ctx.Err() == nil {
@@ -1388,6 +1429,10 @@ func (o *Orchestrator) runSpeculative(
 		}(workerID, persona, workerAgent, workerModel)
 	}
 	wg.Wait()
+	quorum.stop()
+	if quorum.wasTriggered() {
+		postBoardFinding(ctx, b, fmt.Sprintf("speculative straggler quorum reached (%d/%d workers finished with patches); cancelled straggler(s) after %s grace", quorum.patchCount(), o.cfg.Workers, o.cfg.StragglerGrace))
+	}
 
 	var equivTestContent string
 	if equivCh != nil {
@@ -1497,17 +1542,23 @@ func (o *Orchestrator) runSpeculative(
 		})
 		budget.AddResult(wres)
 		var patch string
-		if err == nil && !wres.Submitted {
+		salvaged := err != nil && strings.TrimSpace(wres.Patch) != ""
+		if salvaged {
+			patch = wres.Patch
+		} else if err == nil && !wres.Submitted {
 			patch = wres.Patch
 			if patch == "" {
 				patch, _ = gate.CaptureDiff(ctx, wt)
 			}
 		}
 		removeWorktree(o.cfg.RepoDir, wt)
-		if err != nil {
+		if err != nil && !salvaged {
 			rejected.Add(1)
 			stall.RecordError(synthID, err.Error())
 			continue
+		}
+		if salvaged {
+			postBoardFinding(ctx, b, fmt.Sprintf("salvaged partial diff from %s (%d bytes) after: %s", synthID, len(patch), truncateError(err.Error(), 160)))
 		}
 		if wres.Submitted {
 			accepted.Add(1)

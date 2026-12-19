@@ -202,7 +202,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total LLM HTTP timeout for fast agent workers")
 	firstByteTimeout := fs.Duration("first-byte-timeout", fastagent.DefaultFirstByteTimeout, "first-byte SSE idle timeout waiting for chunk 1 on fast agent workers")
 	chunkTimeout := fs.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout for fast agent workers")
-	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 3 coordinator, 30 integrator/single)")
+	maxTurns := fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 25 workers, 32 tournament builders, 3 coordinator, 30 integrator/single)")
 	withTestWriter := fs.Bool("with-test-writer", true, "spawn a parallel test-writer worker in collab mode when repo has zero *_test.go files")
 	withSpecAuditor := fs.Bool("with-spec-auditor", true, "run a fast adversarial spec auditor (w-review) after contract tests pass in collab mode")
 	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
@@ -218,6 +218,7 @@ func runSwarm(ctx context.Context, args []string) error {
 	maxTokens := fs.Int64("max-tokens", 0, "optional token budget (0 = unlimited)")
 	timeout := fs.Duration("timeout", 15*time.Minute, "wall-clock timeout")
 	wallBudget := fs.Duration("wall-budget", 0, "optional explicit wall-time budget for per-phase deadline partitioning (e.g. 460s; defaults to --timeout)")
+	stragglerGrace := fs.Duration("straggler-grace", orchestrator.DefaultStragglerGrace, "grace period before cancelling straggler builders once quorum (>=2 patches + w-test) is reached in 3+ builder tournaments (0 disables)")
 	liveBoardURL := fs.String("live-board-url", os.Getenv("AX_SWARM_LIVE_BOARD_URL"), "optional in-cluster live swarm board base URL passed to workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090)")
 	boardAdminURL := fs.String("board-admin-url", os.Getenv("AX_SWARM_BOARD_ADMIN_URL"), "optional local/admin URL for registering swarm boards (e.g. http://127.0.0.1:18090; defaults to --live-board-url)")
 	boardAdminToken := fs.String("board-admin-token", os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"), "optional admin bearer token for swarm board registration")
@@ -433,6 +434,7 @@ func runSwarm(ctx context.Context, args []string) error {
 		MaxTokens:           *maxTokens,
 		MaxWallClock:        *timeout,
 		WallBudget:          *wallBudget,
+		StragglerGrace:      max(*stragglerGrace, 0),
 		WithTestWriter:      &withTW,
 		WithSpecAuditor:     &withSA,
 		StopOnFirstPass:     &stopFirst,

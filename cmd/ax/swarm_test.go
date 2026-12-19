@@ -322,3 +322,40 @@ func TestAXSwarmCLIHeterogeneousFlags(t *testing.T) {
 		t.Fatalf("spec-2 got (%q, %q), want (gemini-4-neon, agy)", gotModels["spec-2"], gotAgents["spec-2"])
 	}
 }
+
+func TestAXSwarmCLIStragglerGraceFlag(t *testing.T) {
+	sc := startTestSwarmCLI(t, func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		fixed := "package greeter\n\nfunc Greet(name string) string { return \"hello \" + name }\n"
+		if err := os.WriteFile(filepath.Join(task.WorkDir, "greet.go"), []byte(fixed), 0o644); err != nil {
+			return orchestrator.WorkerResult{}, err
+		}
+		return orchestrator.WorkerResult{Summary: "fixed", Tokens: 50}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	taskDir := writeSampleTaskDir(t)
+	var stdout, stderr bytes.Buffer
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-grace-0",
+		"--dir", taskDir,
+		"--mode", "tournament",
+		"--workers", "2",
+		"--straggler-grace", "0",
+		"--with-test-writer=false",
+		"--with-spec-auditor=false",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("ax swarm run --straggler-grace 0: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
+		"--id", "cli-grace-neg",
+		"--dir", taskDir,
+		"--mode", "tournament",
+		"--straggler-grace", "-5s",
+	}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for negative --straggler-grace")
+	}
+}

@@ -891,6 +891,10 @@ func (s *Service) executeSwarm(
 	}
 
 	wallBudget := time.Duration(req.GetWallBudgetSeconds()) * time.Second
+	stragglerGrace := orchestrator.DefaultStragglerGrace
+	if req.StragglerGraceSeconds != nil {
+		stragglerGrace = time.Duration(req.GetStragglerGraceSeconds()) * time.Second
+	}
 	maxWall := time.Duration(req.GetTimeoutSeconds()) * time.Second
 	if maxWall <= 0 {
 		if wallBudget > 0 {
@@ -961,6 +965,7 @@ func (s *Service) executeSwarm(
 		MaxTokens:           req.GetBudgetTokens(),
 		MaxWallClock:        maxWall,
 		WallBudget:          wallBudget,
+		StragglerGrace:      stragglerGrace,
 		WithTestWriter:      &withTW,
 		WithSpecAuditor:     &withSA,
 		StopOnFirstPass:     &stopFirst,
@@ -1250,7 +1255,11 @@ func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator
 
 	msg := fmt.Sprintf("finished (role=%s tokens=%d)", task.Role, wres.Tokens)
 	if err != nil {
-		msg = fmt.Sprintf("failed (role=%s tokens=%d): %v", task.Role, wres.Tokens, err)
+		if wres.Partial && strings.TrimSpace(wres.Patch) != "" {
+			msg = fmt.Sprintf("partial (role=%s tokens=%d salvaged=true patch_bytes=%d): %v", task.Role, wres.Tokens, len(wres.Patch), err)
+		} else {
+			msg = fmt.Sprintf("failed (role=%s tokens=%d): %v", task.Role, wres.Tokens, err)
+		}
 	} else if s := strings.TrimSpace(wres.Summary); s != "" {
 		if len(s) > 200 {
 			s = s[:200] + "..."
@@ -1383,6 +1392,9 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 	}
 	if req.GetMaxTurns() < 0 {
 		return errors.New("max_turns must be non-negative")
+	}
+	if req.StragglerGraceSeconds != nil && req.GetStragglerGraceSeconds() < 0 {
+		return errors.New("straggler_grace_seconds must be non-negative")
 	}
 	if req.MaxRetries != nil && req.GetMaxRetries() < 0 {
 		return errors.New("max_retries must be non-negative")

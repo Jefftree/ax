@@ -172,6 +172,7 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		thinkingLevelWorker = fs.String("thinking-level-worker", "", "Gemini thinking level for parallel workers")
 		budgetTokens        = fs.Int64("budget-tokens", 0, "hard cumulative token budget (0 = unlimited)")
 		wallBudget          = fs.Duration("wall-budget", 0, "wall-clock budget for phase partitioning (e.g. 460s)")
+		stragglerGrace      = fs.Duration("straggler-grace", 30*time.Second, "grace period before cancelling straggler builders once quorum is reached in 3+ builder tournaments (0 disables)")
 		timeout             = fs.Duration("timeout", 0, "hard wall-clock timeout (e.g. 15m)")
 		withTestWriter      = fs.Bool("with-test-writer", true, "spawn parallel test-writer worker")
 		withSpecAuditor     = fs.Bool("with-spec-auditor", true, "run adversarial spec auditor in collab mode")
@@ -180,7 +181,7 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		preferTournament    = fs.Bool("prefer-tournament", false, "when --mode=auto, route non-single tasks to tournament")
 		autoSingleThreshold = fs.Int("auto-single-threshold", 0, "auto-single byte threshold for small Go repos")
 		maxRetries          = fs.Int("max-retries", -1, "max retries per worker on gate rejection (<0 uses server default)")
-		maxTurns            = fs.Int("max-turns", 0, "max LLM turns per worker")
+		maxTurns            = fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 32 tournament builders, 25 workers, 30 integrator/single)")
 		workspaceName       = fs.String("workspace", "", "optional pre-created AX Workspace name")
 		verifyCmd           = fs.String("verify", "", "verification shell command")
 		fastCheck           = fs.String("fast-check", "", "optional fast pre-check shell command")
@@ -269,6 +270,16 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 	if visited["stop-on-first-pass"] {
 		v := *stopOnFirstPass
 		req.StopOnFirstPass = &v
+	}
+	if visited["straggler-grace"] {
+		if *stragglerGrace < 0 {
+			return errors.New("--straggler-grace must be non-negative")
+		}
+		sec := int32(stragglerGrace.Seconds())
+		if *stragglerGrace > 0 && sec == 0 {
+			sec = 1
+		}
+		req.StragglerGraceSeconds = &sec
 	}
 	if *maxRetries >= 0 {
 		v := int32(*maxRetries)
