@@ -535,7 +535,7 @@ func (o *Orchestrator) runTournament(
 	phase1Ctx := ctx
 	cancelPhase1 := func() {}
 	if pb.enabled {
-		phase1Ctx, cancelPhase1 = withPhaseTimeout(ctx, pb.tournamentPhase1Timeout(time.Now()))
+		phase1Ctx, cancelPhase1 = withPhaseTimeout(ctx, pb.tournamentPhase1Timeout(time.Now(), o.hasEscalation()))
 	}
 	defer cancelPhase1()
 

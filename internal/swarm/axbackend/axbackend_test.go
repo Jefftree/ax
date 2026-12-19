@@ -830,7 +830,7 @@ func TestAXBackendPerRoleAgentRouting(t *testing.T) {
 		Gateway:             "gemini-gw",
 		Agent:               "fast",
 		Model:               "gemini-2.5-flash",
-		ModelCoordinator:    "gemini-2.5-pro",
+		ModelCoordinator:    "gemini-3.1-pro-low",
 		ModelWorker:         "gemini-2.5-flash",
 		ThinkingLevel:       "MEDIUM",
 		ThinkingLevelWorker: "LOW",
@@ -936,17 +936,17 @@ func TestAXBackendPerRoleAgentRouting(t *testing.T) {
 	}
 	// Verify agy base session received ModelCoordinator and AGY_MODEL env.
 	agyBase := baseAgents["agy"]
-	if agyBase.GetModel() != "gemini-2.5-pro" {
-		t.Fatalf("agy base model = %q, want gemini-2.5-pro", agyBase.GetModel())
+	if agyBase.GetModel() != "gemini-3.1-pro-low" {
+		t.Fatalf("agy base model = %q, want gemini-3.1-pro-low", agyBase.GetModel())
 	}
 	sawAgyEnv := false
 	for _, e := range agyBase.GetEnv() {
-		if e.GetName() == "AGY_MODEL" && e.GetValue() == "gemini-2.5-pro" {
+		if e.GetName() == "AGY_MODEL" && e.GetValue() == "gemini-3.1-pro-low" {
 			sawAgyEnv = true
 		}
 	}
 	if !sawAgyEnv {
-		t.Fatalf("agy base session missing AGY_MODEL=gemini-2.5-pro, got env=%v", agyBase.GetEnv())
+		t.Fatalf("agy base session missing AGY_MODEL=gemini-3.1-pro-low, got env=%v", agyBase.GetEnv())
 	}
 	if len(mock.forkReqs) != 5 {
 		t.Fatalf("forkReqs = %d, want 5", len(mock.forkReqs))
@@ -955,14 +955,14 @@ func TestAXBackendPerRoleAgentRouting(t *testing.T) {
 	if len(mock.sendReqs) != 3 {
 		t.Fatalf("sendReqs = %d, want 3 (only non-fast roles)", len(mock.sendReqs))
 	}
-	// Verify fast auditor ExecSession received --allow-text-only, --max-turns 4, --model gemini-2.5-pro, --thinking-level MEDIUM, and no --preflight.
+	// Verify fast auditor ExecSession received --allow-text-only, --max-turns 4, --model gemini-3.1-pro-low, --thinking-level MEDIUM, and no --preflight.
 	var fastAuditorCmd string
 	for _, ec := range mock.execCalls {
 		if ec.stdin == "audit fast" {
 			fastAuditorCmd = strings.Join(ec.command, " ")
 		}
 	}
-	for _, want := range []string{"--allow-text-only", "--max-turns 4", "--model gemini-2.5-pro", "--thinking-level MEDIUM"} {
+	for _, want := range []string{"--allow-text-only", "--max-turns 4", "--model gemini-3.1-pro-low", "--thinking-level MEDIUM"} {
 		if !strings.Contains(fastAuditorCmd, want) {
 			t.Errorf("fast auditor cmd missing %q: %s", want, fastAuditorCmd)
 		}
@@ -1012,11 +1012,11 @@ func TestAXBackendHeterogeneousModelsAndRoleModels(t *testing.T) {
 	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b2", Role: "builder", Agent: "fast", Model: "gemini-4-neon", Prompt: "p2", WorkDir: dir}); err != nil {
 		t.Fatal(err)
 	}
-	// Two agy builders with different models get DISTINCT agy base sessions + AGY_MODEL env vars.
-	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b3", Role: "builder", Agent: "agy", Model: "gemini-3-flash-preview", Prompt: "p3", WorkDir: dir}); err != nil {
+	// Two agy builders with different valid agy ACP models get DISTINCT agy base sessions + AGY_MODEL env vars.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b3", Role: "builder", Agent: "agy", Model: "gemini-3.1-pro-low", Prompt: "p3", WorkDir: dir}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b4", Role: "builder", Agent: "agy", Model: "gemini-4-neon", Prompt: "p4", WorkDir: dir}); err != nil {
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b4", Role: "builder", Agent: "agy", Model: "gemini-4-neon-low", Prompt: "p4", WorkDir: dir}); err != nil {
 		t.Fatal(err)
 	}
 	// Integrator and auditor resolve ModelIntegrator and ModelAuditor when task.Model is empty.
@@ -1043,7 +1043,7 @@ func TestAXBackendHeterogeneousModelsAndRoleModels(t *testing.T) {
 			agyModels[req.GetModel()] = agyEnv
 		}
 	}
-	if agyModels["gemini-3-flash-preview"] != "gemini-3-flash-preview" || agyModels["gemini-4-neon"] != "gemini-4-neon" {
+	if agyModels["gemini-3.1-pro-low"] != "gemini-3.1-pro-low" || agyModels["gemini-4-neon-low"] != "gemini-4-neon-low" {
 		t.Fatalf("unexpected agy base session models/AGY_MODEL: %v", agyModels)
 	}
 
@@ -1307,5 +1307,116 @@ func TestAXBackendBuilderExcludesLiveOraclesAndIntegratorDisablesOracle(t *testi
 		if strings.Contains(diffStr, oracleFile) {
 			t.Fatalf("expected %s excluded from gitBuilderDiffScript output, got:\n%s", oracleFile, diffStr)
 		}
+	}
+}
+
+func TestAXBackendAgyACPModelGuard(t *testing.T) {
+	cases := []struct {
+		agent string
+		in    string
+		want  string
+	}{
+		// REST-only Gemini IDs cleared for agy so agy falls back to its default (gemini-3.1-pro-low).
+		{"agy", "gemini-3-flash-preview", ""},
+		{"agy", "gemini-2.5-pro", ""},
+		{"agy", "gemini-2.5-flash", ""},
+		{"agy", "gemini-flash-latest", ""},
+		{"agy", "gemini-pro-latest", ""},
+		{"agy", "gemini-4-neon", ""},
+		{"agy", "models/gemini-3-flash-preview", ""},
+		// Valid agy ACP effort-suffixed IDs preserved verbatim.
+		{"agy", "gemini-3.1-pro-low", "gemini-3.1-pro-low"},
+		{"agy", "gemini-3.8-flash-medium", "gemini-3.8-flash-medium"},
+		{"agy", "gemini-4-neon-low", "gemini-4-neon-low"},
+		{"agy", "gemini-4-carbon-low", "gemini-4-carbon-low"},
+		// fast preserves all REST IDs untouched.
+		{"fast", "gemini-3-flash-preview", "gemini-3-flash-preview"},
+		{"fast", "gemini-2.5-flash", "gemini-2.5-flash"},
+		// Other harnesses (claude/codex) drop inherited Gemini IDs while preserving native IDs.
+		{"claude", "gemini-3-flash-preview", ""},
+		{"claude", "claude-sonnet-4-6", "claude-sonnet-4-6"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeModelForAgent(tc.agent, tc.in); got != tc.want {
+			t.Errorf("sanitizeModelForAgent(%q, %q) = %q, want %q", tc.agent, tc.in, got, tc.want)
+		}
+	}
+
+	// End-to-end session creation: default fast model gemini-3-flash-preview + REST AGY_MODEL env
+	// must NOT leak into agy CreateSessionRequest.Model or AGY_MODEL, while explicit valid agy ACP
+	// models are forwarded cleanly.
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"fast ok\",\"tokens\":20}\n"
+	dir := makeStarterDir(t)
+
+	b, err := New(Config{
+		AXClient:           axClient,
+		AgentClient:        agentClient,
+		Gateway:            "gemini-gw",
+		Agent:              "fast",
+		Model:              "gemini-3-flash-preview",
+		ModelWorker:        "gemini-3-flash-preview",
+		Env:                map[string]string{"AGY_MODEL": "gemini-3-flash-preview", "KEEP_ME": "1"},
+		Image:              "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		UseFork:            true,
+		ReconnectBaseDelay: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// b1 (fast) keeps gemini-3-flash-preview.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b1", Role: "builder", Agent: "fast", Prompt: "p1", WorkDir: dir}); err != nil {
+		t.Fatalf("b1 fast: %v", err)
+	}
+	// b3 (agy, no explicit task.Model -> inherits gemini-3-flash-preview) clears model & strips REST AGY_MODEL.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b3", Role: "builder", Agent: "agy", Prompt: "p3", WorkDir: dir}); err != nil {
+		t.Fatalf("b3 agy default: %v", err)
+	}
+	// b4 (agy, explicit valid ACP ID) keeps gemini-3.8-flash-medium in both Model and AGY_MODEL.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{WorkerID: "b4", Role: "builder", Agent: "agy", Model: "gemini-3.8-flash-medium", Prompt: "p4", WorkDir: dir}); err != nil {
+		t.Fatalf("b4 agy explicit: %v", err)
+	}
+
+	var defaultAgyReq, explicitAgyReq *v1alpha1.CreateSessionRequest
+	for _, req := range mock.createReqs {
+		if req.GetAgent() != "agy" {
+			continue
+		}
+		if req.GetModel() == "" {
+			defaultAgyReq = req
+		} else if req.GetModel() == "gemini-3.8-flash-medium" {
+			explicitAgyReq = req
+		} else {
+			t.Fatalf("unexpected agy CreateSessionRequest model %q", req.GetModel())
+		}
+	}
+	if defaultAgyReq == nil {
+		t.Fatalf("expected default agy CreateSessionRequest with empty Model, got %+v", mock.createReqs)
+	}
+	var sawKeep bool
+	for _, e := range defaultAgyReq.GetEnv() {
+		if e.GetName() == "AGY_MODEL" {
+			t.Fatalf("default agy request leaked AGY_MODEL=%q", e.GetValue())
+		}
+		if e.GetName() == "KEEP_ME" && e.GetValue() == "1" {
+			sawKeep = true
+		}
+	}
+	if !sawKeep {
+		t.Fatalf("default agy request dropped unrelated env var KEEP_ME: %+v", defaultAgyReq.GetEnv())
+	}
+	if explicitAgyReq == nil {
+		t.Fatalf("expected explicit agy CreateSessionRequest with gemini-3.8-flash-medium")
+	}
+	var sawExplicitEnv bool
+	for _, e := range explicitAgyReq.GetEnv() {
+		if e.GetName() == "AGY_MODEL" && e.GetValue() == "gemini-3.8-flash-medium" {
+			sawExplicitEnv = true
+		}
+	}
+	if !sawExplicitEnv {
+		t.Fatalf("explicit agy request missing AGY_MODEL=gemini-3.8-flash-medium, got %+v", explicitAgyReq.GetEnv())
 	}
 }

@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	DefaultEquivOracleMaxTurns = 10
+	DefaultEquivOracleMaxTurns = 14
 	equivEvalCmdTimeout        = 45 * time.Second
 	maxEquivSynthSnippetBytes  = 8192
 )
@@ -96,11 +96,16 @@ func (o *Orchestrator) startEquivOracle(
 			MaxTurns:       DefaultEquivOracleMaxTurns,
 		})
 		budget.AddWorkerResult("w-equiv", CostModelHint(o.cfg.ModelWorker, twAgent), wres)
-		if err != nil {
+		if err != nil && strings.TrimSpace(wres.Patch) == "" {
 			ch <- testWriterOutcome{err: err}
 			return
 		}
-		content, cerr := extractEquivTest(ctx, wt, wres.Patch, origTestFiles)
+		extractCtx, extractCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		content, cerr := extractEquivTest(extractCtx, wt, wres.Patch, origTestFiles)
+		extractCancel()
+		if cerr != nil && err != nil {
+			cerr = err
+		}
 		ch <- testWriterOutcome{content: content, err: cerr}
 	}()
 	return ch
