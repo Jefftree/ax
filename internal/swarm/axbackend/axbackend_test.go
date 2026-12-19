@@ -500,16 +500,19 @@ func TestAXBackendFastAgent(t *testing.T) {
 		t.Fatalf("expected 2 exec calls (fast agent + git diff), got %d", len(mock.execCalls))
 	}
 	cmdStr := strings.Join(mock.execCalls[0].command, " ")
-	for _, want := range []string{"ax-swarm-agent", "--model gemini-2.5-flash", "--temp 0.3", "--preflight go test ./...", "--prompt-file -"} {
+	for _, want := range []string{"ax-swarm-agent", "--model gemini-2.5-flash", "--temp 0.3", "--max-turns 25", "--preflight go test ./...", "--prompt-file -"} {
 		if !strings.Contains(cmdStr, want) {
 			t.Errorf("fast exec command missing %q: %s", want, cmdStr)
 		}
+	}
+	if strings.Contains(cmdStr, "--allow-text-only") {
+		t.Errorf("worker should not receive --allow-text-only: %s", cmdStr)
 	}
 	if mock.execCalls[0].stdin != "implement foo" {
 		t.Errorf("fast exec stdin = %q, want %q", mock.execCalls[0].stdin, "implement foo")
 	}
 
-	// Coordinator should use ModelCoordinator and omit --preflight.
+	// Coordinator should use ModelCoordinator, --allow-text-only, --max-turns 3, and omit --preflight.
 	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
 		WorkerID: "coordinator",
 		Role:     "coordinator",
@@ -525,8 +528,40 @@ func TestAXBackendFastAgent(t *testing.T) {
 	if !strings.Contains(coordCmd, "--max-turns 3") {
 		t.Errorf("coordinator missing --max-turns 3: %s", coordCmd)
 	}
+	if !strings.Contains(coordCmd, "--allow-text-only") {
+		t.Errorf("coordinator missing --allow-text-only: %s", coordCmd)
+	}
 	if strings.Contains(coordCmd, "--preflight") {
 		t.Errorf("coordinator should not receive --preflight: %s", coordCmd)
+	}
+
+	// Integrator defaults to --max-turns 30 without --allow-text-only.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "integrator-r1",
+		Role:     "integrator",
+		Prompt:   "repair",
+		WorkDir:  dir,
+	}); err != nil {
+		t.Fatalf("integrator RunWorker fast failed: %v", err)
+	}
+	integCmd := strings.Join(mock.execCalls[4].command, " ")
+	if !strings.Contains(integCmd, "--max-turns 30") || strings.Contains(integCmd, "--allow-text-only") {
+		t.Errorf("unexpected integrator flags: %s", integCmd)
+	}
+
+	// test-writer omits --preflight and --allow-text-only, and respects explicit task.MaxTurns.
+	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
+		WorkerID: "w-test",
+		Role:     "test-writer",
+		Prompt:   "write tests",
+		WorkDir:  dir,
+		MaxTurns: 18,
+	}); err != nil {
+		t.Fatalf("test-writer RunWorker fast failed: %v", err)
+	}
+	twCmd := strings.Join(mock.execCalls[6].command, " ")
+	if !strings.Contains(twCmd, "--max-turns 18") || strings.Contains(twCmd, "--preflight") || strings.Contains(twCmd, "--allow-text-only") {
+		t.Errorf("unexpected test-writer flags: %s", twCmd)
 	}
 }
 

@@ -61,14 +61,14 @@ func (o *Orchestrator) planContractFirst(
 	g *gate.Gate,
 	budget *BudgetTracker,
 	boardURL, token string,
-) []SubtaskSpec {
+) ([]SubtaskSpec, string, string) {
 	if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
-		return nil
+		return nil, "", ""
 	}
 	baseSHA := g.BaseSHA()
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 	if err != nil {
-		return nil
+		return nil, "", ""
 	}
 	defer removeWorktree(o.cfg.RepoDir, wt)
 
@@ -87,17 +87,18 @@ func (o *Orchestrator) planContractFirst(
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.cfg.ThinkingLevel,
+		MaxTurns:       o.maxTurnsForRole("coordinator"),
 	})
 	budget.AddResult(wres)
 	if err != nil {
 		postCoordinatorFallback(ctx, b, "coordinator error: "+err.Error())
-		return nil
+		return nil, "", ""
 	}
 
 	plan, err := parseContractPlan(wres.Summary)
 	if err != nil {
 		postCoordinatorFallback(ctx, b, "invalid coordinator JSON: "+err.Error())
-		return nil
+		return nil, "", ""
 	}
 
 	var committedPath string
@@ -116,7 +117,7 @@ func (o *Orchestrator) planContractFirst(
 			DependsOn:  ct.DependsOn,
 		})
 	}
-	return out
+	return out, plan.SharedTypes, committedPath
 }
 
 func postCoordinatorFallback(ctx context.Context, b board.Store, reason string) {

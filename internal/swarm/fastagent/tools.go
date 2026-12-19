@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -175,6 +176,9 @@ type toolOutcome struct {
 	mutated    bool
 	cmd        string
 	cmdSuccess bool
+	exitCode   int
+	stderr     string
+	output     string
 }
 
 // executeParallel runs all non-"done" function calls concurrently and returns
@@ -480,7 +484,7 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 	if strings.TrimSpace(args.Cmd) == "" {
 		return toolOutcome{name: "run_cmd", response: map[string]any{"error": "cmd is required"}}
 	}
-	exitCode, out, timedOut := t.execShell(ctx, ensureGoTestTimeout(args.Cmd), t.cmdTimeout)
+	exitCode, out, stderrOut, timedOut := t.execShellWithStderr(ctx, ensureGoTestTimeout(args.Cmd), t.cmdTimeout)
 	resp := map[string]any{
 		"exit_code": exitCode,
 		"output":    out,
@@ -493,6 +497,9 @@ func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {
 		response:   resp,
 		cmd:        args.Cmd,
 		cmdSuccess: exitCode == 0 && !timedOut,
+		exitCode:   exitCode,
+		stderr:     stderrOut,
+		output:     out,
 	}
 }
 
@@ -505,7 +512,29 @@ func ensureGoTestTimeout(command string) string {
 	return goTestCmdRe.ReplaceAllString(command, "${1}${2} -timeout 15s${3}")
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func (t *toolbox) execShell(ctx context.Context, command string, timeout time.Duration) (int, string, bool) {
+	code, out, _, timedOut := t.execShellWithStderr(ctx, command, timeout)
+	return code, out, timedOut
+}
+
+func (t *toolbox) execShellWithStderr(ctx context.Context, command string, timeout time.Duration) (int, string, string, bool) {
 	if timeout <= 0 {
 		timeout = t.cmdTimeout
 	}
@@ -522,26 +551,27 @@ func (t *toolbox) execShell(ctx context.Context, command string, timeout time.Du
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	cmd.WaitDelay = 2 * time.Second
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	var combined, stderrBuf lockedBuffer
+	cmd.Stdout = &combined
+	cmd.Stderr = io.MultiWriter(&combined, &stderrBuf)
 	err := cmd.Run()
 
-	out := truncateHeadTail(buf.String(), maxCmdOutBytes)
+	out := truncateHeadTail(combined.String(), maxCmdOutBytes)
+	stderrOut := truncateHeadTail(stderrBuf.String(), maxCmdOutBytes)
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return 124, out + fmt.Sprintf("\n[command timed out after %s]", timeout), true
+		return 124, out + fmt.Sprintf("\n[command timed out after %s]", timeout), stderrOut, true
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode(), out, false
+			return exitErr.ExitCode(), out, stderrOut, false
 		}
 		if out != "" {
 			out += "\n"
 		}
-		return 1, out + err.Error(), false
+		return 1, out + err.Error(), stderrOut, false
 	}
-	return 0, out, false
+	return 0, out, stderrOut, false
 }
 
 func truncateHeadTail(s string, maxBytes int) string {

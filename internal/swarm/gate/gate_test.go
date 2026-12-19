@@ -202,3 +202,100 @@ diff --git a/foo.go b/foo.go
 		t.Fatalf("expected non-Go repo allowed, got %v", err)
 	}
 }
+
+func TestGateRankBySpeedOrderingAndCap(t *testing.T) {
+	t.Run("ranks by VerifyCmd runtime and posts timing to board", func(t *testing.T) {
+		repo := initTestRepo(t, map[string]string{"delay.txt": "0.15\n"})
+		b := board.NewMemoryStore()
+		defer b.Close()
+
+		g, err := New(context.Background(), Config{
+			RepoDir:     repo,
+			Mode:        ModeSpeculative,
+			RankBySpeed: true,
+			VerifyCmd:   []string{"bash", "-c", "sleep $(cat delay.txt)"},
+			Board:       b,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		slowPatch := makePatch(t, repo, "delay.txt", "0.20\n")
+		fastPatch := makePatch(t, repo, "delay.txt", "0.01\n")
+
+		resSlow := g.Submit(context.Background(), Submission{Worker: "spec-1", Patch: slowPatch, Summary: "slow"})
+		resFast := g.Submit(context.Background(), Submission{Worker: "spec-2", Patch: fastPatch, Summary: "fast"})
+		if !resSlow.Accepted || !resFast.Accepted {
+			t.Fatalf("expected both accepted: slow=%+v fast=%+v", resSlow, resFast)
+		}
+		if resFast.Score <= resSlow.Score {
+			t.Fatalf("expected fast score (%f) > slow score (%f)", resFast.Score, resSlow.Score)
+		}
+		if resFast.Score >= 0.999 || resSlow.Score >= 0.999 {
+			t.Fatalf("expected speed scores strictly < 0.999, got fast=%f slow=%f", resFast.Score, resSlow.Score)
+		}
+		if resFast.Runtime <= 0 || resSlow.Runtime <= resFast.Runtime {
+			t.Fatalf("unexpected runtimes: fast=%s slow=%s", resFast.Runtime, resSlow.Runtime)
+		}
+		best := g.Best()
+		if best == nil || best.Worker != "spec-2" {
+			t.Fatalf("expected spec-2 on top of leaderboard, got %+v", best)
+		}
+		findings, err := b.Read(context.Background(), 0, board.Filter{Kind: board.KindFinding})
+		if err != nil || len(findings) != 2 {
+			t.Fatalf("expected 2 findings, got %+v (err=%v)", findings, err)
+		}
+		if !strings.Contains(findings[0].Body, "spec-1: PASS in ") || !strings.Contains(findings[1].Body, "spec-2: PASS in ") {
+			t.Fatalf("expected PASS timing in findings, got %q and %q", findings[0].Body, findings[1].Body)
+		}
+	})
+
+	t.Run("ranks Go benchmarks by ns/op", func(t *testing.T) {
+		repo := initTestRepo(t, map[string]string{
+			"go.mod": "module example.com/spd\n\ngo 1.22\n",
+			"work.go": `package spd
+
+import "time"
+
+func Work() { time.Sleep(5 * time.Millisecond) }
+`,
+			"work_test.go": `package spd
+
+import "testing"
+
+func TestWork(t *testing.T) { Work() }
+
+func BenchmarkWork(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		Work()
+	}
+}
+`,
+		})
+		g, err := New(context.Background(), Config{
+			RepoDir:     repo,
+			Mode:        ModeSpeculative,
+			RankBySpeed: true,
+			VerifyCmd:   []string{"go", "test", "./..."},
+			Env:         []string{"GOTOOLCHAIN=local"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		slowPatch := makePatch(t, repo, "work.go", "package spd\n\nimport \"time\"\n\nfunc Work() { time.Sleep(40 * time.Millisecond) }\n")
+		fastPatch := makePatch(t, repo, "work.go", "package spd\n\nimport \"time\"\n\nfunc Work() { time.Sleep(2 * time.Millisecond) }\n")
+
+		resSlow := g.Submit(context.Background(), Submission{Worker: "spec-1", Patch: slowPatch})
+		resFast := g.Submit(context.Background(), Submission{Worker: "spec-2", Patch: fastPatch})
+		if !resSlow.Accepted || !resFast.Accepted {
+			t.Fatalf("expected both accepted: slow=%+v fast=%+v", resSlow, resFast)
+		}
+		if resFast.Score <= resSlow.Score || resFast.Score >= 0.999 {
+			t.Fatalf("unexpected bench scores: fast=%f (%s) slow=%f (%s)", resFast.Score, resFast.Runtime, resSlow.Score, resSlow.Runtime)
+		}
+		if !strings.Contains(resFast.Output, "BenchmarkWork") || g.Best().Worker != "spec-2" {
+			t.Fatalf("expected BenchmarkWork output and spec-2 best, got best=%+v out=%q", g.Best(), resFast.Output)
+		}
+	})
+}

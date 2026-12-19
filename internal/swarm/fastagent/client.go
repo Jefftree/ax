@@ -35,7 +35,7 @@ import (
 const (
 	DefaultBaseURL         = "https://generativelanguage.googleapis.com"
 	DefaultModel           = "gemini-2.5-pro"
-	DefaultMaxOutputTokens = 16384
+	DefaultMaxOutputTokens = 65536
 	DefaultRequestTimeout  = 120 * time.Second
 	defaultMaxHTTPRetries  = 2
 	defaultRetryBaseDelay  = 500 * time.Millisecond
@@ -175,6 +175,7 @@ type ThinkingConfig struct {
 type GenerateResponse struct {
 	Candidates    []Candidate    `json:"candidates"`
 	UsageMetadata *UsageMetadata `json:"usageMetadata,omitempty"`
+	FinishReason  string         `json:"finishReason,omitempty"`
 }
 
 // Candidate is a single generated response candidate.
@@ -338,6 +339,9 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 	}
 	if len(out.Candidates) == 0 {
 		return nil, 0, false, errors.New("gemini API returned no candidates")
+	}
+	if out.Candidates[0].FinishReason != "" {
+		out.FinishReason = out.Candidates[0].FinishReason
 	}
 	return &out, 0, false, nil
 }

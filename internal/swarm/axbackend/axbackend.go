@@ -44,11 +44,13 @@ import (
 )
 
 const (
-	defaultReconnectBaseDelay = 200 * time.Millisecond
-	maxReconnectDelay         = 5 * time.Second
-	defaultSessionTTLSeconds  = 600
-	maxWorkerStderrBytes      = 16 * 1024
-	coordinatorFastMaxTurns   = 3
+	defaultReconnectBaseDelay     = 200 * time.Millisecond
+	maxReconnectDelay             = 5 * time.Second
+	defaultSessionTTLSeconds      = 600
+	maxWorkerStderrBytes          = 16 * 1024
+	defaultWorkerFastMaxTurns     = 25
+	coordinatorFastMaxTurns       = 3
+	defaultIntegratorFastMaxTurns = 30
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
@@ -75,6 +77,7 @@ type Config struct {
 	ThinkingBudget     *int
 	ThinkingLevel      string
 	RequestTimeout     time.Duration
+	MaxTurns           int
 	FastAgentBin       string
 	FastPreflight      string
 	Log                io.Writer
@@ -505,8 +508,28 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	if b.cfg.RequestTimeout > 0 {
 		args = append(args, "--req-timeout", b.cfg.RequestTimeout.String())
 	}
+	maxTurns := task.MaxTurns
+	if maxTurns <= 0 {
+		switch task.Role {
+		case "coordinator":
+			maxTurns = coordinatorFastMaxTurns
+		case "integrator", "single":
+			if b.cfg.MaxTurns > 0 {
+				maxTurns = b.cfg.MaxTurns
+			} else {
+				maxTurns = defaultIntegratorFastMaxTurns
+			}
+		default:
+			if b.cfg.MaxTurns > 0 {
+				maxTurns = b.cfg.MaxTurns
+			} else {
+				maxTurns = defaultWorkerFastMaxTurns
+			}
+		}
+	}
+	args = append(args, "--max-turns", strconv.Itoa(maxTurns))
 	if task.Role == "coordinator" {
-		args = append(args, "--max-turns", strconv.Itoa(coordinatorFastMaxTurns))
+		args = append(args, "--allow-text-only")
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		rem := time.Until(deadline) - 15*time.Second
@@ -518,7 +541,7 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		}
 		args = append(args, "--timeout", rem.Truncate(time.Second).String())
 	}
-	if b.cfg.FastPreflight != "" && task.Role != "coordinator" {
+	if b.cfg.FastPreflight != "" && task.Role != "coordinator" && task.Role != "test-writer" {
 		args = append(args, "--preflight", b.cfg.FastPreflight)
 	}
 

@@ -15,6 +15,7 @@
 package fastagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -515,4 +516,372 @@ func TestThinkingLevelOverridesBudget(t *testing.T) {
 	if DefaultRequestTimeout != 120*time.Second {
 		t.Fatalf("DefaultRequestTimeout=%s, want 120s", DefaultRequestTimeout)
 	}
+}
+
+func TestAgentTextOnlyNudgeAndAllowTextOnly(t *testing.T) {
+	t.Run("nudges worker and succeeds after tool call", func(t *testing.T) {
+		dir := t.TempDir()
+		var sawNudge bool
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+			switch reqNum {
+			case 1:
+				return http.StatusOK, GenerateResponse{
+					Candidates:    []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: "I would edit main.go like this..."}}}}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 50},
+				}
+			case 2:
+				last := body.Contents[len(body.Contents)-1]
+				if len(last.Parts) > 0 && strings.Contains(last.Parts[0].Text, "You returned plain text without calling a tool") {
+					sawNudge = true
+				}
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+						{FunctionCall: &FunctionCall{
+							Name: "write_files",
+							Args: mustRaw(t, map[string]any{
+								"files": []map[string]string{{"path": "out.txt", "content": "applied\n"}},
+							}),
+						}},
+						{FunctionCall: &FunctionCall{
+							Name: "done",
+							Args: mustRaw(t, map[string]string{"summary": "wrote out.txt"}),
+						}},
+					}}}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 60},
+				}
+			default:
+				t.Fatalf("unexpected request %d", reqNum)
+				return http.StatusInternalServerError, "unexpected"
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{Client: client, WorkDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "write out.txt")
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if !sawNudge {
+			t.Fatal("expected text-only nudge on turn 2")
+		}
+		if res.Turns != 2 || res.Summary != "wrote out.txt" || res.Tokens != 110 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "out.txt"))
+		if err != nil || string(data) != "applied\n" {
+			t.Fatalf("out.txt = %q, err=%v", string(data), err)
+		}
+	})
+
+	t.Run("exits on 3rd consecutive text-only response", func(t *testing.T) {
+		dir := t.TempDir()
+		var calls int
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, _ GenerateRequest) (int, any) {
+			calls = reqNum
+			return http.StatusOK, GenerateResponse{
+				Candidates:    []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: "plain-" + strings.Repeat("x", reqNum)}}}}},
+				UsageMetadata: &UsageMetadata{TotalTokenCount: 10},
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{Client: client, WorkDir: dir, MaxTurns: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "do task")
+		if err != nil {
+			t.Fatalf("expected clean exit on 3rd text-only response, got err=%v", err)
+		}
+		if calls != 3 || res.Turns != 3 || res.Summary != "plain-xxx" || res.Tokens != 30 {
+			t.Fatalf("unexpected result: calls=%d res=%+v", calls, res)
+		}
+	})
+
+	t.Run("AllowTextOnly exits immediately on turn 1", func(t *testing.T) {
+		dir := t.TempDir()
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, _ GenerateRequest) (int, any) {
+			if reqNum > 1 {
+				t.Fatalf("unexpected turn %d when AllowTextOnly=true", reqNum)
+			}
+			return http.StatusOK, GenerateResponse{
+				Candidates:    []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: `{"tasks":[]}`}}}}},
+				UsageMetadata: &UsageMetadata{TotalTokenCount: 25},
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{Client: client, WorkDir: dir, AllowTextOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "plan")
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if res.Turns != 1 || res.Summary != `{"tasks":[]}` {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+}
+
+func TestAgentStuckLoopHintAndAbort(t *testing.T) {
+	t.Run("hint at 3 and abort at 5 with accumulated tokens", func(t *testing.T) {
+		dir := t.TempDir()
+		var sawHintAtTurn4 bool
+		// Command fails with the same stderr error plus varying timing suffix (0.001s..0.005s).
+		cmdScript := `n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; echo "compile error: undefined Foo (0.00${n}s)" >&2; exit 2`
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+			if reqNum == 4 {
+				last := body.Contents[len(body.Contents)-1]
+				raw, _ := json.Marshal(last.Parts)
+				if strings.Contains(string(raw), "You repeated the exact same action/error 3 times") {
+					sawHintAtTurn4 = true
+				}
+			}
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+					FunctionCall: &FunctionCall{
+						Name: "run_cmd",
+						Args: mustRaw(t, map[string]string{"cmd": cmdScript}),
+					},
+				}}}}},
+				UsageMetadata: &UsageMetadata{
+					PromptTokenCount:     80,
+					CandidatesTokenCount: 20,
+					TotalTokenCount:      100,
+				},
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{Client: client, WorkDir: dir, MaxTurns: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "fix build")
+		if err == nil || !strings.Contains(err.Error(), "stuck loop detected") {
+			t.Fatalf("expected stuck loop detected error, got err=%v res=%+v", err, res)
+		}
+		if !sawHintAtTurn4 {
+			t.Fatal("expected recovery hint after 3rd identical turn")
+		}
+		if res.Turns != 5 || res.Tokens != 500 || res.PromptTokens != 400 || res.OutputTokens != 100 || res.Error != "stuck loop detected" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("recovers when model changes strategy after turn 3 hint", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, _ GenerateRequest) (int, any) {
+			if reqNum <= 3 {
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
+						FunctionCall: &FunctionCall{
+							Name: "patch_file",
+							Args: mustRaw(t, map[string]string{"path": "a.txt", "old_str": "missing", "new_str": "ok"}),
+						},
+					}}}}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 20},
+				}
+			}
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{
+					{FunctionCall: &FunctionCall{
+						Name: "write_files",
+						Args: mustRaw(t, map[string]any{
+							"files": []map[string]string{{"path": "a.txt", "content": "recovered\n"}},
+						}),
+					}},
+					{FunctionCall: &FunctionCall{
+						Name: "done",
+						Args: mustRaw(t, map[string]string{"summary": "recovered"}),
+					}},
+				}}}},
+				UsageMetadata: &UsageMetadata{TotalTokenCount: 30},
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{Client: client, WorkDir: dir, MaxTurns: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "update a.txt")
+		if err != nil {
+			t.Fatalf("expected recovery, got err=%v", err)
+		}
+		if res.Turns != 4 || res.Summary != "recovered" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+}
+
+func TestFormatInlineStarterFiles64KB(t *testing.T) {
+	dir48 := t.TempDir()
+	body48 := strings.Repeat("a", 48*1024)
+	if err := os.WriteFile(filepath.Join(dir48, "big.go"), []byte(body48), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tb48, err := newToolbox(dir48, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := formatInlineStarterFiles(tb48); !strings.Contains(out, body48) {
+		t.Fatalf("expected 48 KB starter file to be inlined")
+	}
+
+	dir70 := t.TempDir()
+	body70 := strings.Repeat("b", 70*1024)
+	if err := os.WriteFile(filepath.Join(dir70, "huge.go"), []byte(body70), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tb70, err := newToolbox(dir70, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := formatInlineStarterFiles(tb70); strings.Contains(out, body70) {
+		t.Fatalf("expected 70 KB starter file not to be inlined")
+	}
+}
+
+func TestAgentMaxTokensNudgeAndFinishReasonLogging(t *testing.T) {
+	if DefaultMaxOutputTokens != 65536 {
+		t.Fatalf("DefaultMaxOutputTokens = %d, want 65536", DefaultMaxOutputTokens)
+	}
+
+	t.Run("nudges on MAX_TOKENS even when AllowTextOnly and recovers", func(t *testing.T) {
+		dir := t.TempDir()
+		var (
+			sawMaxTokensNudge bool
+			gotMaxOutTokens   int
+			logBuf            bytes.Buffer
+		)
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
+			switch reqNum {
+			case 1:
+				gotMaxOutTokens = body.GenerationConfig.MaxOutputTokens
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{
+						FinishReason: "MAX_TOKENS",
+						Content:      Content{Role: "model", Parts: nil},
+					}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 100},
+				}
+			case 2:
+				last := body.Contents[len(body.Contents)-1]
+				if len(last.Parts) > 0 && strings.Contains(last.Parts[0].Text, "hit MAX_TOKENS before completing or calling a tool") {
+					sawMaxTokensNudge = true
+				}
+				// Ensure previous empty model turn was filled with a non-empty placeholder part.
+				prev := body.Contents[len(body.Contents)-2]
+				if prev.Role != "model" || len(prev.Parts) == 0 {
+					t.Errorf("expected non-empty placeholder model turn before nudge, got %+v", prev)
+				}
+				return http.StatusOK, GenerateResponse{
+					Candidates: []Candidate{{
+						FinishReason: "STOP",
+						Content: Content{Role: "model", Parts: []Part{
+							{FunctionCall: &FunctionCall{
+								Name: "write_files",
+								Args: mustRaw(t, map[string]any{
+									"files": []map[string]string{{"path": "ok.txt", "content": "fixed\n"}},
+								}),
+							}},
+							{FunctionCall: &FunctionCall{
+								Name: "done",
+								Args: mustRaw(t, map[string]string{"summary": "recovered from max_tokens"}),
+							}},
+						}},
+					}},
+					UsageMetadata: &UsageMetadata{TotalTokenCount: 80},
+				}
+			default:
+				t.Fatalf("unexpected request %d", reqNum)
+				return http.StatusInternalServerError, "unexpected"
+			}
+		})
+
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{
+			Client:        client,
+			WorkDir:       dir,
+			AllowTextOnly: true,
+			Log:           &logBuf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "create ok.txt")
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if gotMaxOutTokens != 65536 {
+			t.Fatalf("request maxOutputTokens = %d, want 65536", gotMaxOutTokens)
+		}
+		if !sawMaxTokensNudge {
+			t.Fatal("expected MAX_TOKENS nudge even when AllowTextOnly=true")
+		}
+		if res.Turns != 2 || res.Summary != "recovered from max_tokens" || res.Tokens != 180 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		logOut := logBuf.String()
+		if !strings.Contains(logOut, "finish=MAX_TOKENS") || !strings.Contains(logOut, "finish=STOP") || !strings.Contains(logOut, "nudge=max_tokens") {
+			t.Fatalf("missing finish reason or nudge logs:\n%s", logOut)
+		}
+	})
+
+	t.Run("never treats repeated MAX_TOKENS as done even when AllowTextOnly", func(t *testing.T) {
+		dir := t.TempDir()
+		var calls int
+		srv := newScriptedServer(t, func(reqNum int, _ *http.Request, _ GenerateRequest) (int, any) {
+			calls = reqNum
+			return http.StatusOK, GenerateResponse{
+				Candidates: []Candidate{{
+					FinishReason: "MAX_TOKENS",
+					Content:      Content{Role: "model", Parts: []Part{{Text: "truncated"}}},
+				}},
+				UsageMetadata: &UsageMetadata{TotalTokenCount: 50},
+			}
+		})
+		client, err := NewClient(ClientConfig{BaseURL: srv.URL, RetryBaseDelay: time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent, err := New(Config{
+			Client:        client,
+			WorkDir:       dir,
+			AllowTextOnly: true,
+			MaxTurns:      10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := agent.Run(context.Background(), "write code")
+		if err == nil || !strings.Contains(err.Error(), "MAX_TOKENS") {
+			t.Fatalf("expected MAX_TOKENS error after 2 nudges, got err=%v res=%+v", err, res)
+		}
+		if calls != 3 || res.Turns != 3 || res.Tokens != 150 {
+			t.Fatalf("unexpected calls/result: calls=%d res=%+v", calls, res)
+		}
+	})
 }
