@@ -35,11 +35,12 @@ import (
 )
 
 const (
-	DefaultBaseURL         = "https://generativelanguage.googleapis.com"
-	DefaultModel           = "gemini-2.5-pro"
-	DefaultMaxOutputTokens = 65536
-	DefaultRequestTimeout  = 240 * time.Second
-	DefaultChunkTimeout    = 45 * time.Second
+	DefaultBaseURL          = "https://generativelanguage.googleapis.com"
+	DefaultModel            = "gemini-2.5-pro"
+	DefaultMaxOutputTokens  = 65536
+	DefaultRequestTimeout   = 240 * time.Second
+	DefaultFirstByteTimeout = 90 * time.Second
+	DefaultChunkTimeout     = 45 * time.Second
 
 	defaultMaxHTTPRetries      = 2
 	defaultMaxTimeoutRetries   = 1
@@ -53,7 +54,10 @@ const (
 	maxSSETokenBytes           = 4 * 1024 * 1024
 )
 
-var errChunkIdleTimeout = errors.New("stream chunk idle timeout")
+var (
+	errFirstByteTimeout = errors.New("stream first-byte idle timeout")
+	errChunkIdleTimeout = errors.New("stream chunk idle timeout")
+)
 
 // ClientConfig configures a Gemini REST Client.
 type ClientConfig struct {
@@ -65,6 +69,7 @@ type ClientConfig struct {
 	MaxOutputTokens     int
 	Temperature         *float64
 	Timeout             time.Duration
+	FirstByteTimeout    time.Duration
 	ChunkTimeout        time.Duration
 	DisableStreaming    bool
 	MaxRetries          int
@@ -103,6 +108,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultRequestTimeout
+	}
+	if cfg.FirstByteTimeout <= 0 {
+		cfg.FirstByteTimeout = DefaultFirstByteTimeout
 	}
 	if cfg.ChunkTimeout <= 0 {
 		cfg.ChunkTimeout = DefaultChunkTimeout
@@ -387,14 +395,23 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 	defer cancelStream(nil)
 
 	var (
-		timerMu   sync.Mutex
-		idleTimer *time.Timer
-		stopped   bool
+		timerMu       sync.Mutex
+		idleTimer     *time.Timer
+		stopped       bool
+		sawFirstChunk bool
 	)
-	resetIdle := func() {
+	markFirstChunk := func() {
 		timerMu.Lock()
 		defer timerMu.Unlock()
-		if !stopped && idleTimer != nil {
+		sawFirstChunk = true
+		if !stopped && idleTimer != nil && c.cfg.ChunkTimeout > 0 {
+			idleTimer.Reset(c.cfg.ChunkTimeout)
+		}
+	}
+	resetChunkIdle := func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if !stopped && idleTimer != nil && sawFirstChunk && c.cfg.ChunkTimeout > 0 {
 			idleTimer.Reset(c.cfg.ChunkTimeout)
 		}
 	}
@@ -406,9 +423,23 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 			idleTimer.Stop()
 		}
 	}
-	if c.cfg.ChunkTimeout > 0 {
-		idleTimer = time.AfterFunc(c.cfg.ChunkTimeout, func() {
-			cancelStream(errChunkIdleTimeout)
+	initialTimeout := c.cfg.FirstByteTimeout
+	if initialTimeout <= 0 {
+		initialTimeout = c.cfg.ChunkTimeout
+	}
+	if initialTimeout > 0 {
+		idleTimer = time.AfterFunc(initialTimeout, func() {
+			timerMu.Lock()
+			if stopped {
+				timerMu.Unlock()
+				return
+			}
+			cause := errFirstByteTimeout
+			if sawFirstChunk {
+				cause = errChunkIdleTimeout
+			}
+			timerMu.Unlock()
+			cancelStream(cause)
 		})
 		defer stopIdle()
 	}
@@ -430,6 +461,9 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 		if ctx.Err() != nil {
 			return errFatal, ctx.Err()
 		}
+		if errors.Is(context.Cause(streamCtx), errFirstByteTimeout) {
+			return errTimeout, fmt.Errorf("%s: first-byte idle timeout after %s: %w", prefix, initialTimeout, errFirstByteTimeout)
+		}
 		if errors.Is(context.Cause(streamCtx), errChunkIdleTimeout) {
 			return errTimeout, fmt.Errorf("%s: idle timeout after %s: %w", prefix, c.cfg.ChunkTimeout, errChunkIdleTimeout)
 		}
@@ -445,12 +479,10 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 		return nil, 0, cls, wrapped
 	}
 	defer resp.Body.Close()
-	resetIdle()
-
-	bodyReader := &idleResetReader{r: resp.Body, onBytes: resetIdle}
 
 	if resp.StatusCode != http.StatusOK {
-		body, rerr := io.ReadAll(io.LimitReader(bodyReader, maxErrorBodyBytes+1))
+		errBodyReader := &idleResetReader{r: resp.Body, onBytes: markFirstChunk}
+		body, rerr := io.ReadAll(io.LimitReader(errBodyReader, maxErrorBodyBytes+1))
 		stopIdle()
 		if rerr != nil {
 			cls, wrapped := classifyIOErr("read gemini error response", rerr)
@@ -470,14 +502,16 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(contentType, "text/event-stream") {
-		out, streamCls, serr := parseSSEResponse(bodyReader, reqStart)
+		sseReader := &idleResetReader{r: resp.Body, onBytes: resetChunkIdle}
+		out, streamCls, serr := parseSSEResponse(sseReader, reqStart, markFirstChunk)
 		stopIdle()
 		if serr != nil {
 			if streamCls != errFatal {
 				return nil, 0, streamCls, serr
 			}
 			// Check whether an underlying read/context cancellation caused the scan failure.
-			if ctx.Err() != nil || errors.Is(context.Cause(streamCtx), errChunkIdleTimeout) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) || errors.Is(serr, errStreamRead) {
+			cause := context.Cause(streamCtx)
+			if ctx.Err() != nil || errors.Is(cause, errFirstByteTimeout) || errors.Is(cause, errChunkIdleTimeout) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) || errors.Is(serr, errStreamRead) {
 				cls, wrapped := classifyIOErr("read gemini sse stream", serr)
 				return nil, 0, cls, wrapped
 			}
@@ -487,7 +521,8 @@ func (c *Client) doOnce(ctx context.Context, endpoint string, payload []byte) (*
 	}
 
 	// Automatic fallback for non-streaming JSON responses (application/json mocks or proxies).
-	body, err := io.ReadAll(bodyReader)
+	jsonReader := &idleResetReader{r: resp.Body, onBytes: markFirstChunk}
+	body, err := io.ReadAll(jsonReader)
 	stopIdle()
 	if err != nil {
 		cls, wrapped := classifyIOErr("read gemini response", err)
@@ -603,7 +638,7 @@ func appendMergedPart(parts []Part, p Part) []Part {
 	return append(parts, p)
 }
 
-func parseSSEResponse(r io.Reader, reqStart time.Time) (*GenerateResponse, errClass, error) {
+func parseSSEResponse(r io.Reader, reqStart time.Time, onDataChunk func()) (*GenerateResponse, errClass, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), maxSSETokenBytes)
 
@@ -616,6 +651,9 @@ func parseSSEResponse(r io.Reader, reqStart time.Time) (*GenerateResponse, errCl
 		eventData.Reset()
 		if raw == "" || raw == "[DONE]" {
 			return errFatal, nil
+		}
+		if onDataChunk != nil {
+			onDataChunk()
 		}
 		var chunk sseChunk
 		if err := json.Unmarshal([]byte(raw), &chunk); err != nil {

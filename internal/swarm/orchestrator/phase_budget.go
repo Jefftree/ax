@@ -20,15 +20,17 @@ import (
 )
 
 const (
-	coordBudgetPercent       = 12
-	coordBudgetFloor         = 30 * time.Second
-	coordBudgetCap           = 60 * time.Second
-	waveBudgetPercent        = 45
-	waveBudgetFloor          = 60 * time.Second
-	waveBudgetCap            = 210 * time.Second
-	specRound1BudgetPercent  = 55
-	auditorBudgetCap         = 60 * time.Second
-	minBudgetForHardPhaseMin = 120 * time.Second
+	coordBudgetPercent            = 12
+	coordBudgetFloor              = 30 * time.Second
+	coordBudgetCap                = 60 * time.Second
+	waveBudgetPercent             = 45
+	waveBudgetFloor               = 60 * time.Second
+	waveBudgetCap                 = 210 * time.Second
+	specRound1BudgetPercent       = 55
+	tournamentPhase1BudgetPercent = 55
+	auditorBudgetFloor            = 30 * time.Second
+	auditorBudgetCap              = 90 * time.Second
+	minBudgetForHardPhaseMin      = 120 * time.Second
 )
 
 // phaseBudget partitions a run's total wall-clock budget across orchestrator
@@ -148,6 +150,24 @@ func (p phaseBudget) specRound1Timeout(now time.Time) time.Duration {
 	return d
 }
 
+// tournamentPhase1Timeout returns 55% of remaining budget for parallel full-package
+// builders + adversarial w-test, reserving 45% for Phase 2 matrix evaluation,
+// cross-pollination synthesis, and optional spec audit.
+func (p phaseBudget) tournamentPhase1Timeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := rem * tournamentPhase1BudgetPercent / 100
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
 // hasSpecAuditorBudget reports whether at least 25% of the total wall budget
 // remains for running the adversarial spec auditor and optional repair pass.
 func (p phaseBudget) hasSpecAuditorBudget(now time.Time) bool {
@@ -158,7 +178,8 @@ func (p phaseBudget) hasSpecAuditorBudget(now time.Time) bool {
 	return rem > 0 && rem*4 >= p.total
 }
 
-// auditorTimeout bounds w-review itself so it cannot starve integrator-audit.
+// auditorTimeout bounds w-review itself so it cannot starve integrator-audit,
+// granting min(rem/2, 90s) with a 30s floor on real (>=120s) budgets.
 func (p phaseBudget) auditorTimeout(now time.Time) time.Duration {
 	if !p.enabled {
 		return 0
@@ -167,9 +188,12 @@ func (p phaseBudget) auditorTimeout(now time.Time) time.Duration {
 	if rem <= 0 {
 		return 0
 	}
-	d := min(rem/3, auditorBudgetCap)
-	if d <= 0 {
-		return rem
+	d := min(rem/2, auditorBudgetCap)
+	if p.total >= minBudgetForHardPhaseMin && d < auditorBudgetFloor {
+		d = auditorBudgetFloor
+	}
+	if d > rem {
+		d = rem
 	}
 	return d
 }

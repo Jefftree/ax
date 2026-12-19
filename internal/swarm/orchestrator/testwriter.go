@@ -40,7 +40,7 @@ const (
 )
 
 var (
-	contractTestCmd = []string{"go", "test", "-race", "-timeout", "45s", "./..."}
+	contractTestCmd = []string{"go", "test", "-race", "-v", "-timeout", "45s", "./..."}
 	failTestLineRe  = regexp.MustCompile(`(?m)^--- FAIL:\s+(\S+)`)
 )
 
@@ -265,6 +265,10 @@ func (o *Orchestrator) runContractTestBarrier(
 		return true, ""
 	}
 
+	bestSHA := g.BaseSHA()
+	bestBuilds, _ := g.CheckGoBuild(ctx)
+	bestMatrix := parseGoTestMatrix(vres.Output, bestBuilds, gateResultErr(vres))
+
 	remainingIncomplete := incomplete
 	for round := 1; round <= maxContractRepairRounds; round++ {
 		if ctx.Err() != nil {
@@ -276,6 +280,7 @@ func (o *Orchestrator) runContractTestBarrier(
 
 		workerID := fmt.Sprintf("integrator-r%d", round)
 		baseSHA := g.BaseSHA()
+		preRoundBuilds, _ := g.CheckGoBuild(ctx)
 		wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
 		if err != nil {
 			break
@@ -344,22 +349,47 @@ func (o *Orchestrator) runContractTestBarrier(
 			continue
 		}
 		if !hasValidContractTests(o.cfg.RepoDir) {
-			_ = g.ResetBase(ctx, baseSHA)
+			_ = g.ResetBase(context.WithoutCancel(ctx), baseSHA)
 			vres.Error = fmt.Sprintf("rejected: %s removed all tests from %s; fix the underlying bug or mistaken assertion instead", workerID, contractTestFilename)
 			continue
 		}
-		merged.Add(1)
-		remainingIncomplete = nil
+
+		// Strict monotonic compile-guard: never leave a non-compiling commit
+		// on baseSHA when the prior baseSHA already compiled cleanly.
+		newBuilds, buildOut := g.CheckGoBuild(ctx)
+		if preRoundBuilds && !newBuilds {
+			_ = g.ResetBase(context.WithoutCancel(ctx), baseSHA)
+			vres.Error = fmt.Sprintf("rejected: %s broke go build ./...; rolled back to last compiling commit", workerID)
+			vres.Output = buildOut
+			postBoardFinding(ctx, b, vres.Error)
+			continue
+		}
 
 		vres = g.VerifyWith(ctx, contractTestCmd, "GOTOOLCHAIN=local")
 		if vres.Accepted {
+			merged.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("contract tests passed under -race after %s", workerID))
 			o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged)
 			cleanup()
 			return true, ""
 		}
+
+		curMatrix := parseGoTestMatrix(vres.Output, newBuilds, gateResultErr(vres))
+		if (bestBuilds && !newBuilds) || (bestBuilds && newBuilds && curMatrix.passCount < bestMatrix.passCount) {
+			_ = g.ResetBase(context.WithoutCancel(ctx), bestSHA)
+			postBoardFinding(ctx, b, fmt.Sprintf("%s regressed (%d/%d vs best %d/%d); rolled back to best compiling commit", workerID, curMatrix.passCount, curMatrix.totalCount, bestMatrix.passCount, bestMatrix.totalCount))
+			continue
+		}
+		bestSHA = g.BaseSHA()
+		bestBuilds = newBuilds
+		bestMatrix = curMatrix
+		merged.Add(1)
+		remainingIncomplete = nil
 	}
 
+	if g.BaseSHA() != bestSHA {
+		_ = g.ResetBase(context.WithoutCancel(ctx), bestSHA)
+	}
 	cleanup()
 	postBoardFinding(ctx, b, fmt.Sprintf("contract tests did not converge after %d repair rounds; verifying clean repo", maxContractRepairRounds))
 	if len(o.cfg.VerifyCmd) > 0 && ctx.Err() == nil {

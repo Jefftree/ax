@@ -1615,10 +1615,11 @@ func TestSSEPerChunkIdleTimeout(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		client, err := NewClient(ClientConfig{
-			BaseURL:        srv.URL,
-			Timeout:        3 * time.Second,
-			ChunkTimeout:   70 * time.Millisecond,
-			RetryBaseDelay: 5 * time.Millisecond,
+			BaseURL:          srv.URL,
+			Timeout:          3 * time.Second,
+			FirstByteTimeout: 70 * time.Millisecond,
+			ChunkTimeout:     70 * time.Millisecond,
+			RetryBaseDelay:   5 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1717,6 +1718,154 @@ func TestRateLimit429And503SeparateRetryBudget(t *testing.T) {
 		}
 		if got := computeRetryWait(2*time.Second, 120*time.Second, maxRateLimitDelay); got != maxRetryAfterDelay {
 			t.Fatalf("computeRetryWait with huge Retry-After got %s, want cap %s", got, maxRetryAfterDelay)
+		}
+	})
+}
+
+func TestSSEFirstByteTimeoutVsChunkTimeout(t *testing.T) {
+	if DefaultFirstByteTimeout != 90*time.Second {
+		t.Fatalf("DefaultFirstByteTimeout = %s, want 90s", DefaultFirstByteTimeout)
+	}
+
+	writeSSEChunk := func(w http.ResponseWriter, flusher http.Flusher, text, finish string) {
+		chunk := GenerateResponse{
+			Candidates: []Candidate{{
+				FinishReason: finish,
+				Content:      Content{Role: "model", Parts: []Part{{Text: text}}},
+			}},
+		}
+		raw, _ := json.Marshal(chunk)
+		_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	t.Run("60ms pre-header first-byte delay succeeds with FirstByteTimeout=200ms ChunkTimeout=30ms", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(60 * time.Millisecond)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			writeSSEChunk(w, flusher, "hello ", "")
+			time.Sleep(5 * time.Millisecond)
+			writeSSEChunk(w, flusher, "world", "STOP")
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:          srv.URL,
+			Timeout:          3 * time.Second,
+			FirstByteTimeout: 200 * time.Millisecond,
+			ChunkTimeout:     30 * time.Millisecond,
+			MaxRetries:       -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err != nil {
+			t.Fatalf("expected 60ms pre-header first-byte delay to succeed, got err=%v", err)
+		}
+		if got := resp.Candidates[0].Content.Parts[0].Text; got != "hello world" {
+			t.Fatalf("text = %q, want %q", got, "hello world")
+		}
+	})
+
+	t.Run("60ms post-header pre-chunk1 delay succeeds with FirstByteTimeout=200ms ChunkTimeout=30ms", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			// Keepalive before chunk 1 must not shorten FirstByteTimeout to ChunkTimeout.
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(60 * time.Millisecond)
+			writeSSEChunk(w, flusher, "ok", "STOP")
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:          srv.URL,
+			Timeout:          3 * time.Second,
+			FirstByteTimeout: 200 * time.Millisecond,
+			ChunkTimeout:     30 * time.Millisecond,
+			MaxRetries:       -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err != nil {
+			t.Fatalf("expected 60ms post-header first-byte delay to succeed, got err=%v", err)
+		}
+		if got := resp.Candidates[0].Content.Parts[0].Text; got != "ok" {
+			t.Fatalf("text = %q, want %q", got, "ok")
+		}
+	})
+
+	t.Run("50ms mid-stream stall fails with FirstByteTimeout=200ms ChunkTimeout=30ms", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			writeSSEChunk(w, flusher, "chunk1", "")
+			// Mid-stream stall of 50ms exceeds ChunkTimeout (30ms).
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			writeSSEChunk(w, flusher, "chunk2", "STOP")
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:          srv.URL,
+			Timeout:          3 * time.Second,
+			FirstByteTimeout: 200 * time.Millisecond,
+			ChunkTimeout:     30 * time.Millisecond,
+			MaxRetries:       -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+			t.Fatalf("expected mid-stream chunk idle timeout error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "first-byte") {
+			t.Fatalf("expected chunk idle timeout after chunk 1, got first-byte timeout: %v", err)
+		}
+	})
+
+	t.Run("first-byte stall exceeding FirstByteTimeout fails with first-byte timeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientConfig{
+			BaseURL:          srv.URL,
+			Timeout:          3 * time.Second,
+			FirstByteTimeout: 40 * time.Millisecond,
+			ChunkTimeout:     30 * time.Millisecond,
+			MaxRetries:       -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "first-byte idle timeout") {
+			t.Fatalf("expected first-byte idle timeout error, got %v", err)
 		}
 	})
 }

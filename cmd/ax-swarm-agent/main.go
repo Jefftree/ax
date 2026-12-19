@@ -71,6 +71,7 @@ func main() {
 	preflight := flag.String("preflight", "", "optional shell command that must pass before done() succeeds")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall run timeout (0 = unlimited)")
 	reqTimeout := flag.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request total HTTP timeout")
+	firstByteTimeout := flag.Duration("first-byte-timeout", fastagent.DefaultFirstByteTimeout, "first-byte SSE idle timeout waiting for chunk 1")
 	chunkTimeout := flag.Duration("chunk-timeout", fastagent.DefaultChunkTimeout, "per-chunk SSE idle timeout")
 	cmdTimeout := flag.Duration("cmd-timeout", 30*time.Second, "per-command execution timeout")
 	baseURL := flag.String("base-url", defaultEnv("GEMINI_BASE_URL", fastagent.DefaultBaseURL), "Gemini REST API base URL")
@@ -93,14 +94,15 @@ func main() {
 	t := *temp
 
 	client, err := fastagent.NewClient(fastagent.ClientConfig{
-		BaseURL:         *baseURL,
-		Model:           *model,
-		ThinkingBudget:  budgetPtr,
-		ThinkingLevel:   strings.TrimSpace(*thinkingLevel),
-		MaxOutputTokens: *maxOutputTokens,
-		Temperature:     &t,
-		Timeout:         *reqTimeout,
-		ChunkTimeout:    *chunkTimeout,
+		BaseURL:          *baseURL,
+		Model:            *model,
+		ThinkingBudget:   budgetPtr,
+		ThinkingLevel:    strings.TrimSpace(*thinkingLevel),
+		MaxOutputTokens:  *maxOutputTokens,
+		Temperature:      &t,
+		Timeout:          *reqTimeout,
+		FirstByteTimeout: *firstByteTimeout,
+		ChunkTimeout:     *chunkTimeout,
 	})
 	if err != nil {
 		emitAndExit(fastagent.Result{Error: err.Error()}, 1)

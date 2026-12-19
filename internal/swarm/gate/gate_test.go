@@ -387,3 +387,229 @@ func Work(n int) int {
 		t.Fatalf("expected empty table for 0 samples, got %q", empty)
 	}
 }
+
+func TestCleanUnusedImports(t *testing.T) {
+	t.Run("removes unused fmt while preserving strings and comments", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `// Copyright 2026 Google LLC
+package demo
+
+// Keep this package note.
+
+import (
+	// unused fmt comment
+	"fmt"
+	// used for string joining
+	"strings"
+)
+
+// Join joins parts cleanly.
+func Join(parts []string) string {
+	return strings.Join(parts, ",")
+}
+`
+		target := filepath.Join(dir, "join.go")
+		if err := os.WriteFile(target, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		stderr := "# example.com/demo\n./join.go:8:2: \"fmt\" imported and not used\n"
+		cleaned, err := CleanUnusedImports(dir, stderr)
+		if err != nil {
+			t.Fatalf("CleanUnusedImports: %v", err)
+		}
+		if !cleaned {
+			t.Fatal("expected cleaned=true")
+		}
+
+		gotBytes, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		if strings.Contains(got, `"fmt"`) {
+			t.Fatalf("expected unused \"fmt\" removed, got:\n%s", got)
+		}
+		for _, want := range []string{
+			"// Copyright 2026 Google LLC",
+			"// Keep this package note.",
+			"// used for string joining",
+			`"strings"`,
+			"// Join joins parts cleanly.",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected %q preserved, got:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("removes empty import GenDecl and aliased unused import", func(t *testing.T) {
+		dir := t.TempDir()
+		singleSrc := `// Header comment
+package demo
+
+import myfmt "fmt"
+
+// Val returns 42.
+func Val() int { return 42 }
+`
+		target := filepath.Join(dir, "val.go")
+		if err := os.WriteFile(target, []byte(singleSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stderr := `val.go:4:8: "fmt" imported and not used as myfmt`
+		cleaned, err := CleanUnusedImports(dir, stderr)
+		if err != nil || !cleaned {
+			t.Fatalf("CleanUnusedImports got cleaned=%v err=%v", cleaned, err)
+		}
+		gotBytes, _ := os.ReadFile(target)
+		got := string(gotBytes)
+		if strings.Contains(got, "import") || strings.Contains(got, `"fmt"`) {
+			t.Fatalf("expected empty import decl removed, got:\n%s", got)
+		}
+		if !strings.Contains(got, "// Header comment") || !strings.Contains(got, "// Val returns 42.") {
+			t.Fatalf("expected comments preserved, got:\n%s", got)
+		}
+	})
+
+	t.Run("Gate.Submit and VerifyWith auto-clean unused import and pass", func(t *testing.T) {
+		repo := initTestRepo(t, map[string]string{
+			"go.mod": "module example.com/imp\n\ngo 1.22\n",
+			"lib.go": "package imp\n\nfunc Hello() string { return \"old\" }\n",
+			"lib_test.go": `package imp
+
+import "testing"
+
+func TestHello(t *testing.T) {
+	if Hello() != "HELLO" {
+		t.Fatalf("got %q", Hello())
+	}
+}
+`,
+		})
+		g, err := New(context.Background(), Config{
+			RepoDir:   repo,
+			Mode:      ModeCollaborative,
+			VerifyCmd: []string{"go", "test", "./..."},
+			Env:       []string{"GOTOOLCHAIN=local"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badImportSrc := `package imp
+
+import (
+	"fmt"
+	"strings"
+)
+
+func Hello() string { return strings.ToUpper("hello") }
+`
+		patch := makePatch(t, repo, "lib.go", badImportSrc)
+		res := g.Submit(context.Background(), Submission{Worker: "w1", Patch: patch, Summary: "upper"})
+		if !res.Accepted {
+			t.Fatalf("expected Gate.Submit to auto-clean unused fmt and accept, got %+v", res)
+		}
+		raw, err := os.ReadFile(filepath.Join(repo, "lib.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"fmt"`) || !strings.Contains(string(raw), `"strings"`) {
+			t.Fatalf("unexpected committed lib.go:\n%s", string(raw))
+		}
+
+		// Also verify VerifyWith cleans unused imports when SkipVerify committed one.
+		badAgain := `package imp
+
+import (
+	"fmt"
+	"strings"
+)
+
+func Hello() string { return strings.ToUpper("hello") }
+// note
+`
+		patch2 := makePatch(t, repo, "lib.go", badAgain)
+		sres := g.Submit(context.Background(), Submission{Worker: "w2", Patch: patch2, SkipVerify: true})
+		if !sres.Accepted {
+			t.Fatalf("SkipVerify submit failed: %+v", sres)
+		}
+		ok, out := g.CheckGoBuild(context.Background())
+		if !ok {
+			t.Fatalf("expected CheckGoBuild to auto-clean unused import and pass, out=%s", out)
+		}
+		raw2, _ := os.ReadFile(filepath.Join(repo, "lib.go"))
+		if strings.Contains(string(raw2), `"fmt"`) {
+			t.Fatalf("expected CheckGoBuild to persist cleaned import to repo:\n%s", string(raw2))
+		}
+	})
+}
+
+func TestStripNewTestFilesPreservesStarterTests(t *testing.T) {
+	repo := initTestRepo(t, map[string]string{
+		"go.mod":         "module example.com/strip\n\ngo 1.22\n",
+		"broker.go":      "package strip\n\nfunc Run() int { return 1 }\n",
+		"engine_test.go": "package strip\n\nimport \"testing\"\n\nfunc TestEngine(t *testing.T) { _ = Run() }\n",
+	})
+	g, err := New(context.Background(), Config{
+		RepoDir: repo,
+		Mode:    ModeCollaborative,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origSHA := g.OrigBaseSHA()
+
+	// Commit production edit + agent-created broker_unit_test.go + swarm_contract_test.go.
+	if _, err := g.CommitBaseFile(context.Background(), "broker_unit_test.go", "package strip\ntype fakeClock struct{}\n", "add unit test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.CommitBaseFile(context.Background(), "swarm_contract_test.go", "package strip\ntype fakeClock struct{}\n", "add contract test"); err != nil {
+		t.Fatal(err)
+	}
+	// Also leave an untracked helper test file on disk.
+	if err := os.WriteFile(filepath.Join(repo, "extra_debug_test.go"), []byte("package strip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := g.StripNewTestFiles(context.Background())
+	if err != nil {
+		t.Fatalf("StripNewTestFiles: %v", err)
+	}
+	if len(removed) != 3 {
+		t.Fatalf("removed = %v, want 3 files", removed)
+	}
+	// Starter engine_test.go MUST be preserved.
+	if _, err := os.Stat(filepath.Join(repo, "engine_test.go")); err != nil {
+		t.Fatalf("starter engine_test.go should be preserved: %v", err)
+	}
+	for _, gone := range []string{"broker_unit_test.go", "swarm_contract_test.go", "extra_debug_test.go"} {
+		if _, err := os.Stat(filepath.Join(repo, gone)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s stripped from workdir (err=%v)", gone, err)
+		}
+	}
+	diff := runGit(t, repo, "diff", origSHA, g.BaseSHA())
+	if strings.Contains(diff, "broker_unit_test.go") || strings.Contains(diff, "swarm_contract_test.go") {
+		t.Fatalf("stripped test files leaked into git diff:\n%s", diff)
+	}
+
+	// Verify StripNewTestFilesFromDir (used by --mode single) preserves starter tests.
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "engine_test.go"), []byte("package strip\n"), 0o644)
+	orig := SnapshotTestFiles(dir)
+	_ = os.WriteFile(filepath.Join(dir, "broker_unit_test.go"), []byte("package strip\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "swarm_contract_test.go"), []byte("package strip\n"), 0o644)
+	strippedDir, err := StripNewTestFilesFromDir(dir, orig)
+	if err != nil {
+		t.Fatalf("StripNewTestFilesFromDir: %v", err)
+	}
+	if len(strippedDir) != 2 {
+		t.Fatalf("strippedDir = %v, want 2", strippedDir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "engine_test.go")); err != nil {
+		t.Fatalf("starter engine_test.go should be preserved in dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "broker_unit_test.go")); !os.IsNotExist(err) {
+		t.Fatalf("broker_unit_test.go should be removed from dir")
+	}
+}

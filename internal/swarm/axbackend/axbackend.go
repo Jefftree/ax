@@ -79,6 +79,7 @@ type Config struct {
 	ThinkingLevel       string
 	ThinkingLevelWorker string
 	RequestTimeout      time.Duration
+	FirstByteTimeout    time.Duration
 	ChunkTimeout        time.Duration
 	MaxTurns            int
 	FastAgentBin        string
@@ -551,6 +552,9 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 	}
 	if b.cfg.RequestTimeout > 0 {
 		args = append(args, "--req-timeout", b.cfg.RequestTimeout.String())
+	}
+	if b.cfg.FirstByteTimeout > 0 {
+		args = append(args, "--first-byte-timeout", b.cfg.FirstByteTimeout.String())
 	}
 	if b.cfg.ChunkTimeout > 0 {
 		args = append(args, "--chunk-timeout", b.cfg.ChunkTimeout.String())
