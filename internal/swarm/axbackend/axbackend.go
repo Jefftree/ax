@@ -46,6 +46,7 @@ import (
 const (
 	defaultReconnectBaseDelay = 200 * time.Millisecond
 	maxReconnectDelay         = 5 * time.Second
+	defaultSessionTTLSeconds  = 600
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
@@ -76,6 +77,7 @@ type Config struct {
 	UseFork            bool
 	SnapshotFidelity   ateapipb.SnapshotFidelity
 	IdleGraceSeconds   int32
+	TTLSeconds         int32
 	Env                map[string]string
 	ReconnectBaseDelay time.Duration
 }
@@ -115,6 +117,9 @@ func New(cfg Config) (*AXBackend, error) {
 	}
 	if cfg.ReconnectBaseDelay <= 0 {
 		cfg.ReconnectBaseDelay = defaultReconnectBaseDelay
+	}
+	if cfg.TTLSeconds == 0 {
+		cfg.TTLSeconds = defaultSessionTTLSeconds
 	}
 	return &AXBackend{
 		cfg:          cfg,
@@ -164,11 +169,11 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 
 	var (
 		summary string
-		tokens  int64
+		usage   tokenUsage
 		turnErr error
 	)
 	if b.isFastAgent() {
-		summary, tokens, turnErr = b.runFastWorker(ctx, ws.id, task)
+		summary, usage, turnErr = b.runFastWorker(ctx, ws.id, task)
 	} else {
 		idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
 		sent, err := b.cfg.AgentClient.SendEvents(ctx, &v1alpha1.SendEventsRequest{
@@ -186,32 +191,44 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 
 		sinceSeq := max(ws.lastSeq, sent.GetLastSeq())
 		var nextSeq int64
-		summary, tokens, nextSeq, turnErr = b.streamTurn(ctx, ws.id, sinceSeq)
+		summary, usage, nextSeq, turnErr = b.streamTurn(ctx, ws.id, sinceSeq)
 		b.mu.Lock()
 		ws.lastSeq = nextSeq
 		b.mu.Unlock()
 	}
 	if turnErr != nil {
 		return orchestrator.WorkerResult{
-			Summary: summary,
-			Tokens:  tokens,
-			Error:   turnErr.Error(),
+			Summary:       summary,
+			Tokens:        usage.total,
+			PromptTokens:  usage.prompt,
+			OutputTokens:  usage.output,
+			CachedTokens:  usage.cached,
+			ThoughtTokens: usage.thought,
+			Error:         turnErr.Error(),
 		}, fmt.Errorf("worker %s turn failed: %w", task.WorkerID, turnErr)
 	}
 
 	patch, err := b.captureDiff(ctx, ws.id)
 	if err != nil {
 		return orchestrator.WorkerResult{
-			Summary: summary,
-			Tokens:  tokens,
-			Error:   err.Error(),
+			Summary:       summary,
+			Tokens:        usage.total,
+			PromptTokens:  usage.prompt,
+			OutputTokens:  usage.output,
+			CachedTokens:  usage.cached,
+			ThoughtTokens: usage.thought,
+			Error:         err.Error(),
 		}, fmt.Errorf("capturing diff for %s: %w", task.WorkerID, err)
 	}
 
 	return orchestrator.WorkerResult{
-		Summary: summary,
-		Tokens:  tokens,
-		Patch:   patch,
+		Summary:       summary,
+		Tokens:        usage.total,
+		PromptTokens:  usage.prompt,
+		OutputTokens:  usage.output,
+		CachedTokens:  usage.cached,
+		ThoughtTokens: usage.thought,
+		Patch:         patch,
 	}, nil
 }
 
@@ -402,7 +419,15 @@ func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
 	return b.cfg.Model
 }
 
-func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask) (string, int64, error) {
+type tokenUsage struct {
+	total   int64
+	prompt  int64
+	output  int64
+	cached  int64
+	thought int64
+}
+
+func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask) (string, tokenUsage, error) {
 	args := []string{
 		"--workdir", v1alpha1.DefaultWorkspacePath,
 		"--prompt-file", "-",
@@ -436,16 +461,27 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		Stdin:     []byte(task.Prompt),
 	})
 	if err != nil {
-		return "", 0, err
+		return "", tokenUsage{}, err
 	}
 
 	var parsed struct {
-		Summary string `json:"summary"`
-		Tokens  int64  `json:"tokens"`
-		Error   string `json:"error"`
+		Summary       string `json:"summary"`
+		Tokens        int64  `json:"tokens"`
+		PromptTokens  int64  `json:"prompt_tokens"`
+		OutputTokens  int64  `json:"output_tokens"`
+		CachedTokens  int64  `json:"cached_tokens"`
+		ThoughtTokens int64  `json:"thought_tokens"`
+		Error         string `json:"error"`
 	}
 	if lines := strings.Split(strings.TrimSpace(string(resp.GetStdout())), "\n"); len(lines) > 0 {
 		_ = json.Unmarshal([]byte(lines[len(lines)-1]), &parsed)
+	}
+	usage := tokenUsage{
+		total:   parsed.Tokens,
+		prompt:  parsed.PromptTokens,
+		output:  parsed.OutputTokens,
+		cached:  parsed.CachedTokens,
+		thought: parsed.ThoughtTokens,
 	}
 	if resp.GetExitCode() != 0 {
 		msg := strings.TrimSpace(parsed.Error)
@@ -455,12 +491,12 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 		if msg == "" {
 			msg = fmt.Sprintf("ax-swarm-agent exited %d", resp.GetExitCode())
 		}
-		return parsed.Summary, parsed.Tokens, errors.New(msg)
+		return parsed.Summary, usage, errors.New(msg)
 	}
 	if parsed.Error != "" {
-		return parsed.Summary, parsed.Tokens, errors.New(parsed.Error)
+		return parsed.Summary, usage, errors.New(parsed.Error)
 	}
-	return parsed.Summary, parsed.Tokens, nil
+	return parsed.Summary, usage, nil
 }
 
 func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]string) *v1alpha1.CreateSessionRequest {
@@ -482,6 +518,9 @@ func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]str
 		SnapshotFidelity:   b.cfg.SnapshotFidelity,
 		Debug:              true,
 	}
+	if b.cfg.TTLSeconds > 0 {
+		req.TtlSeconds = b.cfg.TTLSeconds
+	}
 	if b.cfg.Gateway != "" {
 		req.Gateway = &v1alpha1.GatewayRef{Name: b.cfg.Gateway}
 	}
@@ -498,7 +537,7 @@ func (b *AXBackend) newCreateSessionRequest(wsName string, labels map[string]str
 	return req
 }
 
-func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq int64) (string, int64, int64, error) {
+func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq int64) (string, tokenUsage, int64, error) {
 	var (
 		out   strings.Builder
 		delay = b.cfg.ReconnectBaseDelay
@@ -512,12 +551,12 @@ func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq i
 		if err != nil {
 			if isRetryableStreamErr(ctx, err) {
 				if err := sleepWithContext(ctx, delay); err != nil {
-					return strings.TrimSpace(out.String()), 0, sinceSeq, err
+					return strings.TrimSpace(out.String()), tokenUsage{}, sinceSeq, err
 				}
 				delay = min(delay*2, maxReconnectDelay)
 				continue
 			}
-			return strings.TrimSpace(out.String()), 0, sinceSeq, err
+			return strings.TrimSpace(out.String()), tokenUsage{}, sinceSeq, err
 		}
 
 		for {
@@ -526,7 +565,7 @@ func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq i
 				if isRetryableStreamErr(ctx, err) {
 					break
 				}
-				return strings.TrimSpace(out.String()), 0, sinceSeq, err
+				return strings.TrimSpace(out.String()), tokenUsage{}, sinceSeq, err
 			}
 			if ev.GetSeq() <= sinceSeq {
 				continue
@@ -540,19 +579,19 @@ func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq i
 			if st := ev.GetState(); st != nil {
 				switch st.GetState() {
 				case v1alpha1.SessionState_SESSION_STATE_IDLE:
-					tokens := extractTokens(st.GetUsage())
+					usage := extractUsage(st.GetUsage())
 					if st.GetError() != "" {
-						return strings.TrimSpace(out.String()), tokens, sinceSeq, errors.New(st.GetError())
+						return strings.TrimSpace(out.String()), usage, sinceSeq, errors.New(st.GetError())
 					}
-					return strings.TrimSpace(out.String()), tokens, sinceSeq, nil
+					return strings.TrimSpace(out.String()), usage, sinceSeq, nil
 				case v1alpha1.SessionState_SESSION_STATE_CLOSED:
-					return strings.TrimSpace(out.String()), extractTokens(st.GetUsage()), sinceSeq, errors.New("session closed while running")
+					return strings.TrimSpace(out.String()), extractUsage(st.GetUsage()), sinceSeq, errors.New("session closed while running")
 				}
 			}
 		}
 
 		if err := sleepWithContext(ctx, delay); err != nil {
-			return strings.TrimSpace(out.String()), 0, sinceSeq, err
+			return strings.TrimSpace(out.String()), tokenUsage{}, sinceSeq, err
 		}
 		delay = min(delay*2, maxReconnectDelay)
 	}
@@ -597,14 +636,20 @@ func (b *AXBackend) syncBasePatch(ctx context.Context, sessionID, basePatch stri
 	return nil
 }
 
-func extractTokens(u *v1alpha1.Usage) int64 {
+func extractUsage(u *v1alpha1.Usage) tokenUsage {
 	if u == nil {
-		return 0
+		return tokenUsage{}
 	}
-	if u.GetTotalTokens() > 0 {
-		return u.GetTotalTokens()
+	total := u.GetTotalTokens()
+	if total == 0 {
+		total = u.GetInputTokens() + u.GetOutputTokens()
 	}
-	return u.GetInputTokens() + u.GetOutputTokens()
+	return tokenUsage{
+		total:  total,
+		prompt: u.GetInputTokens(),
+		output: u.GetOutputTokens(),
+		cached: u.GetCachedTokens(),
+	}
 }
 
 func isRetryableStreamErr(ctx context.Context, err error) bool {

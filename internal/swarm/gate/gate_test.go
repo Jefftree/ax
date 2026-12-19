@@ -152,3 +152,53 @@ func TestGateSpeculativeLeaderboardAndApplyBest(t *testing.T) {
 		t.Fatalf("expected applied val.txt=0.9, got %q (err=%v)", string(raw), err)
 	}
 }
+
+func TestValidatePatchGuards(t *testing.T) {
+	nestedGoMod := `diff --git a/sub/go.mod b/sub/go.mod
+new file mode 100644
+--- /dev/null
++++ b/sub/go.mod
+@@ -0,0 +1 @@
++module example.com/sub
+diff --git a/sub/foo.go b/sub/foo.go
+new file mode 100644
+--- /dev/null
++++ b/sub/foo.go
+@@ -0,0 +1 @@
++package sub
+`
+	if err := ValidatePatch(nestedGoMod, true); err == nil || !strings.Contains(err.Error(), "nested go.mod") {
+		t.Fatalf("expected nested go.mod rejection, got %v", err)
+	}
+
+	rootGoModEdit := `diff --git a/go.mod b/go.mod
+--- a/go.mod
++++ b/go.mod
+@@ -1 +1,2 @@
+ module example.com/root
++// comment
+diff --git a/foo.go b/foo.go
+--- a/foo.go
++++ b/foo.go
+@@ -1 +1 @@
+-package root
++package root
+`
+	if err := ValidatePatch(rootGoModEdit, true); err != nil {
+		t.Fatalf("expected root go.mod + foo.go allowed, got %v", err)
+	}
+
+	noGoFiles := `diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1 +1 @@
+-old
++new
+`
+	if err := ValidatePatch(noGoFiles, true); err == nil || !strings.Contains(err.Error(), "zero .go files") {
+		t.Fatalf("expected zero .go files rejection, got %v", err)
+	}
+	if err := ValidatePatch(noGoFiles, false); err != nil {
+		t.Fatalf("expected non-Go repo allowed, got %v", err)
+	}
+}

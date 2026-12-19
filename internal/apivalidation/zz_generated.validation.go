@@ -650,6 +650,34 @@ func Validate_CreateSessionRequest(
 		errs = append(errs, fn(fldPath.Child("debug"), &obj.Debug, oldVal, oldObj != nil)...)
 	}
 
+	{ // field v1alpha1.CreateSessionRequest.TtlSeconds
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *int32,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *v1alpha1.CreateSessionRequest) *int32 {
+				return &oldObj.TtlSeconds
+			})
+		errs = append(errs, fn(fldPath.Child("ttl_seconds"), &obj.TtlSeconds, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 

@@ -425,8 +425,19 @@ func (t *toolbox) listFiles(raw json.RawMessage) toolOutcome {
 	if err != nil {
 		return toolOutcome{name: "list_files", response: map[string]any{"error": err.Error()}}
 	}
+	files, err := t.listWorkspaceFiles(full)
+	if err != nil {
+		return toolOutcome{name: "list_files", response: map[string]any{"error": err.Error()}}
+	}
+	return toolOutcome{
+		name:     "list_files",
+		response: map[string]any{"files": files},
+	}
+}
+
+func (t *toolbox) listWorkspaceFiles(full string) ([]string, error) {
 	var files []string
-	err = filepath.WalkDir(full, func(p string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(full, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -435,7 +446,7 @@ func (t *toolbox) listFiles(raw json.RawMessage) toolOutcome {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if strings.HasPrefix(name, ".") || name == "verify" {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -451,13 +462,10 @@ func (t *toolbox) listFiles(raw json.RawMessage) toolOutcome {
 		return nil
 	})
 	if err != nil {
-		return toolOutcome{name: "list_files", response: map[string]any{"error": err.Error()}}
+		return nil, err
 	}
 	sort.Strings(files)
-	return toolOutcome{
-		name:     "list_files",
-		response: map[string]any{"files": files},
-	}
+	return files, nil
 }
 
 func (t *toolbox) runCmd(ctx context.Context, raw json.RawMessage) toolOutcome {

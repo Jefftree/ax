@@ -1275,7 +1275,12 @@ type CreateSessionRequest struct {
 	// Enable the in-sandbox guest daemon (spec.debug on the backing Task) so
 	// callers can use ExecSession or ax ssh.
 	// +k8s:optional
-	Debug         bool `protobuf:"varint,16,opt,name=debug,proto3" json:"debug,omitempty"`
+	Debug bool `protobuf:"varint,16,opt,name=debug,proto3" json:"debug,omitempty"`
+	// Optional time-to-live in seconds for idle or abandoned sessions. When > 0,
+	// the server refreshes expiration on SendEvents, ExecSession, and
+	// StreamEvents and reaps expired sessions automatically.
+	// +k8s:optional
+	TtlSeconds    int32 `protobuf:"varint,17,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1420,6 +1425,13 @@ func (x *CreateSessionRequest) GetDebug() bool {
 		return x.Debug
 	}
 	return false
+}
+
+func (x *CreateSessionRequest) GetTtlSeconds() int32 {
+	if x != nil {
+		return x.TtlSeconds
+	}
+	return 0
 }
 
 type SendEventsRequest struct {
@@ -2380,7 +2392,7 @@ const file_pkg_apis_v1alpha1_agent_service_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04tool\x18\x02 \x01(\tR\x04tool\x12;\n" +
 	"\bdecision\x18\x03 \x01(\x0e2\x1f.ax.v1alpha1.PermissionDecisionR\bdecision\x12\x18\n" +
-	"\amessage\x18\x04 \x01(\tR\amessage\"\x92\x06\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage\"\xb3\x06\n" +
 	"\x14CreateSessionRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x12\x1d\n" +
@@ -2400,7 +2412,9 @@ const file_pkg_apis_v1alpha1_agent_service_proto_rawDesc = "" +
 	"\rbudget_tokens\x18\r \x01(\x03R\fbudgetTokens\x125\n" +
 	"\x14idle_suspend_seconds\x18\x0e \x01(\x05H\x00R\x12idleSuspendSeconds\x88\x01\x01\x12R\n" +
 	"\x11snapshot_fidelity\x18\x0f \x01(\x0e2%.substrate.ateapi.v1.SnapshotFidelityR\x10snapshotFidelity\x12\x14\n" +
-	"\x05debug\x18\x10 \x01(\bR\x05debug\x1a9\n" +
+	"\x05debug\x18\x10 \x01(\bR\x05debug\x12\x1f\n" +
+	"\vttl_seconds\x18\x11 \x01(\x05R\n" +
+	"ttlSeconds\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x17\n" +

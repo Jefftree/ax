@@ -47,6 +47,7 @@ type harnessState struct {
 	Interrupted         bool             `json:"Interrupted,omitempty"`
 	Run                 int64            `json:"Run,omitempty"`
 	IdleSuspendSeconds  *int32           `json:"IdleSuspendSeconds,omitempty"`
+	TTLSeconds          int32            `json:"TTLSeconds,omitempty"`
 	BudgetTokens        int64            `json:"BudgetTokens,omitempty"`
 	UsedTokens          int64            `json:"UsedTokens,omitempty"`
 	ReservedTokens      int64            `json:"ReservedTokens,omitempty"`

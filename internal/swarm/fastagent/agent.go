@@ -31,10 +31,11 @@ const (
 
 	// DefaultSystemPrompt is tuned for low-turn, high-throughput Go coding swarms.
 	DefaultSystemPrompt = `You are a fast, precise Go coding agent operating inside an isolated workspace.
+Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing.
 Minimize turns and token usage:
-1. If needed, call list_files once, then read all relevant starter files in a single read_files call.
+1. Read all relevant existing starter files in a single read_files call (call list_files only if needed).
 2. Plan carefully and write or update all needed files in a single write_files call (or minimal patch_file calls).
-3. Run tests once with run_cmd (e.g. "go test -race ./...") and fix any failures.
+3. Run tests once with run_cmd (e.g. "go test -race ./...") at the repo root and fix any failures.
 4. As soon as the task is complete and verified, call done immediately with a concise summary (or the exact requested output). No fluff.`
 )
 
@@ -107,9 +108,23 @@ func New(cfg Config) (*Agent, error) {
 
 // Run executes the agent loop for prompt until done, cancellation, or a cap is hit.
 func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
+	initialPrompt := prompt
+	if !strings.Contains(initialPrompt, "Existing starter files") {
+		if files, err := a.tools.listWorkspaceFiles(a.tools.root); err == nil && len(files) > 0 {
+			var sb strings.Builder
+			sb.WriteString(initialPrompt)
+			sb.WriteString("\n\nExisting starter files in /workspace:\n")
+			for _, f := range files {
+				sb.WriteString("- /workspace/")
+				sb.WriteString(f)
+				sb.WriteByte('\n')
+			}
+			initialPrompt = sb.String()
+		}
+	}
 	contents := []Content{{
 		Role:  "user",
-		Parts: []Part{{Text: prompt}},
+		Parts: []Part{{Text: initialPrompt}},
 	}}
 	preflight := strings.TrimSpace(a.cfg.PreflightCmd)
 	dirty := preflight != ""

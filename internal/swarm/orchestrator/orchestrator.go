@@ -24,12 +24,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,9 +55,16 @@ const (
 	StrategySpeculative Strategy = "speculative"
 )
 
-var speculativeKeywords = []string{
-	"optimize", "optimise", "race", "debug", "benchmark", "deadlock", "latency", "performance",
-}
+// InPlaceEditRule instructs workers to modify existing root files rather than
+// creating nested Go modules or duplicate packages.
+const InPlaceEditRule = "Edit ONLY files in the repository root (/workspace). NEVER create a nested go.mod or duplicate subdirectory package. Run go test ./... at the repo root before finishing."
+
+var (
+	goTestRaceFlagRe = regexp.MustCompile("(?i)`?go\\s+test[^`\\n]*-race[^`\\n]*`?")
+	fixVerbRe        = regexp.MustCompile(`(?i)\b(fix|debug|resolve|eliminate|diagnose|repair)\b`)
+	fixTargetRe      = regexp.MustCompile(`(?i)\b(bugs?|races?|data\s+race|deadlocks?|leaks?|goroutine\s+leak|stale|concurrency\s+bugs?)\b`)
+	optimizeRe       = regexp.MustCompile(`(?i)\b(optimi[sz]e|optimi[sz]ation|speed\s+up|faster\s+than|performance\s+target|improve\s+benchmark|beat\s+(the\s+)?benchmark|benchmark\s+target|reduce\s+latency|reduce\s+allocations?|maximum\s+throughput|throughput)\b`)
+)
 
 var hypothesisAngles = []string{
 	"Focus on the smallest, most surgical fix preserving existing structure.",
@@ -62,18 +73,96 @@ var hypothesisAngles = []string{
 	"Focus on a defensive implementation with strict invariants and edge-case coverage.",
 }
 
-// SelectStrategy resolves StrategyAuto from prompt keywords.
+// SelectStrategy resolves StrategyAuto from prompt intent.
 func SelectStrategy(prompt string, requested Strategy) Strategy {
+	return SelectStrategyForRepo(prompt, "", requested)
+}
+
+// SelectStrategyForRepo resolves StrategyAuto from prompt intent and starter
+// .go files in repoDir (excluding verify/). It selects StrategySpeculative only
+// when the prompt explicitly asks to fix existing bugs/races/deadlocks/leaks or
+// optimize existing code, and (for Go repos) non-stub starter .go files exist.
+func SelectStrategyForRepo(prompt, repoDir string, requested Strategy) Strategy {
 	if requested == StrategyCollab || requested == StrategySpeculative {
 		return requested
 	}
-	lower := strings.ToLower(prompt)
-	for _, kw := range speculativeKeywords {
-		if strings.Contains(lower, kw) {
-			return StrategySpeculative
-		}
+	if !promptWantsSpeculative(prompt) {
+		return StrategyCollab
 	}
-	return StrategyCollab
+	if repoDir != "" && !hasNonStubGoFiles(repoDir) {
+		return StrategyCollab
+	}
+	return StrategySpeculative
+}
+
+func promptWantsSpeculative(prompt string) bool {
+	cleaned := goTestRaceFlagRe.ReplaceAllString(prompt, " ")
+	if optimizeRe.MatchString(cleaned) {
+		return true
+	}
+	return fixVerbRe.MatchString(cleaned) && fixTargetRe.MatchString(cleaned)
+}
+
+func hasNonStubGoFiles(repoDir string) bool {
+	var (
+		hasGoMod    bool
+		goFiles     int
+		hasRealFunc bool
+		fset        = token.NewFileSet()
+	)
+	hasStub := false
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", ".ax", ".uniharness", "verify", "vendor":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "go.mod" {
+			hasGoMod = true
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		goFiles++
+		src, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		lower := strings.ToLower(string(src))
+		if strings.Contains(lower, "not implemented") || strings.Contains(lower, "errnotimplemented") {
+			hasStub = true
+			return filepath.SkipAll
+		}
+		file, perr := parser.ParseFile(fset, p, src, parser.ParseComments)
+		if perr != nil {
+			return nil
+		}
+		for _, cg := range file.Comments {
+			if strings.Contains(strings.ToUpper(cg.Text()), "TODO") {
+				hasStub = true
+				return filepath.SkipAll
+			}
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && len(fn.Body.List) >= 2 {
+				hasRealFunc = true
+			}
+		}
+		return nil
+	})
+	if hasStub {
+		return false
+	}
+	if goFiles == 0 {
+		return !hasGoMod
+	}
+	return hasRealFunc
 }
 
 // WorkerTask describes a single worker execution unit.
@@ -95,11 +184,15 @@ type WorkerTask struct {
 
 // WorkerResult summarizes the outcome of a single RunWorker invocation.
 type WorkerResult struct {
-	Summary   string `json:"summary,omitempty"`
-	Tokens    int64  `json:"tokens,omitempty"`
-	Submitted bool   `json:"submitted,omitempty"`
-	Patch     string `json:"patch,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	Tokens        int64  `json:"tokens,omitempty"`
+	PromptTokens  int64  `json:"prompt_tokens,omitempty"`
+	OutputTokens  int64  `json:"output_tokens,omitempty"`
+	CachedTokens  int64  `json:"cached_tokens,omitempty"`
+	ThoughtTokens int64  `json:"thought_tokens,omitempty"`
+	Submitted     bool   `json:"submitted,omitempty"`
+	Patch         string `json:"patch,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 // WorkerBackend executes an isolated worker task.
@@ -215,6 +308,10 @@ type RunResult struct {
 	BestWorker     string        `json:"best_worker,omitempty"`
 	BestScore      float64       `json:"best_score,omitempty"`
 	TokensUsed     int64         `json:"tokens_used"`
+	PromptTokens   int64         `json:"prompt_tokens,omitempty"`
+	OutputTokens   int64         `json:"output_tokens,omitempty"`
+	CachedTokens   int64         `json:"cached_tokens,omitempty"`
+	ThoughtTokens  int64         `json:"thought_tokens,omitempty"`
 	Merged         int           `json:"merged"`
 	Rejected       int           `json:"rejected"`
 	StalledWorkers []string      `json:"stalled_workers,omitempty"`
@@ -253,7 +350,7 @@ func New(cfg Config) (*Orchestrator, error) {
 // Run executes the configured swarm strategy and returns the final RunResult.
 func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	start := time.Now()
-	strat := SelectStrategy(o.cfg.Prompt, o.cfg.Strategy)
+	strat := SelectStrategyForRepo(o.cfg.Prompt, o.cfg.RepoDir, o.cfg.Strategy)
 	res := RunResult{Strategy: strat}
 
 	if o.cfg.MaxWallClock > 0 {
@@ -324,6 +421,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 
 	res.BaseSHA = g.BaseSHA()
 	res.TokensUsed = budget.TokensUsed()
+	res.PromptTokens, res.OutputTokens, res.CachedTokens, res.ThoughtTokens = budget.Breakdown()
 	res.StalledWorkers = stall.StalledWorkers()
 	res.Duration = time.Since(start)
 	return res
@@ -354,6 +452,7 @@ func (o *Orchestrator) runCollab(
 		rejected atomic.Int64
 	)
 
+	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	for _, wave := range buildWaves(subtasks) {
 		var wg sync.WaitGroup
 		for _, st := range wave {
@@ -402,7 +501,7 @@ func (o *Orchestrator) runCollab(
 					task := WorkerTask{
 						WorkerID:    spec.WorkerID,
 						Role:        "worker",
-						Prompt:      buildCollabPrompt(spec, o.cfg.Prompt, feedback),
+						Prompt:      buildCollabPrompt(spec, o.cfg.Prompt, starterSection, feedback),
 						WorkDir:     wt,
 						BaseSHA:     baseSHA,
 						BasePatch:   basePatch,
@@ -415,7 +514,7 @@ func (o *Orchestrator) runCollab(
 						Temperature: o.cfg.Temperature,
 					}
 					wres, err := o.cfg.Backend.RunWorker(ctx, task)
-					budget.Add(wres.Tokens)
+					budget.AddResult(wres)
 					if err != nil {
 						feedback = err.Error()
 						rejected.Add(1)
@@ -487,6 +586,7 @@ func (o *Orchestrator) runSpeculative(
 	)
 
 	origSHA := g.OrigBaseSHA()
+	starterSection := FormatStarterFiles(o.cfg.RepoDir)
 	for i := 0; i < o.cfg.Workers; i++ {
 		workerID := fmt.Sprintf("spec-%d", i+1)
 		angle := hypothesisAngles[i%len(hypothesisAngles)]
@@ -503,7 +603,7 @@ func (o *Orchestrator) runSpeculative(
 			}
 			defer removeWorktree(o.cfg.RepoDir, wt)
 
-			prompt := fmt.Sprintf("%s\n\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, hint)
+			prompt := fmt.Sprintf("%s\n\n%s\n%s\nHypothesis angle: %s\nCheck the shared board for sibling findings before finalizing.", o.cfg.Prompt, InPlaceEditRule, starterSection, hint)
 			wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 				WorkerID:    id,
 				Role:        "speculative",
@@ -515,7 +615,7 @@ func (o *Orchestrator) runSpeculative(
 				Model:       o.cfg.ModelWorker,
 				Temperature: o.cfg.Temperature,
 			})
-			budget.Add(wres.Tokens)
+			budget.AddResult(wres)
 			if err != nil {
 				rejected.Add(1)
 				stall.RecordError(id, err.Error())
@@ -571,12 +671,16 @@ func (o *Orchestrator) runSpeculative(
 	}
 }
 
-func buildCollabPrompt(spec SubtaskSpec, rootPrompt, feedback string) string {
+func buildCollabPrompt(spec SubtaskSpec, rootPrompt, starterSection, feedback string) string {
 	var sb strings.Builder
 	if spec.Prompt != "" {
 		sb.WriteString(spec.Prompt)
 	} else {
 		sb.WriteString(rootPrompt)
+	}
+	fmt.Fprintf(&sb, "\n\n%s", InPlaceEditRule)
+	if starterSection != "" {
+		fmt.Fprintf(&sb, "\n\n%s", starterSection)
 	}
 	if len(spec.OwnedPaths) > 0 {
 		fmt.Fprintf(&sb, "\n\nAssigned file scope: %s", strings.Join(spec.OwnedPaths, ", "))
@@ -585,6 +689,51 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, feedback string) string {
 		fmt.Fprintf(&sb, "\n\nPrevious submission was rejected with:\n%s\nPlease rebase mentally on the latest tree and fix.", feedback)
 	}
 	return sb.String()
+}
+
+// FormatStarterFiles returns a sorted listing of existing starter files under
+// repoDir formatted as /workspace/<rel> paths for inclusion in worker prompts.
+func FormatStarterFiles(repoDir string) string {
+	if repoDir == "" {
+		return ""
+	}
+	var files []string
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if p == repoDir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(repoDir, p)
+		if rerr != nil {
+			return nil
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if len(files) == 0 {
+		return ""
+	}
+	sort.Strings(files)
+	var sb strings.Builder
+	sb.WriteString("Existing starter files in /workspace:\n")
+	for _, f := range files {
+		sb.WriteString("- /workspace/")
+		sb.WriteString(f)
+		sb.WriteByte('\n')
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }
 
 func listRepoFiles(repoDir string) []string {

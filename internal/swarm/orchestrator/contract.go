@@ -85,7 +85,7 @@ func (o *Orchestrator) planContractFirst(
 		Model:       o.cfg.ModelCoordinator,
 		Temperature: o.cfg.Temperature,
 	})
-	budget.Add(wres.Tokens)
+	budget.AddResult(wres)
 	if err != nil {
 		postCoordinatorFallback(ctx, b, "coordinator error: "+err.Error())
 		return nil
@@ -139,6 +139,7 @@ func buildCoordinatorPrompt(rootPrompt string, files []string, maxWorkers int) s
 	sb.WriteString("- Put shared structs, interfaces, sentinel errors, and constants in \"shared_types\" as valid Go (with a package declaration) so all workers compile against identical types.\n")
 	sb.WriteString("- Use \"depends_on\" only when a task genuinely depends on an earlier task (no cycles).\n")
 	sb.WriteString("- Keep every contract concise and exact (exported signatures and invariants).\n")
+	sb.WriteString("- Assign ONLY files in the repository root (/workspace); NEVER propose a nested go.mod or duplicate subdirectory package.\n")
 	if len(files) > 0 {
 		fmt.Fprintf(&sb, "\nExisting files:\n- %s\n", strings.Join(files, "\n- "))
 	} else {

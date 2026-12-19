@@ -328,6 +328,11 @@ message CreateSessionRequest {
   // callers can use ExecSession or ax ssh.
   // +k8s:optional
   bool debug = 16;
+  // Optional time-to-live in seconds for idle or abandoned sessions. When > 0,
+  // the server refreshes expiration on SendEvents, ExecSession, and
+  // StreamEvents and reaps expired sessions automatically.
+  // +k8s:optional
+  int32 ttl_seconds = 17;
 }
 
 message SendEventsRequest {

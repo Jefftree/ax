@@ -188,6 +188,13 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		res.Duration = time.Since(start)
 		return res
 	}
+	if err := ValidatePatchForRepo(sub.Patch, g.cfg.RepoDir); err != nil {
+		res.Stage = "validate"
+		res.Error = err.Error()
+		res.Duration = time.Since(start)
+		g.postRejection(ctx, sub, res)
+		return res
+	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -508,6 +515,75 @@ func (g *Gate) postRejection(ctx context.Context, sub Submission, res Result) {
 			"base_sha": g.baseSHA,
 		},
 	})
+}
+
+// ValidatePatchForRepo checks patch against in-place edit rules for repoDir,
+// requiring at least one touched .go file when repoDir contains a root go.mod.
+func ValidatePatchForRepo(patch, repoDir string) error {
+	requireGo := false
+	if repoDir != "" {
+		if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
+			requireGo = true
+		}
+	}
+	return ValidatePatch(patch, requireGo)
+}
+
+// ValidatePatch rejects patches that add a nested go.mod (outside root go.mod)
+// or, when requireGoFiles is true, touch zero .go files.
+func ValidatePatch(patch string, requireGoFiles bool) error {
+	var (
+		hasGoFile bool
+		isNewFile bool
+		curPath   string
+	)
+	recordPath := func(p string, added bool) error {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "/dev/null" {
+			return nil
+		}
+		p = strings.TrimPrefix(p, "a/")
+		p = strings.TrimPrefix(p, "b/")
+		p = filepath.ToSlash(filepath.Clean(p))
+		if added && p != "go.mod" && filepath.Base(p) == "go.mod" {
+			return fmt.Errorf("rejected: do not create nested go.mod; edit existing root .go files in place")
+		}
+		if strings.HasSuffix(p, ".go") {
+			hasGoFile = true
+		}
+		return nil
+	}
+	for _, line := range strings.Split(patch, "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			isNewFile = false
+			curPath = ""
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				curPath = fields[3]
+			}
+		case strings.HasPrefix(line, "new file mode "):
+			isNewFile = true
+		case line == "--- /dev/null":
+			isNewFile = true
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			if idx := strings.IndexByte(p, '\t'); idx != -1 {
+				p = p[:idx]
+			}
+			if p == "/dev/null" {
+				if err := recordPath(curPath, false); err != nil {
+					return err
+				}
+			} else if err := recordPath(p, isNewFile); err != nil {
+				return err
+			}
+		}
+	}
+	if requireGoFiles && !hasGoFile {
+		return fmt.Errorf("rejected: patch touches zero .go files; edit existing root .go files in place")
+	}
+	return nil
 }
 
 // ParseScore extracts the last numeric SCORE=<float> line from command output.

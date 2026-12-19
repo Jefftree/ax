@@ -24,11 +24,15 @@ import (
 
 // BudgetTracker tracks token and wall-clock consumption across a swarm run.
 type BudgetTracker struct {
-	mu           sync.Mutex
-	maxTokens    int64
-	maxWallClock time.Duration
-	tokensUsed   int64
-	startedAt    time.Time
+	mu            sync.Mutex
+	maxTokens     int64
+	maxWallClock  time.Duration
+	tokensUsed    int64
+	promptTokens  int64
+	outputTokens  int64
+	cachedTokens  int64
+	thoughtTokens int64
+	startedAt     time.Time
 }
 
 // NewBudgetTracker creates a BudgetTracker. Zero limits mean unlimited.
@@ -48,6 +52,34 @@ func (b *BudgetTracker) Add(tokens int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.tokensUsed += tokens
+}
+
+// AddResult records total tokens and any available breakdown from res.
+func (b *BudgetTracker) AddResult(res WorkerResult) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if res.Tokens > 0 {
+		b.tokensUsed += res.Tokens
+	}
+	if res.PromptTokens > 0 {
+		b.promptTokens += res.PromptTokens
+	}
+	if res.OutputTokens > 0 {
+		b.outputTokens += res.OutputTokens
+	}
+	if res.CachedTokens > 0 {
+		b.cachedTokens += res.CachedTokens
+	}
+	if res.ThoughtTokens > 0 {
+		b.thoughtTokens += res.ThoughtTokens
+	}
+}
+
+// Breakdown returns cumulative prompt, output, cached, and thought tokens.
+func (b *BudgetTracker) Breakdown() (prompt, output, cached, thought int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.promptTokens, b.outputTokens, b.cachedTokens, b.thoughtTokens
 }
 
 // TokensUsed returns cumulative tokens recorded so far.

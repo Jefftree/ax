@@ -889,3 +889,136 @@ func TestExecSessionAndDefaultFidelity(t *testing.T) {
 		t.Fatalf("expected suspended task to be resumed once, got %d", tasks.resumed["default/"+SessionTaskName(dbg.Id)])
 	}
 }
+
+type countingSnapshotter struct {
+	*fakeTaskLifecycle
+	calls     atomic.Int32
+	snapDelay time.Duration
+}
+
+func (c *countingSnapshotter) SnapshotTask(ctx context.Context, atespace, name, tagName string) error {
+	c.calls.Add(1)
+	if c.snapDelay > 0 {
+		time.Sleep(c.snapDelay)
+	}
+	return c.fakeTaskLifecycle.SnapshotTask(ctx, atespace, name, tagName)
+}
+
+func TestForkSessionSingleflightAndInvalidation(t *testing.T) {
+	st := memory.NewStore()
+	baseTasks := newFakeTaskLifecycle()
+	tasks := &countingSnapshotter{fakeTaskLifecycle: baseTasks, snapDelay: 40 * time.Millisecond}
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:            "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		AllowExec:        true,
+		IdleSuspendGrace: -time.Second,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+		ExecActor: func(context.Context, string, string, guest.ExecOptions) (int, error) {
+			return 0, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := t.Context()
+	src, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Debug: true, TtlSeconds: 120})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	srcTask := baseTasks.tasks["default/"+SessionTaskName(src.Id)]
+	if err := st.SaveTask(ctx, srcTask); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+
+	const children = 4
+	tags := make([]string, children)
+	errs := make([]error, children)
+	var wg sync.WaitGroup
+	for i := range children {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			child, ferr := srv.ForkSession(ctx, &v1alpha1.ForkSessionRequest{SourceSessionId: src.Id})
+			if ferr != nil {
+				errs[idx] = ferr
+				return
+			}
+			baseTasks.mu.Lock()
+			tags[idx] = baseTasks.tasks["default/"+SessionTaskName(child.Id)].GetSpec().GetSourceTag()
+			baseTasks.mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	for i, ferr := range errs {
+		if ferr != nil {
+			t.Fatalf("child %d ForkSession: %v", i, ferr)
+		}
+		if tags[i] == "" || tags[i] != tags[0] {
+			t.Fatalf("child %d tag = %q, want %q", i, tags[i], tags[0])
+		}
+	}
+	if got := tasks.calls.Load(); got != 1 {
+		t.Fatalf("SnapshotTask calls = %d, want 1", got)
+	}
+
+	// ExecSession invalidates cached fork tag.
+	if _, err := srv.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
+		SessionId: src.Id,
+		Command:   []string{"true"},
+	}); err != nil {
+		t.Fatalf("ExecSession: %v", err)
+	}
+	childAfter, err := srv.ForkSession(ctx, &v1alpha1.ForkSessionRequest{SourceSessionId: src.Id})
+	if err != nil {
+		t.Fatalf("ForkSession after exec: %v", err)
+	}
+	if got := tasks.calls.Load(); got != 2 {
+		t.Fatalf("SnapshotTask calls after exec = %d, want 2", got)
+	}
+	baseTasks.mu.Lock()
+	afterTag := baseTasks.tasks["default/"+SessionTaskName(childAfter.Id)].GetSpec().GetSourceTag()
+	baseTasks.mu.Unlock()
+	if afterTag == tags[0] {
+		t.Fatalf("expected new tag after ExecSession, still got %q", afterTag)
+	}
+}
+
+func TestSessionTTLReaper(t *testing.T) {
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:            "example.com/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+		IdleSuspendGrace: -time.Second,
+		ReapInterval:     20 * time.Millisecond,
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+	})
+	defer srv.Close()
+
+	ctx := t.Context()
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{TtlSeconds: 1})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// Backdate expiry so the test finishes quickly without sleeping a full second.
+	srv.mu.Lock()
+	srv.sessionTTLs[sessionKey("default", sess.Id)].expiresAt = time.Now().Add(-time.Millisecond)
+	srv.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := srv.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: sess.Id}); status.Code(err) == codes.NotFound {
+			tasks.mu.Lock()
+			deleted := tasks.deleted["default/"+SessionTaskName(sess.Id)]
+			tasks.mu.Unlock()
+			if deleted != 1 {
+				t.Fatalf("expected backing task deleted once, got %d", deleted)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expired session %s was not reaped", sess.Id)
+}

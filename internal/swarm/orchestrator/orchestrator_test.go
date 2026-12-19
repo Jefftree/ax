@@ -328,6 +328,36 @@ func TestSelectStrategy(t *testing.T) {
 			t.Fatalf("prompt %q: got %s, want speculative", p, got)
 		}
 	}
+	if got := SelectStrategy("Implement concurrent KV store. Must pass `go test -race ./...`.", StrategyAuto); got != StrategyCollab {
+		t.Fatalf("greenfield prompt with go test -race: got %s, want collab", got)
+	}
+}
+
+func TestSelectStrategyTier2Tasks(t *testing.T) {
+	tasksRoot := filepath.Join("..", "..", "..", "bench", "tier2", "tasks")
+	cases := []struct {
+		dir  string
+		want Strategy
+	}{
+		{"01-collab-kvstore", StrategyCollab},
+		{"02-collab-scheduler", StrategyCollab},
+		{"03-collab-ratelimiter", StrategyCollab},
+		{"04-collab-query", StrategyCollab},
+		{"05-spec-racefix", StrategySpeculative},
+		{"06-spec-optimize", StrategySpeculative},
+	}
+	for _, tc := range cases {
+		t.Run(tc.dir, func(t *testing.T) {
+			taskDir := filepath.Join(tasksRoot, tc.dir)
+			promptBytes, err := os.ReadFile(filepath.Join(taskDir, "PROMPT.md"))
+			if err != nil {
+				t.Fatalf("read PROMPT.md: %v", err)
+			}
+			if got := SelectStrategyForRepo(string(promptBytes), taskDir, StrategyAuto); got != tc.want {
+				t.Fatalf("task %s: got %s, want %s", tc.dir, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestContractFirstDecompositionAndFallback(t *testing.T) {

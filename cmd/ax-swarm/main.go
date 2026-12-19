@@ -293,31 +293,78 @@ func runSwarm(ctx context.Context, args []string) error {
 			runCtx, cancel = context.WithTimeout(ctx, *timeout)
 			defer cancel()
 		}
-		wres, werr := backend.RunWorker(runCtx, orchestrator.WorkerTask{
-			WorkerID:    "single-1",
-			Role:        "single",
-			Prompt:      string(promptBytes),
-			WorkDir:     absDir,
-			Model:       workerModel,
-			Temperature: tempPtr,
-		})
-		merged := 0
-		errMsg := wres.Error
-		if werr != nil {
-			if errMsg == "" {
-				errMsg = werr.Error()
+		basePrompt := string(promptBytes) + "\n\n" + orchestrator.InPlaceEditRule
+		if starter := orchestrator.FormatStarterFiles(absDir); starter != "" {
+			basePrompt += "\n\n" + starter
+		}
+		retries := max(0, *maxRetries)
+		var (
+			totalTokens   int64
+			promptTokens  int64
+			outputTokens  int64
+			cachedTokens  int64
+			thoughtTokens int64
+			feedback      string
+			merged        int
+			errMsg        string
+			werr          error
+		)
+		for attempt := 0; attempt <= retries; attempt++ {
+			prompt := basePrompt
+			if feedback != "" {
+				prompt += "\n\nPrevious attempt was rejected:\n" + feedback + "\nPlease fix it in place."
 			}
-		} else if strings.TrimSpace(wres.Patch) != "" {
+			var wres orchestrator.WorkerResult
+			wres, werr = backend.RunWorker(runCtx, orchestrator.WorkerTask{
+				WorkerID:    "single-1",
+				Role:        "single",
+				Prompt:      prompt,
+				WorkDir:     absDir,
+				Attempt:     attempt,
+				Feedback:    feedback,
+				Model:       workerModel,
+				Temperature: tempPtr,
+			})
+			totalTokens += wres.Tokens
+			promptTokens += wres.PromptTokens
+			outputTokens += wres.OutputTokens
+			cachedTokens += wres.CachedTokens
+			thoughtTokens += wres.ThoughtTokens
+			errMsg = wres.Error
+			if werr != nil {
+				if errMsg == "" {
+					errMsg = werr.Error()
+				}
+				break
+			}
+			if strings.TrimSpace(wres.Patch) == "" {
+				merged = 1
+				break
+			}
+			if verr := gate.ValidatePatchForRepo(wres.Patch, absDir); verr != nil {
+				feedback = verr.Error()
+				errMsg = verr.Error()
+				werr = verr
+				continue
+			}
 			if aerr := applyPatch(runCtx, absDir, wres.Patch); aerr != nil {
 				errMsg = aerr.Error()
 				werr = aerr
 			} else {
 				merged = 1
 			}
-		} else {
-			merged = 1
+			break
 		}
-		emitRunJSON(wres.Tokens, errMsg, "single", merged)
+		emitRunJSON(runJSON{
+			Tokens:        totalTokens,
+			PromptTokens:  promptTokens,
+			OutputTokens:  outputTokens,
+			CachedTokens:  cachedTokens,
+			ThoughtTokens: thoughtTokens,
+			Error:         errMsg,
+			Strategy:      "single",
+			Merged:        merged,
+		})
 		if werr != nil {
 			return fmt.Errorf("single worker failed: %w", werr)
 		}
@@ -360,26 +407,35 @@ func runSwarm(ctx context.Context, args []string) error {
 	}
 
 	res := orch.Run(ctx)
-	emitRunJSON(res.TokensUsed, res.Error, string(res.Strategy), res.Merged)
+	emitRunJSON(runJSON{
+		Tokens:        res.TokensUsed,
+		PromptTokens:  res.PromptTokens,
+		OutputTokens:  res.OutputTokens,
+		CachedTokens:  res.CachedTokens,
+		ThoughtTokens: res.ThoughtTokens,
+		Error:         res.Error,
+		Strategy:      string(res.Strategy),
+		Merged:        res.Merged,
+	})
 	if !res.Success {
 		return fmt.Errorf("swarm did not succeed: %s", res.Error)
 	}
 	return nil
 }
 
-func emitRunJSON(tokens int64, errMsg, strategy string, merged int) {
+type runJSON struct {
+	Tokens        int64  `json:"tokens"`
+	PromptTokens  int64  `json:"prompt_tokens,omitempty"`
+	OutputTokens  int64  `json:"output_tokens,omitempty"`
+	CachedTokens  int64  `json:"cached_tokens,omitempty"`
+	ThoughtTokens int64  `json:"thought_tokens,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Strategy      string `json:"strategy"`
+	Merged        int    `json:"merged"`
+}
+
+func emitRunJSON(resp runJSON) {
 	// Emit Tier 2 runner's expected final JSON line: {"tokens": N, "error": "..."}.
-	resp := struct {
-		Tokens   int64  `json:"tokens"`
-		Error    string `json:"error,omitempty"`
-		Strategy string `json:"strategy"`
-		Merged   int    `json:"merged"`
-	}{
-		Tokens:   tokens,
-		Error:    errMsg,
-		Strategy: strategy,
-		Merged:   merged,
-	}
 	raw, _ := json.Marshal(resp)
 	fmt.Println(string(raw))
 }
