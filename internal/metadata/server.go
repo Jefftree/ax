@@ -104,6 +104,10 @@ type ServerOptions struct {
 // AgentService process (uniharness) listens.
 const DefaultAgentServiceAddr = "127.0.0.1:7777"
 
+// HeaderAllowReassign permits handleTaskPush to update the served task identity
+// in place when resuming a runner restored from a memory-snapshot fork.
+const HeaderAllowReassign = "X-AX-Allow-Reassign"
+
 // NewServer creates a new metadata and guest server serving the task and its
 // bound workspace, which may be nil. port is the probe and guest port; the
 // metadata endpoints use ServerOptions.MetadataPort on loopback. A zero port
@@ -293,6 +297,10 @@ func (s *Server) UpdateState(task *v1alpha1.Task, ws *v1alpha1.Workspace) {
 func (s *Server) UpdateAssignment(task *v1alpha1.Task, ws *v1alpha1.Workspace, goalText string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.updateAssignmentLocked(task, ws, goalText)
+}
+
+func (s *Server) updateAssignmentLocked(task *v1alpha1.Task, ws *v1alpha1.Workspace, goalText string) {
 	s.task = task
 	s.workspace = ws
 	s.goalText = goalText
@@ -389,7 +397,28 @@ func (s *Server) handleTaskPush(w http.ResponseWriter, r *http.Request) {
 			return nil, "runner is setting up a workspace"
 		}
 		if s.taskJob != nil && !sameObject(s.taskJob.meta, task.GetMetadata()) {
-			return nil, "runner is running another task"
+			allowReassign := task.GetSpec().GetSourceTag() != "" ||
+				strings.EqualFold(r.Header.Get(HeaderAllowReassign), "true")
+			if !allowReassign {
+				return nil, "runner is running another task"
+			}
+			if !s.taskJob.isDone() {
+				return nil, "runner is still initializing previous task"
+			}
+			if s.taskJob.err != nil {
+				return s.taskJob, ""
+			}
+			slog.Info("reassigning forked task identity",
+				"from", s.taskJob.meta.GetName(),
+				"to", task.GetMetadata().GetName(),
+				"sourceTag", task.GetSpec().GetSourceTag())
+			ws := boundWS
+			if ws == nil {
+				ws = s.workspace
+			}
+			s.updateAssignmentLocked(&task, ws, task.GetSpec().GetGoal().GetText())
+			s.taskJob.meta = task.GetMetadata()
+			return s.taskJob, ""
 		}
 		return s.taskJob, ""
 	}, func(job *pushJob) {

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/apivalidation"
+	"github.com/google/ax/internal/metadata"
 	"github.com/google/ax/internal/substrate"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -345,7 +346,11 @@ func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alp
 	var notReadyMsg string
 	body, err := taskPushBody(task, ws)
 	if err == nil {
-		err = pushToRunner(pushCtx, m.httpClient, m.RouterURL, atespace, actorName, v1alpha1.RunnerTaskPath, body, workspaceReadyPollInterval)
+		var headers map[string]string
+		if task.GetSpec().GetSourceTag() != "" && !workspaceReady {
+			headers = map[string]string{metadata.HeaderAllowReassign: "true"}
+		}
+		err = pushToRunnerWithHeaders(pushCtx, m.httpClient, m.RouterURL, atespace, actorName, v1alpha1.RunnerTaskPath, body, headers, workspaceReadyPollInterval)
 	}
 	switch {
 	case err == nil:

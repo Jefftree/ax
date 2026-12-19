@@ -45,7 +45,7 @@ var errNoRouter = errors.New("router URL is not set")
 // atenet-router (routerURL), the only way into an actor, with the
 // ate-target-actor header. It returns the status code and the start of the
 // response body.
-func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace, actor, method, path string, body []byte) (int, string, error) {
+func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace, actor, method, path string, body []byte, headers map[string]string) (int, string, error) {
 	if routerURL == "" {
 		return 0, "", errNoRouter
 	}
@@ -55,6 +55,9 @@ func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace,
 	}
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/yaml")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	req.Header.Set("ate-target-actor", atespace+"/"+actor)
 	resp, err := client.Do(req)
@@ -74,8 +77,12 @@ func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace,
 // setup or start failure, returned wrapping errSetupFailed) are returned without
 // retrying.
 func pushToRunner(ctx context.Context, client *http.Client, routerURL, atespace, actor, path string, body []byte, interval time.Duration) error {
+	return pushToRunnerWithHeaders(ctx, client, routerURL, atespace, actor, path, body, nil, interval)
+}
+
+func pushToRunnerWithHeaders(ctx context.Context, client *http.Client, routerURL, atespace, actor, path string, body []byte, headers map[string]string, interval time.Duration) error {
 	for {
-		code, reply, err := actorRequest(ctx, client, routerURL, atespace, actor, http.MethodPost, path, body)
+		code, reply, err := actorRequest(ctx, client, routerURL, atespace, actor, http.MethodPost, path, body, headers)
 		switch {
 		case err == nil && code >= 200 && code < 300:
 			return nil

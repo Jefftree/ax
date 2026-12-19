@@ -167,6 +167,7 @@ type SubtaskSpec struct {
 	WorkerID   string
 	Prompt     string
 	OwnedPaths []string
+	DependsOn  []string
 }
 
 // Config configures an Orchestrator run.
@@ -184,6 +185,7 @@ type Config struct {
 	StallTimeout    time.Duration
 	StallMaxRepeats int
 	ClaimTTL        time.Duration
+	ContractFirst   *bool
 	Board           board.Store
 	Backend         WorkerBackend
 	Subtasks        []SubtaskSpec
@@ -322,6 +324,9 @@ func (o *Orchestrator) runCollab(
 	res *RunResult,
 ) {
 	subtasks := o.cfg.Subtasks
+	if len(subtasks) == 0 && o.useContractFirst() {
+		subtasks = o.planContractFirst(ctx, b, g, budget, boardURL, token)
+	}
 	if len(subtasks) == 0 {
 		subtasks = decomposeFiles(o.cfg.RepoDir, o.cfg.Prompt, o.cfg.Workers)
 	}
@@ -330,116 +335,118 @@ func (o *Orchestrator) runCollab(
 	}
 
 	var (
-		wg       sync.WaitGroup
 		merged   atomic.Int64
 		rejected atomic.Int64
 	)
 
-	for _, st := range subtasks {
-		wg.Add(1)
-		go func(spec SubtaskSpec) {
-			defer wg.Done()
-			wt, err := createWorktree(ctx, o.cfg.RepoDir, g.BaseSHA())
-			if err != nil {
-				stall.RecordError(spec.WorkerID, err.Error())
-				return
-			}
-			defer removeWorktree(o.cfg.RepoDir, wt)
-
-			if len(spec.OwnedPaths) > 0 {
-				if _, err := b.Claim(ctx, spec.WorkerID, spec.OwnedPaths, o.cfg.ClaimTTL); err != nil {
-					_, _ = b.Post(ctx, board.Entry{
-						Kind: board.KindMessage,
-						From: "orchestrator",
-						To:   "@" + spec.WorkerID,
-						Body: "claim conflict: " + err.Error(),
-					})
+	for _, wave := range buildWaves(subtasks) {
+		var wg sync.WaitGroup
+		for _, st := range wave {
+			wg.Add(1)
+			go func(spec SubtaskSpec) {
+				defer wg.Done()
+				wt, err := createWorktree(ctx, o.cfg.RepoDir, g.BaseSHA())
+				if err != nil {
 					stall.RecordError(spec.WorkerID, err.Error())
 					return
 				}
-				defer func() { _ = b.Release(context.Background(), spec.WorkerID, nil) }()
-			}
+				defer removeWorktree(o.cfg.RepoDir, wt)
 
-			var feedback string
-			for attempt := 0; attempt <= o.cfg.MaxRetries; attempt++ {
-				if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
-					return
-				}
-				baseSHA := g.BaseSHA()
-				var basePatch string
-				if attempt > 0 {
-					if err := resetWorktree(ctx, wt, baseSHA); err != nil {
+				if len(spec.OwnedPaths) > 0 {
+					if _, err := b.Claim(ctx, spec.WorkerID, spec.OwnedPaths, o.cfg.ClaimTTL); err != nil {
+						_, _ = b.Post(ctx, board.Entry{
+							Kind: board.KindMessage,
+							From: "orchestrator",
+							To:   "@" + spec.WorkerID,
+							Body: "claim conflict: " + err.Error(),
+						})
 						stall.RecordError(spec.WorkerID, err.Error())
 						return
 					}
+					defer func() { _ = b.Release(context.Background(), spec.WorkerID, nil) }()
+				}
+
+				var feedback string
+				for attempt := 0; attempt <= o.cfg.MaxRetries; attempt++ {
+					if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
+						return
+					}
+					baseSHA := g.BaseSHA()
+					if attempt > 0 {
+						if err := resetWorktree(ctx, wt, baseSHA); err != nil {
+							stall.RecordError(spec.WorkerID, err.Error())
+							return
+						}
+					}
+					var basePatch string
 					if baseSHA != g.OrigBaseSHA() {
 						if p, perr := gitDiffBetween(ctx, o.cfg.RepoDir, g.OrigBaseSHA(), baseSHA); perr == nil {
 							basePatch = p
 						}
 					}
-				}
-				task := WorkerTask{
-					WorkerID:   spec.WorkerID,
-					Prompt:     buildCollabPrompt(spec, o.cfg.Prompt, feedback),
-					WorkDir:    wt,
-					BaseSHA:    baseSHA,
-					BasePatch:  basePatch,
-					OwnedPaths: spec.OwnedPaths,
-					Attempt:    attempt,
-					Feedback:   feedback,
-					BoardURL:   boardURL,
-					Token:      token,
-				}
-				wres, err := o.cfg.Backend.RunWorker(ctx, task)
-				budget.Add(wres.Tokens)
-				if err != nil {
-					feedback = err.Error()
-					rejected.Add(1)
-					if stall.RecordError(spec.WorkerID, feedback) {
-						return
+					task := WorkerTask{
+						WorkerID:   spec.WorkerID,
+						Prompt:     buildCollabPrompt(spec, o.cfg.Prompt, feedback),
+						WorkDir:    wt,
+						BaseSHA:    baseSHA,
+						BasePatch:  basePatch,
+						OwnedPaths: spec.OwnedPaths,
+						Attempt:    attempt,
+						Feedback:   feedback,
+						BoardURL:   boardURL,
+						Token:      token,
 					}
-					continue
-				}
-				if wres.Submitted {
-					merged.Add(1)
-					stall.RecordProgress(spec.WorkerID)
-					return
-				}
-				patch := wres.Patch
-				if patch == "" {
-					var perr error
-					patch, perr = gate.CaptureDiff(ctx, wt)
-					if perr != nil {
-						feedback = perr.Error()
+					wres, err := o.cfg.Backend.RunWorker(ctx, task)
+					budget.Add(wres.Tokens)
+					if err != nil {
+						feedback = err.Error()
+						rejected.Add(1)
 						if stall.RecordError(spec.WorkerID, feedback) {
 							return
 						}
 						continue
 					}
+					if wres.Submitted {
+						merged.Add(1)
+						stall.RecordProgress(spec.WorkerID)
+						return
+					}
+					patch := wres.Patch
+					if patch == "" {
+						var perr error
+						patch, perr = gate.CaptureDiff(ctx, wt)
+						if perr != nil {
+							feedback = perr.Error()
+							if stall.RecordError(spec.WorkerID, feedback) {
+								return
+							}
+							continue
+						}
+					}
+					if strings.TrimSpace(patch) == "" {
+						return
+					}
+					gres := g.Submit(ctx, gate.Submission{
+						Worker:  spec.WorkerID,
+						BaseSHA: baseSHA,
+						Patch:   patch,
+						Summary: wres.Summary,
+					})
+					if gres.Accepted {
+						merged.Add(1)
+						stall.RecordProgress(spec.WorkerID)
+						return
+					}
+					rejected.Add(1)
+					feedback = strings.TrimSpace(gres.Error + "\n" + gres.Output)
+					if stall.RecordError(spec.WorkerID, feedback) {
+						return
+					}
 				}
-				if strings.TrimSpace(patch) == "" {
-					return
-				}
-				gres := g.Submit(ctx, gate.Submission{
-					Worker:  spec.WorkerID,
-					BaseSHA: baseSHA,
-					Patch:   patch,
-					Summary: wres.Summary,
-				})
-				if gres.Accepted {
-					merged.Add(1)
-					stall.RecordProgress(spec.WorkerID)
-					return
-				}
-				rejected.Add(1)
-				feedback = strings.TrimSpace(gres.Error + "\n" + gres.Output)
-				if stall.RecordError(spec.WorkerID, feedback) {
-					return
-				}
-			}
-		}(st)
+			}(st)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	res.Merged = int(merged.Load())
 	res.Rejected = int(rejected.Load())
@@ -559,7 +566,7 @@ func buildCollabPrompt(spec SubtaskSpec, rootPrompt, feedback string) string {
 	return sb.String()
 }
 
-func decomposeFiles(repoDir, prompt string, maxWorkers int) []SubtaskSpec {
+func listRepoFiles(repoDir string) []string {
 	var files []string
 	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -582,6 +589,11 @@ func decomposeFiles(repoDir, prompt string, maxWorkers int) []SubtaskSpec {
 		return nil
 	})
 	sort.Strings(files)
+	return files
+}
+
+func decomposeFiles(repoDir, prompt string, maxWorkers int) []SubtaskSpec {
+	files := listRepoFiles(repoDir)
 	if len(files) == 0 {
 		return nil
 	}
@@ -602,17 +614,7 @@ func decomposeFiles(repoDir, prompt string, maxWorkers int) []SubtaskSpec {
 }
 
 func createWorktree(ctx context.Context, repoDir, sha string) (string, error) {
-	dir, err := os.MkdirTemp("", "ax-swarm-wt-*")
-	if err != nil {
-		return "", err
-	}
-	_ = os.RemoveAll(dir)
-	cmd := exec.CommandContext(ctx, "git", "worktree", "add", "--detach", dir, sha)
-	cmd.Dir = repoDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("git worktree add: %v (%s)", err, string(out))
-	}
-	return dir, nil
+	return gate.CreateWorktree(ctx, repoDir, sha)
 }
 
 func resetWorktree(ctx context.Context, wt, sha string) error {
@@ -626,8 +628,7 @@ func resetWorktree(ctx context.Context, wt, sha string) error {
 }
 
 func removeWorktree(repoDir, wt string) {
-	_, _ = exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", wt).CombinedOutput()
-	_ = os.RemoveAll(wt)
+	gate.RemoveWorktree(repoDir, wt)
 }
 
 func gitDiffBetween(ctx context.Context, repoDir, fromSHA, toSHA string) (string, error) {

@@ -55,6 +55,23 @@ type mockControlClient struct {
 	deleteTagErrs       []error
 	deleteTagCalls      int
 	suspendCalls        []*ateapipb.SuspendActorRequest
+	revertCalls         []*ateapipb.RevertActorRequest
+	revertErrs          []error
+	revertActor         *ateapipb.Actor
+}
+
+func (m *mockControlClient) RevertActor(ctx context.Context, req *ateapipb.RevertActorRequest, opts ...grpc.CallOption) (*ateapipb.RevertActorResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revertCalls = append(m.revertCalls, req)
+	if len(m.revertErrs) > 0 {
+		err := m.revertErrs[0]
+		m.revertErrs = m.revertErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &ateapipb.RevertActorResponse{Actor: m.revertActor}, nil
 }
 
 func (m *mockControlClient) SuspendActor(ctx context.Context, req *ateapipb.SuspendActorRequest, opts ...grpc.CallOption) (*ateapipb.SuspendActorResponse, error) {
@@ -773,5 +790,66 @@ func TestClient_EnsureActorEgressPolicy_RetriesAborted(t *testing.T) {
 	}
 	if mock.createPolicyCalls != 2 {
 		t.Errorf("createPolicyCalls = %d, want 2", mock.createPolicyCalls)
+	}
+}
+
+func TestClient_RevertActor(t *testing.T) {
+	wantActor := &ateapipb.Actor{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "task-1"},
+		Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+	}
+	tests := []struct {
+		name      string
+		errs      []error
+		wantCode  codes.Code
+		wantCalls int
+	}{
+		{
+			name:      "success on first try",
+			wantCode:  codes.OK,
+			wantCalls: 1,
+		},
+		{
+			name: "retries unavailable and aborted",
+			errs: []error{
+				status.Error(codes.Unavailable, "transient"),
+				status.Error(codes.Aborted, "conflict"),
+				nil,
+			},
+			wantCode:  codes.OK,
+			wantCalls: 3,
+		},
+		{
+			name: "does not retry failed precondition",
+			errs: []error{
+				status.Error(codes.FailedPrecondition, "no durable snapshot"),
+			},
+			wantCode:  codes.FailedPrecondition,
+			wantCalls: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockControlClient{
+				revertErrs:  slices.Clone(tc.errs),
+				revertActor: wantActor,
+			}
+			c := &Client{control: mock}
+			got, err := c.RevertActor(t.Context(), "default", "task-1")
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("status.Code(err) = %v (%v), want %v", status.Code(err), err, tc.wantCode)
+			}
+			if len(mock.revertCalls) != tc.wantCalls {
+				t.Fatalf("revertCalls = %d, want %d", len(mock.revertCalls), tc.wantCalls)
+			}
+			if tc.wantCode == codes.OK {
+				if ref := mock.revertCalls[0].GetActor(); ref.GetAtespace() != "default" || ref.GetName() != "task-1" {
+					t.Errorf("request actor = %+v, want default/task-1", ref)
+				}
+				if !proto.Equal(got, wantActor) {
+					t.Errorf("got actor = %v, want %v", got, wantActor)
+				}
+			}
+		})
 	}
 }

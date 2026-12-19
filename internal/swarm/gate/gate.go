@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -196,25 +197,14 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 		targetSHA = g.origBaseSHA
 	}
 
-	tmpDir, err := os.MkdirTemp("", "ax-swarm-gate-*")
+	tmpDir, err := CreateWorktree(ctx, g.cfg.RepoDir, targetSHA)
 	if err != nil {
-		res.Error = fmt.Sprintf("mktemp: %v", err)
-		res.Duration = time.Since(start)
-		return res
-	}
-	// git worktree add expects the target directory not to exist yet.
-	_ = os.RemoveAll(tmpDir)
-	if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "worktree", "add", "--detach", tmpDir, targetSHA); err != nil {
 		res.Stage = "apply"
-		res.Output = out
-		res.Error = fmt.Sprintf("git worktree add: %v", err)
+		res.Error = err.Error()
 		res.Duration = time.Since(start)
 		return res
 	}
-	defer func() {
-		_, _ = gitOutput(context.Background(), g.cfg.RepoDir, nil, "worktree", "remove", "--force", tmpDir)
-		_ = os.RemoveAll(tmpDir)
-	}()
+	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
 
 	// Stage 1: apply patch.
 	res.Stage = "apply"
@@ -341,6 +331,78 @@ func (g *Gate) ApplyBest(ctx context.Context) (*LeaderEntry, error) {
 	}
 	g.baseSHA = strings.TrimSpace(sha)
 	return &best, nil
+}
+
+// CommitBaseFile writes relPath to RepoDir (if it does not already exist),
+// commits it, and advances BaseSHA. Used to seed coordinator shared types
+// before wave 0 workers launch.
+func (g *Gate) CommitBaseFile(ctx context.Context, relPath, content, message string) (string, error) {
+	clean := filepath.Clean(relPath)
+	if filepath.IsAbs(clean) || clean == "." || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	full := filepath.Join(g.cfg.RepoDir, clean)
+	if _, err := os.Stat(full); err == nil {
+		return "", fmt.Errorf("file %q already exists", clean)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "add", "--", clean); err != nil {
+		_ = os.Remove(full)
+		return "", fmt.Errorf("git add %s: %v (%s)", clean, err, out)
+	}
+	if out, err := gitOutput(ctx, g.cfg.RepoDir, g.gitAuthorEnv(), "commit", "-m", message); err != nil {
+		_, _ = gitOutput(context.Background(), g.cfg.RepoDir, nil, "reset", "--", clean)
+		_ = os.Remove(full)
+		return "", fmt.Errorf("git commit %s: %v (%s)", clean, err, out)
+	}
+	sha, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	g.baseSHA = strings.TrimSpace(sha)
+	return g.baseSHA, nil
+}
+
+var repoWorktreeLocks sync.Map // clean repoDir -> *sync.Mutex
+
+func lockRepoWorktree(repoDir string) func() {
+	key := filepath.Clean(repoDir)
+	v, _ := repoWorktreeLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// CreateWorktree adds a detached git worktree at sha, serialized per repository
+// so concurrent workers and gate submissions do not race on .git/worktrees.
+func CreateWorktree(ctx context.Context, repoDir, sha string) (string, error) {
+	dir, err := os.MkdirTemp("", "ax-swarm-wt-*")
+	if err != nil {
+		return "", err
+	}
+	_ = os.RemoveAll(dir)
+	unlock := lockRepoWorktree(repoDir)
+	defer unlock()
+	if out, err := gitOutput(ctx, repoDir, nil, "worktree", "add", "--detach", dir, sha); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("git worktree add: %v (%s)", err, out)
+	}
+	return dir, nil
+}
+
+// RemoveWorktree removes a detached git worktree, serialized per repository.
+func RemoveWorktree(repoDir, wt string) {
+	unlock := lockRepoWorktree(repoDir)
+	defer unlock()
+	_, _ = gitOutput(context.Background(), repoDir, nil, "worktree", "remove", "--force", wt)
+	_ = os.RemoveAll(wt)
 }
 
 func (g *Gate) commitAndAdvance(ctx context.Context, tmpDir string, sub Submission) (string, string, error) {

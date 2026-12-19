@@ -198,6 +198,7 @@ type UniharnessServer struct {
 	closed      bool
 	watchers    map[string]*watcher
 	idleTimers  map[string]*time.Timer
+	idleGen     map[string]uint64
 	subscribers map[string]map[chan struct{}]struct{}
 	wg          sync.WaitGroup
 
@@ -251,6 +252,7 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 		defaultSnapshotFidelity: opts.DefaultSnapshotFidelity,
 		watchers:                make(map[string]*watcher),
 		idleTimers:              make(map[string]*time.Timer),
+		idleGen:                 make(map[string]uint64),
 		subscribers:             make(map[string]map[chan struct{}]struct{}),
 		budgetLimit:             make(map[string]int64),
 		budgetReserved:          make(map[string]int64),
@@ -1002,11 +1004,18 @@ func (s *UniharnessServer) idleSuspendGraceFor(state harnessState) time.Duration
 func (s *UniharnessServer) cancelIdleTimer(atespace, id string) {
 	key := sessionKey(atespace, id)
 	s.mu.Lock()
+	s.idleGen[key]++
 	if t, ok := s.idleTimers[key]; ok {
 		t.Stop()
 		delete(s.idleTimers, key)
 	}
 	s.mu.Unlock()
+}
+
+func (s *UniharnessServer) isIdleGenCurrent(key string, gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.idleGen[key] == gen
 }
 
 func (s *UniharnessServer) scheduleIdleSuspend(atespace, id string, expectedVersion int64, state harnessState) {
@@ -1020,6 +1029,8 @@ func (s *UniharnessServer) scheduleIdleSuspend(atespace, id string, expectedVers
 		s.mu.Unlock()
 		return
 	}
+	s.idleGen[key]++
+	gen := s.idleGen[key]
 	if old, ok := s.idleTimers[key]; ok {
 		old.Stop()
 		delete(s.idleTimers, key)
@@ -1029,7 +1040,7 @@ func (s *UniharnessServer) scheduleIdleSuspend(atespace, id string, expectedVers
 		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
-			s.suspendIfStillIdle(atespace, id, expectedVersion)
+			s.suspendIfStillIdle(atespace, id, expectedVersion, gen)
 		}()
 		return
 	}
@@ -1044,13 +1055,27 @@ func (s *UniharnessServer) scheduleIdleSuspend(atespace, id string, expectedVers
 		s.wg.Add(1)
 		s.mu.Unlock()
 		defer s.wg.Done()
-		s.suspendIfStillIdle(atespace, id, expectedVersion)
+		s.suspendIfStillIdle(atespace, id, expectedVersion, gen)
 	})
 	s.idleTimers[key] = timer
 	s.mu.Unlock()
 }
 
-func (s *UniharnessServer) suspendIfStillIdle(atespace, id string, expectedVersion int64) {
+func (s *UniharnessServer) suspendIfStillIdle(atespace, id string, expectedVersion int64, expectedGen uint64) {
+	key := sessionKey(atespace, id)
+	if !s.isIdleGenCurrent(key, expectedGen) {
+		return
+	}
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), 5*time.Second)
+	unlock, err := s.locker.Lock(lockCtx, "Session", atespace, id)
+	cancelLock()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if !s.isIdleGenCurrent(key, expectedGen) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	rec, err := s.store.GetSession(ctx, atespace, id)
 	cancel()

@@ -251,8 +251,8 @@ func TestSpeculativeSelectionAndFindings(t *testing.T) {
 	if res.Strategy != StrategySpeculative {
 		t.Fatalf("expected auto strategy speculative, got %s", res.Strategy)
 	}
-	if !res.Success || res.BestWorker != "spec-2" || res.BestScore != 0.9 {
-		t.Fatalf("expected spec-2 with 0.9, got %+v", res)
+	if !res.Success || res.BestWorker != "spec-2" || res.BestScore != 0.9 || res.TokensUsed != 160 {
+		t.Fatalf("expected spec-2 with 0.9 and 160 tokens, got %+v", res)
 	}
 	raw, err := os.ReadFile(filepath.Join(repo, "score.txt"))
 	if err != nil || strings.TrimSpace(string(raw)) != "0.9" {
@@ -264,7 +264,7 @@ func TestSpeculativeSelectionAndFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(findings) != 4 {
-		t.Fatalf("expected 4 findings (3 pass + 1 fail), got %d", len(findings))
+		t.Fatalf("expected 4 findings (3 pass + 1 fail), got %d: %+v (res=%+v)", len(findings), findings, res)
 	}
 	var sawFail bool
 	for _, f := range findings {
@@ -328,4 +328,140 @@ func TestSelectStrategy(t *testing.T) {
 			t.Fatalf("prompt %q: got %s, want speculative", p, got)
 		}
 	}
+}
+
+func TestContractFirstDecompositionAndFallback(t *testing.T) {
+	t.Run("shared types wave ordering and base patch", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/kv\n\ngo 1.22\n",
+		})
+		b := board.NewMemoryStore()
+		defer b.Close()
+
+		var (
+			mu          sync.Mutex
+			order       []string
+			prompts     = make(map[string]string)
+			basePatches = make(map[string]string)
+		)
+
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			order = append(order, task.WorkerID)
+			prompts[task.WorkerID] = task.Prompt
+			basePatches[task.WorkerID] = task.BasePatch
+			mu.Unlock()
+
+			switch task.WorkerID {
+			case "coordinator":
+				plan := "```json\n" + `{
+					"shared_types": "// types.go\npackage kv\n\ntype Entry struct { Key string; Val string }\n",
+					"tasks": [
+						{"id": "w1", "files": ["wal.go"], "contract": "func NewWAL() *WAL; func (w *WAL) Append(e Entry)", "depends_on": []},
+						{"id": "w2", "files": ["store.go"], "contract": "func NewStore(w *WAL) *Store", "depends_on": ["w1"]}
+					]
+				}` + "\n```"
+				return WorkerResult{Summary: plan, Tokens: 25}, nil
+			case "w1":
+				// Shared types should already be present in w1's worktree.
+				if _, err := os.Stat(filepath.Join(task.WorkDir, "types.go")); err != nil {
+					return WorkerResult{}, errors.New("missing committed types.go in w1 worktree")
+				}
+				code := "package kv\n\ntype WAL struct{}\n\nfunc NewWAL() *WAL { return &WAL{} }\nfunc (w *WAL) Append(e Entry) {}\n"
+				return WorkerResult{Summary: "add WAL", Tokens: 50}, os.WriteFile(filepath.Join(task.WorkDir, "wal.go"), []byte(code), 0o644)
+			case "w2":
+				// Wave 1 must see w1's merged wal.go.
+				if _, err := os.Stat(filepath.Join(task.WorkDir, "wal.go")); err != nil {
+					return WorkerResult{}, errors.New("missing wave 0 wal.go in w2 worktree")
+				}
+				code := "package kv\n\ntype Store struct{ w *WAL }\n\nfunc NewStore(w *WAL) *Store { return &Store{w: w} }\n"
+				return WorkerResult{Summary: "add Store", Tokens: 60}, os.WriteFile(filepath.Join(task.WorkDir, "store.go"), []byte(code), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		orch, err := New(Config{
+			RepoDir:   repo,
+			Prompt:    "Build a KV store with WAL and Store",
+			Strategy:  StrategyCollab,
+			Workers:   2,
+			VerifyCmd: []string{"go", "build", "./..."},
+			Env:       []string{"GOTOOLCHAIN=local"},
+			Board:     b,
+			Backend:   backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res := orch.Run(context.Background())
+		if !res.Success || res.Merged != 2 || res.TokensUsed != 135 {
+			t.Fatalf("unexpected run result: %+v", res)
+		}
+		if len(order) != 3 || order[0] != "coordinator" || order[1] != "w1" || order[2] != "w2" {
+			t.Fatalf("execution order = %v, want [coordinator w1 w2]", order)
+		}
+		if !strings.Contains(prompts["w1"], "type Entry struct") || !strings.Contains(prompts["w1"], "already committed in types.go") {
+			t.Fatalf("w1 prompt missing shared types notice:\n%s", prompts["w1"])
+		}
+		if !strings.Contains(basePatches["w2"], "wal.go") {
+			t.Fatalf("w2 attempt-0 BasePatch missing wave-0 wal.go diff:\n%s", basePatches["w2"])
+		}
+	})
+
+	t.Run("fallback to round-robin on invalid JSON", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/demo\n\ngo 1.22\n",
+			"a.go":   "package demo\n\nfunc A() int { return 1 }\n",
+			"b.go":   "package demo\n\nfunc B() int { return 1 }\n",
+		})
+		b := board.NewMemoryStore()
+		defer b.Close()
+
+		var (
+			mu      sync.Mutex
+			workers []string
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			workers = append(workers, task.WorkerID)
+			mu.Unlock()
+			if task.WorkerID == "coordinator" {
+				return WorkerResult{Summary: "not valid json at all", Tokens: 10}, nil
+			}
+			for _, p := range task.OwnedPaths {
+				fn := "A"
+				if p == "b.go" {
+					fn = "B"
+				}
+				if err := os.WriteFile(filepath.Join(task.WorkDir, p), []byte("package demo\n\nfunc "+fn+"() int { return 2 }\n"), 0o644); err != nil {
+					return WorkerResult{}, err
+				}
+			}
+			return WorkerResult{Summary: "update " + task.WorkerID, Tokens: 20}, nil
+		}}
+
+		orch, err := New(Config{
+			RepoDir:   repo,
+			Prompt:    "Return 2 from A and B",
+			Strategy:  StrategyCollab,
+			Workers:   2,
+			VerifyCmd: []string{"go", "build", "./..."},
+			Env:       []string{"GOTOOLCHAIN=local"},
+			Board:     b,
+			Backend:   backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.Merged != 2 || res.TokensUsed != 50 {
+			t.Fatalf("unexpected fallback result: %+v", res)
+		}
+		findings, err := b.Read(context.Background(), 0, board.Filter{Kind: board.KindFinding})
+		if err != nil || len(findings) == 0 || !strings.Contains(findings[0].Body, "fell back to round-robin") {
+			t.Fatalf("expected fallback finding on board, got %+v (err=%v)", findings, err)
+		}
+	})
 }
