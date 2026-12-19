@@ -35,7 +35,7 @@ import (
 
 const (
 	DefaultAuditorMaxTurns            = 4
-	DefaultAuditIntegratorMaxTurns    = 16
+	DefaultAuditIntegratorMaxTurns    = 22
 	maxAuditDiffBytes                 = 40 * 1024
 	maxAuditTestBytes                 = 24 * 1024
 	maxAuditPerDualTestBytes          = 16 * 1024

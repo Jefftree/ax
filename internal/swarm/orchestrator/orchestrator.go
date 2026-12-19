@@ -1720,7 +1720,7 @@ func (o *Orchestrator) runSpeculative(
 			}
 		}
 		if isOpt && round == 3 && r2Attempt != nil && r2Attempt.passed {
-			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, starterSection, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
+			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
 			continue
 		}
 		topK := 2
@@ -1736,7 +1736,8 @@ func (o *Orchestrator) runSpeculative(
 		if err != nil {
 			break
 		}
-		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt, testFreeDebug, equivTestContent)
+		synthStarter := FormatLocalizedFiles(wt, nil, defaultLocalizedInlineBytes)
+		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, synthStarter, round, top, isOpt, testFreeDebug, equivTestContent)
 		synthAgent := o.agentForRole("integrator")
 		synthModel := o.modelForIntegrator(o.cfg.ModelWorker)
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
@@ -1841,7 +1842,7 @@ func (o *Orchestrator) runSpeculative(
 	// strictly faster than the best candidate so far.
 	if isOpt && rounds == 2 && r2Attempt != nil && r2Attempt.passed && r2Attempt.score < 1.0 && ctx.Err() == nil {
 		if exceeded, _ := budget.Exceeded(); !exceeded && pb.enabled && pb.remaining(time.Now()) >= minOptSynthR3Remaining {
-			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, starterSection, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
+			o.runOptFocusedRound3(ctx, b, g, budget, stall, boardURL, liveBoardURL, token, origSHA, origTestFiles, equivTestContent, *r2Attempt, attempts, &accepted, &rejected)
 		}
 	}
 
@@ -1888,7 +1889,7 @@ func (o *Orchestrator) runOptFocusedRound3(
 	boardURL, liveBoardURL, token string,
 	origSHA string,
 	origTestFiles map[string]struct{},
-	starterSection, equivTestContent string,
+	equivTestContent string,
 	r2 specAttempt,
 	attempts []specAttempt,
 	accepted, rejected *atomic.Int64,
@@ -1916,7 +1917,8 @@ func (o *Orchestrator) runOptFocusedRound3(
 	if err != nil {
 		return
 	}
-	synthPrompt := buildOptRound3Prompt(o.cfg.Prompt, starterSection, r2, bestAttempt, equivTestContent)
+	synthStarter := FormatLocalizedFiles(wt, nil, defaultLocalizedInlineBytes)
+	synthPrompt := buildOptRound3Prompt(o.cfg.Prompt, synthStarter, r2, bestAttempt, equivTestContent)
 	synthAgent := o.agentForRole("integrator")
 	synthModel := o.modelForIntegrator(o.cfg.ModelWorker)
 	wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
@@ -2035,6 +2037,7 @@ func buildOptRound3Prompt(rootPrompt, starterSection string, r2 specAttempt, bes
 	} else {
 		sb.WriteString("Round 3 will only be adopted if it passes w-equiv AND is strictly faster than Round 2.\n")
 	}
+	sb.WriteString("Use read_files selectively on the target .go files you need, apply surgical patch_file edits (do not rewrite untouched files in full), and run focused profiling/benchmark iterations before calling done.\n")
 	sb.WriteString(optimizationBenchmarkHint + "\n")
 	if strings.TrimSpace(equivTestContent) != "" {
 		fmt.Fprintf(&sb, "\nDifferential equivalence oracle (%s): your candidate MUST pass every edge case (empty filters \"\", empty ranges, half-open boundaries, input slice immutability, concurrent -race, exact reference agreement) under `go test -race -timeout 30s ./...` before it will be scored or accepted:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(equivTestContent, maxEquivSynthSnippetBytes))
@@ -2090,6 +2093,7 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 			fmt.Fprintf(&sb, "\nRound %d synthesis (optimization): previous attempts did not reach SCORE >= 1.0. ", round)
 		}
 		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below, use the benchmark/profile hotspots to eliminate remaining CPU and allocation bottlenecks, and optimize further.\n")
+		sb.WriteString("Use read_files selectively on the target .go files you need, apply surgical patch_file edits (do not rewrite untouched files in full), and run focused profiling/benchmark iterations before calling done.\n")
 		sb.WriteString(optimizationBenchmarkHint + "\n")
 		if strings.TrimSpace(equivTestContent) != "" {
 			fmt.Fprintf(&sb, "\nDifferential equivalence oracle (%s): your candidate MUST pass every edge case (empty filters \"\", empty ranges, half-open boundaries, input slice immutability, concurrent -race, exact reference agreement) under `go test -race -timeout 30s ./...` before it will be scored or accepted:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(equivTestContent, maxEquivSynthSnippetBytes))

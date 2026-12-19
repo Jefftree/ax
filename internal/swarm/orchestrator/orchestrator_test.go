@@ -2970,9 +2970,29 @@ func Compute(filter string) int {
 			"eliminate the top remaining CPU/alloc bottleneck in the fresh pprof profile while keeping w-equiv green!",
 			"BenchmarkCompute",
 			"TestEquivEmptyFilter",
+			"Existing starter files in /workspace:",
+			"(File contents omitted",
+			"surgical patch_file",
 		} {
 			if !strings.Contains(p3, want) {
 				t.Fatalf("spec-synth-r3 prompt missing %q:\n%s", want, p3)
+			}
+		}
+		if strings.Contains(p3, "### /workspace/engine.go") {
+			t.Fatalf("spec-synth-r3 prompt should use localized file inventory rather than inlining engine.go:\n%s", p3)
+		}
+		p2 := prompts["spec-synth-r2"]
+		for _, want := range []string{"Existing starter files in /workspace:", "(File contents omitted", "surgical patch_file"} {
+			if !strings.Contains(p2, want) {
+				t.Fatalf("spec-synth-r2 prompt missing %q:\n%s", want, p2)
+			}
+		}
+		if strings.Contains(p2, "### /workspace/engine.go") {
+			t.Fatalf("spec-synth-r2 prompt should use localized file inventory rather than inlining engine.go:\n%s", p2)
+		}
+		for _, fullWorker := range []string{"w-equiv", "spec-1"} {
+			if !strings.Contains(prompts[fullWorker], "### /workspace/engine.go") {
+				t.Fatalf("%s prompt should keep full inlined starter files:\n%s", fullWorker, prompts[fullWorker])
 			}
 		}
 	})

@@ -36,7 +36,7 @@ import (
 
 const (
 	DefaultBaseURL                     = "https://generativelanguage.googleapis.com"
-	DefaultModel                       = "gemini-2.5-pro"
+	DefaultModel                       = "gemini-3-flash-preview"
 	DefaultMaxOutputTokens             = 65536
 	DefaultRequestTimeout              = 240 * time.Second
 	DefaultFirstByteTimeout            = 90 * time.Second
