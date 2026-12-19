@@ -486,3 +486,33 @@ func TestExecShellKillsProcessGroup(t *testing.T) {
 		t.Fatalf("execShell took %s; grandchild likely kept pipe open", elapsed)
 	}
 }
+
+func TestThinkingLevelOverridesBudget(t *testing.T) {
+	var gotReq GenerateRequest
+	srv := newScriptedServer(t, func(_ int, _ *http.Request, body GenerateRequest) (int, any) {
+		gotReq = body
+		return http.StatusOK, GenerateResponse{
+			Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{Text: "ok"}}}}},
+		}
+	})
+	budget := 1024
+	client, err := NewClient(ClientConfig{
+		BaseURL:        srv.URL,
+		Model:          "gemini-3-flash-preview",
+		ThinkingBudget: &budget,
+		ThinkingLevel:  "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Generate(context.Background(), "", []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tc := gotReq.GenerationConfig.ThinkingConfig
+	if tc == nil || tc.ThinkingLevel != "LOW" || tc.ThinkingBudget != nil {
+		t.Fatalf("got ThinkingConfig=%+v, want ThinkingLevel=LOW ThinkingBudget=nil", tc)
+	}
+	if DefaultRequestTimeout != 120*time.Second {
+		t.Fatalf("DefaultRequestTimeout=%s, want 120s", DefaultRequestTimeout)
+	}
+}

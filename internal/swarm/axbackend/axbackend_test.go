@@ -15,6 +15,7 @@
 package axbackend
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -63,6 +64,7 @@ type mockAXServer struct {
 	streamDrops     map[string][]error // injected once per StreamEvents call when non-empty
 	diffBySession   map[string]string
 	fastAgentStdout string
+	fastAgentStderr string
 	streamSinceSeqs []int64
 }
 
@@ -212,7 +214,7 @@ func (m *mockAXServer) ExecSession(_ context.Context, req *v1alpha1.ExecSessionR
 	})
 	joined := strings.Join(req.GetCommand(), " ")
 	if strings.Contains(joined, "ax-swarm-agent") && m.fastAgentStdout != "" {
-		return &v1alpha1.ExecSessionResponse{ExitCode: 0, Stdout: []byte(m.fastAgentStdout)}, nil
+		return &v1alpha1.ExecSessionResponse{ExitCode: 0, Stdout: []byte(m.fastAgentStdout), Stderr: []byte(m.fastAgentStderr)}, nil
 	}
 	if strings.Contains(joined, "git diff") {
 		diff := m.diffBySession[req.GetSessionId()]
@@ -520,8 +522,53 @@ func TestAXBackendFastAgent(t *testing.T) {
 	if !strings.Contains(coordCmd, "--model gemini-2.5-pro") {
 		t.Errorf("coordinator missing model override: %s", coordCmd)
 	}
+	if !strings.Contains(coordCmd, "--max-turns 3") {
+		t.Errorf("coordinator missing --max-turns 3: %s", coordCmd)
+	}
 	if strings.Contains(coordCmd, "--preflight") {
 		t.Errorf("coordinator should not receive --preflight: %s", coordCmd)
+	}
+}
+
+func TestAXBackendFastAgentStderrAndH7Flags(t *testing.T) {
+	mock, axClient, agentClient := startMockServer(t)
+	mock.fastAgentStdout = "{\"summary\":\"ok\",\"tokens\":10}\n"
+	mock.fastAgentStderr = "[fastagent] turn=1 dur=500ms tools=write_files tokens=10\n"
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644)
+	tb := 1024
+	var logBuf bytes.Buffer
+	b, err := New(Config{
+		AXClient:       axClient,
+		AgentClient:    agentClient,
+		Agent:          "fast",
+		ThinkingBudget: &tb,
+		ThinkingLevel:  "LOW",
+		RequestTimeout: 120 * time.Second,
+		Image:          "example.com/img@sha256:abc",
+		Log:            &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+		WorkerID: "spec-1",
+		Role:     "speculative",
+		Prompt:   "go",
+		WorkDir:  dir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cmdStr := strings.Join(mock.execCalls[0].command, " ")
+	if !strings.Contains(cmdStr, "--thinking-level LOW") || strings.Contains(cmdStr, "--thinking-budget") {
+		t.Errorf("expected --thinking-level LOW without --thinking-budget: %s", cmdStr)
+	}
+	if !strings.Contains(cmdStr, "--req-timeout 2m0s") {
+		t.Errorf("expected --req-timeout 2m0s: %s", cmdStr)
+	}
+	if !strings.Contains(logBuf.String(), "[spec-1] [fastagent] turn=1") {
+		t.Errorf("expected prefixed stderr, got %q", logBuf.String())
 	}
 }
 

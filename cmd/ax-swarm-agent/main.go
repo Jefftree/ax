@@ -55,6 +55,7 @@ func main() {
 	model := flag.String("model", defaultEnv("AX_SWARM_MODEL", fastagent.DefaultModel), "Gemini model name")
 	temp := flag.Float64("temp", defaultTemp, "sampling temperature")
 	thinkingBudget := flag.Int("thinking-budget", defaultThinkingBudget, "optional Gemini thinking budget (0 disables, -1 dynamic)")
+	thinkingLevel := flag.String("thinking-level", defaultEnv("AX_SWARM_THINKING_LEVEL", ""), "optional Gemini 3 thinking level (MINIMAL, LOW, MEDIUM, HIGH; overrides --thinking-budget)")
 	maxOutputTokens := flag.Int("max-output-tokens", fastagent.DefaultMaxOutputTokens, "max output tokens per request")
 	maxTurns := flag.Int("max-turns", fastagent.DefaultMaxTurns, "max model turns")
 	maxTokens := flag.Int64("max-tokens", 0, "optional total token budget (0 = unlimited)")
@@ -83,6 +84,7 @@ func main() {
 		BaseURL:         *baseURL,
 		Model:           *model,
 		ThinkingBudget:  budgetPtr,
+		ThinkingLevel:   strings.TrimSpace(*thinkingLevel),
 		MaxOutputTokens: *maxOutputTokens,
 		Temperature:     &t,
 		Timeout:         *reqTimeout,

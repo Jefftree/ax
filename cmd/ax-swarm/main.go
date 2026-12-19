@@ -35,6 +35,7 @@ import (
 
 	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/board"
+	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/gate"
 	"github.com/google/ax/internal/swarm/mcp"
 	"github.com/google/ax/internal/swarm/orchestrator"
@@ -188,6 +189,11 @@ func runSwarm(ctx context.Context, args []string) error {
 	modelWorker := fs.String("model-worker", "", "optional model override for worker and speculative turns")
 	temp := fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
 	thinkingBudget := fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
+	thinkingLevel := fs.String("thinking-level", "", "optional Gemini 3 thinking level: MINIMAL, LOW, MEDIUM, HIGH (overrides --thinking-budget)")
+	reqTimeout := fs.Duration("req-timeout", fastagent.DefaultRequestTimeout, "per-request LLM HTTP timeout for fast agent workers")
+	stopOnFirstPass := fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers as soon as one passes with SCORE >= 1.0")
+	rounds := fs.Int("rounds", 1, "speculative rounds (>1 runs cross-branch synthesis on top 2 attempts when SCORE < 1.0)")
+	autoSingleThreshold := fs.Int("auto-single-threshold", 0, "when --mode=auto and total starter .go bytes <= threshold (and <=6 files), route directly to single (0 disables)")
 	image := fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image for creating cached workspaces (ax backend)")
 	workspaceName := fs.String("workspace", "", "optional pre-created AX Workspace name (ax backend)")
 	useFork := fs.Bool("fork", true, "spawn workers via ForkSession from a shared base session (ax backend)")
@@ -242,6 +248,11 @@ func runSwarm(ctx context.Context, args []string) error {
 	if workerModel == "" {
 		workerModel = *modelName
 	}
+	if effectiveMode == "auto" && *autoSingleThreshold > 0 {
+		if orchestrator.SelectStrategyWithThreshold(string(promptBytes), absDir, orchestrator.StrategyAuto, *autoSingleThreshold) == orchestrator.StrategySingle {
+			effectiveMode = "single"
+		}
+	}
 
 	var backend orchestrator.WorkerBackend
 	switch strings.ToLower(strings.TrimSpace(*backendKind)) {
@@ -273,6 +284,8 @@ func runSwarm(ctx context.Context, args []string) error {
 			ModelWorker:      workerModel,
 			Temperature:      tempPtr,
 			ThinkingBudget:   thinkingBudgetPtr,
+			ThinkingLevel:    strings.TrimSpace(*thinkingLevel),
+			RequestTimeout:   *reqTimeout,
 			Image:            *image,
 			WorkspaceName:    *workspaceName,
 			UseFork:          *useFork && effectiveMode != "single",
@@ -332,6 +345,7 @@ func runSwarm(ctx context.Context, args []string) error {
 				Model:          workerModel,
 				Temperature:    tempPtr,
 				ThinkingBudget: thinkingBudgetPtr,
+				ThinkingLevel:  strings.TrimSpace(*thinkingLevel),
 			})
 			totalTokens += wres.Tokens
 			promptTokens += wres.PromptTokens
@@ -394,22 +408,27 @@ func runSwarm(ctx context.Context, args []string) error {
 	}
 	defer cleanupGit()
 
+	stopFirst := *stopOnFirstPass
 	orch, err := orchestrator.New(orchestrator.Config{
-		RepoDir:          absDir,
-		Prompt:           string(promptBytes),
-		Strategy:         orchestrator.Strategy(effectiveMode),
-		Workers:          *workers,
-		MaxRetries:       *maxRetries,
-		FastCheck:        shellArgv(*fastCheck),
-		VerifyCmd:        shellArgv(vCmd),
-		VerifyTimeout:    2 * time.Minute,
-		MaxTokens:        *maxTokens,
-		MaxWallClock:     *timeout,
-		ModelCoordinator: coordModel,
-		ModelWorker:      workerModel,
-		Temperature:      tempPtr,
-		ThinkingBudget:   thinkingBudgetPtr,
-		Backend:          backend,
+		RepoDir:             absDir,
+		Prompt:              string(promptBytes),
+		Strategy:            orchestrator.Strategy(effectiveMode),
+		Workers:             *workers,
+		MaxRetries:          *maxRetries,
+		FastCheck:           shellArgv(*fastCheck),
+		VerifyCmd:           shellArgv(vCmd),
+		VerifyTimeout:       2 * time.Minute,
+		MaxTokens:           *maxTokens,
+		MaxWallClock:        *timeout,
+		StopOnFirstPass:     &stopFirst,
+		Rounds:              *rounds,
+		AutoSingleThreshold: *autoSingleThreshold,
+		ModelCoordinator:    coordModel,
+		ModelWorker:         workerModel,
+		Temperature:         tempPtr,
+		ThinkingBudget:      thinkingBudgetPtr,
+		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
+		Backend:             backend,
 	})
 	if err != nil {
 		return err

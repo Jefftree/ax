@@ -538,3 +538,95 @@ func TestFormatStarterFilesInlinesSmallRepo(t *testing.T) {
 		t.Fatalf("PROMPT.md content should not be double-inlined:\n%s", out)
 	}
 }
+
+func TestSpeculativeStopOnFirstPass(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{
+		"go.mod": "module example.com/demo\n\ngo 1.22\n",
+		"a.go":   "package demo\n\nfunc A() int {\n\tx := 1\n\treturn x\n}\n",
+	})
+	cancelled := make(chan struct{}, 2)
+	backend := funcBackend{fn: func(ctx context.Context, task WorkerTask) (WorkerResult, error) {
+		if task.WorkerID == "spec-1" {
+			err := os.WriteFile(filepath.Join(task.WorkDir, "a.go"), []byte("package demo\n\nfunc A() int {\n\treturn 42\n}\n"), 0o644)
+			return WorkerResult{Summary: "fast win", Tokens: 10}, err
+		}
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return WorkerResult{}, ctx.Err()
+	}}
+	orch, err := New(Config{
+		RepoDir:   repo,
+		Prompt:    "Optimize A",
+		Strategy:  StrategySpeculative,
+		Workers:   3,
+		VerifyCmd: []string{"go", "build", "./..."},
+		Env:       []string{"GOTOOLCHAIN=local"},
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success || res.BestWorker != "spec-1" || res.BestScore != 1.0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(cancelled) != 2 {
+		t.Fatalf("expected 2 siblings cancelled early, got %d", len(cancelled))
+	}
+}
+
+func TestSpeculativeMultiRoundSynthesis(t *testing.T) {
+	repo := initGoRepo(t, map[string]string{"score.txt": "0.0\n"})
+	var synthPrompt string
+	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+		switch task.WorkerID {
+		case "spec-1":
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "score.txt"), []byte("0.6\n"), 0o644)
+			return WorkerResult{Summary: "a1", Tokens: 10}, nil
+		case "spec-2":
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "score.txt"), []byte("0.4\n"), 0o644)
+			return WorkerResult{Summary: "a2", Tokens: 10}, nil
+		case "spec-synth-r2":
+			synthPrompt = task.Prompt
+			_ = os.WriteFile(filepath.Join(task.WorkDir, "score.txt"), []byte("1.0\n"), 0o644)
+			return WorkerResult{Summary: "synthesized", Tokens: 15}, nil
+		default:
+			return WorkerResult{}, nil
+		}
+	}}
+	orch, err := New(Config{
+		RepoDir:   repo,
+		Prompt:    "Optimize score",
+		Strategy:  StrategySpeculative,
+		Workers:   2,
+		Rounds:    2,
+		VerifyCmd: []string{"bash", "-c", "echo SCORE=$(cat score.txt)"},
+		Backend:   backend,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := orch.Run(context.Background())
+	if !res.Success || res.BestWorker != "spec-synth-r2" || res.BestScore != 1.0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !strings.Contains(synthPrompt, "spec-1") || !strings.Contains(synthPrompt, "spec-2") || !strings.Contains(synthPrompt, "Round 2 synthesis") {
+		t.Fatalf("synthesis prompt missing round 1 context:\n%s", synthPrompt)
+	}
+}
+
+func TestSelectStrategyWithThreshold(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package demo\nfunc A() {}\n"), 0o644)
+
+	if got := SelectStrategyWithThreshold("Implement KV store", dir, StrategyAuto, 0); got != StrategyCollab {
+		t.Fatalf("threshold=0: got %s, want collab", got)
+	}
+	if got := SelectStrategyWithThreshold("Implement KV store", dir, StrategyAuto, 6000); got != StrategySingle {
+		t.Fatalf("threshold=6000: got %s, want single", got)
+	}
+	if got := SelectStrategyWithThreshold("Implement KV store", dir, StrategyCollab, 6000); got != StrategyCollab {
+		t.Fatalf("explicit collab: got %s, want collab", got)
+	}
+}

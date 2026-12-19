@@ -36,7 +36,7 @@ const (
 	DefaultBaseURL         = "https://generativelanguage.googleapis.com"
 	DefaultModel           = "gemini-2.5-pro"
 	DefaultMaxOutputTokens = 16384
-	DefaultRequestTimeout  = 45 * time.Second
+	DefaultRequestTimeout  = 120 * time.Second
 	defaultMaxHTTPRetries  = 2
 	defaultRetryBaseDelay  = 500 * time.Millisecond
 	maxRetryDelay          = 15 * time.Second
@@ -49,6 +49,7 @@ type ClientConfig struct {
 	APIKey          string
 	Model           string
 	ThinkingBudget  *int
+	ThinkingLevel   string
 	MaxOutputTokens int
 	Temperature     *float64
 	Timeout         time.Duration
@@ -163,9 +164,11 @@ type GenerationConfig struct {
 	ThinkingConfig  *ThinkingConfig `json:"thinkingConfig,omitempty"`
 }
 
-// ThinkingConfig configures Gemini's reasoning token budget.
+// ThinkingConfig configures Gemini's reasoning token budget or level.
+// Gemini 3 models use ThinkingLevel and reject requests specifying both fields.
 type ThinkingConfig struct {
-	ThinkingBudget *int `json:"thinkingBudget,omitempty"`
+	ThinkingBudget *int   `json:"thinkingBudget,omitempty"`
+	ThinkingLevel  string `json:"thinkingLevel,omitempty"`
 }
 
 // GenerateResponse is the response payload from models.generateContent.
@@ -221,7 +224,9 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		Temperature:     &temp,
 		MaxOutputTokens: c.cfg.MaxOutputTokens,
 	}
-	if c.cfg.ThinkingBudget != nil {
+	if lvl := strings.ToUpper(strings.TrimSpace(c.cfg.ThinkingLevel)); lvl != "" {
+		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingLevel: lvl}
+	} else if c.cfg.ThinkingBudget != nil {
 		b := *c.cfg.ThinkingBudget
 		genCfg.ThinkingConfig = &ThinkingConfig{ThinkingBudget: &b}
 	}
