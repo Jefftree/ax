@@ -586,8 +586,8 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 			t.Errorf("%s prompt missing incremental-write instruction", id)
 		}
 	}
-	// Phase-1 builders (b1, b2, b3) and w-test use ThinkingLevelWorker (LOW) to prevent
-	// Turn-1 MAX_TOKENS stalls, while Phase-2 synth-r2 and w-review keep ThinkingLevel (MEDIUM).
+	// Phase-1 builders (b1, b2, b3), w-test, and w-review use ThinkingLevelWorker (LOW) to prevent
+	// Turn-1 MAX_TOKENS / timeout stalls, while Phase-2 synth-r2 keeps ThinkingLevel (MEDIUM).
 	check("b1", "gemini-4-neon", "LOW", 0.0)
 	check("b2", "gemini-4-neon", "LOW", 0.2)
 	check("b3", "gemini-3-flash-preview", "LOW", 0.3)
@@ -598,8 +598,8 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 	if sr, ok := tasks["synth-r2"]; !ok || sr.ThinkingLevel != "MEDIUM" {
 		t.Fatalf("synth-r2 expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, sr.ThinkingLevel)
 	}
-	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "MEDIUM" {
-		t.Fatalf("w-review expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, wr.ThinkingLevel)
+	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "LOW" {
+		t.Fatalf("w-review expected ThinkingLevel=LOW, got ok=%v tl=%q", ok, wr.ThinkingLevel)
 	}
 }
 
@@ -932,6 +932,170 @@ func newStreamInternal(id uint32, win int64) *Stream { return &Stream{ID: id, wi
 		mu.Unlock()
 		if !strings.Contains(gotPrompt, "API DRIFT: exported func NewStream changed") {
 			t.Fatalf("synth-r2 prompt missing API DRIFT diagnostic:\n%s", gotPrompt)
+		}
+	})
+}
+
+func TestHeterogeneousBuilderModelsAgentsAndRoleModels(t *testing.T) {
+	t.Run("tournament assigns BuilderModels, BuilderAgents, ModelIntegrator, and ModelAuditor", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/het\n\ngo 1.22\n",
+			"lib.go": "package het\n\nfunc Val() int { return 0 }\n",
+		})
+		var (
+			mu    sync.Mutex
+			tasks = make(map[string]WorkerTask)
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			tasks[task.WorkerID] = task
+			mu.Unlock()
+			switch task.WorkerID {
+			case "b1":
+				return WorkerResult{Summary: "b1 partial", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package het\n\nfunc Val() int { return 2 }\n"), 0o644)
+			case "b2", "b3":
+				return WorkerResult{Summary: task.WorkerID, Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package het\n\nfunc Val() int { return 3 }\n"), 0o644)
+			case "w-test":
+				return WorkerResult{Summary: "tests", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_test.go"),
+					[]byte("package het\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 1 { t.Fatal(\"bad\") } }\n"), 0o644)
+			case "synth-r2":
+				return WorkerResult{Summary: "synth fix", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package het\n\nfunc Val() int { return 1 }\n"), 0o644)
+			case "w-review":
+				return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["add comment"]}`, Tokens: 10}, nil
+			case "integrator-audit":
+				return WorkerResult{Summary: "audit fix", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package het\n\n// Val returns 1.\nfunc Val() int { return 1 }\n"), 0o644)
+			default:
+				return WorkerResult{}, nil
+			}
+		}}
+
+		withAudit := true
+		orch, err := New(Config{
+			RepoDir:          repo,
+			Prompt:           "Implement Val()=1.",
+			Strategy:         StrategyTournament,
+			Workers:          3,
+			WallBudget:       180 * time.Second,
+			AgentCoordinator: "fast",
+			AgentWorker:      "fast",
+			AgentIntegrator:  "fast",
+			ModelCoordinator: "gemini-2.5-pro",
+			ModelWorker:      "gemini-2.5-flash",
+			ModelIntegrator:  "gemini-4-carbon",
+			ModelAuditor:     "gemini-4-neon",
+			BuilderModels:    []string{"gemini-3-flash-preview", "gemini-4-neon"},
+			BuilderAgents:    []string{"fast", "agy"},
+			WithSpecAuditor:  &withAudit,
+			VerifyCmd:        []string{"go", "test", "./..."},
+			Env:              []string{"GOTOOLCHAIN=local"},
+			Backend:          backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success {
+			t.Fatalf("expected tournament success, got %+v", res)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := map[string]struct{ model, agent string }{
+			"b1":               {"gemini-3-flash-preview", "fast"},
+			"b2":               {"gemini-4-neon", "agy"},
+			"b3":               {"gemini-3-flash-preview", "fast"},
+			"synth-r2":         {"gemini-4-carbon", "fast"},
+			"w-review":         {"gemini-4-neon", "fast"},
+			"integrator-audit": {"gemini-4-carbon", "fast"},
+		}
+		for id, exp := range want {
+			tk, ok := tasks[id]
+			if !ok {
+				t.Fatalf("worker %s was not called", id)
+			}
+			if tk.Model != exp.model || tk.Agent != exp.agent {
+				t.Errorf("worker %s got (model=%q, agent=%q), want (%q, %q)", id, tk.Model, tk.Agent, exp.model, exp.agent)
+			}
+		}
+	})
+
+	t.Run("speculative assigns BuilderModels, BuilderAgents, and ModelIntegrator", func(t *testing.T) {
+		repo := initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/hetspec\n\ngo 1.22\n",
+			"lib.go": "package hetspec\n\nfunc Val() int { return 0 }\n",
+			"lib_test.go": `package hetspec
+
+import "testing"
+
+func TestVal(t *testing.T) {
+	if Val() != 1 {
+		t.Fatal("want 1")
+	}
+}
+`,
+		})
+		var (
+			mu    sync.Mutex
+			tasks = make(map[string]WorkerTask)
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			tasks[task.WorkerID] = task
+			mu.Unlock()
+			if strings.HasPrefix(task.WorkerID, "spec-synth-") {
+				return WorkerResult{Summary: "synth ok", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+					[]byte("package hetspec\n\nfunc Val() int { return 1 }\n"), 0o644)
+			}
+			return WorkerResult{Summary: "partial", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "lib.go"),
+				[]byte("package hetspec\n\nfunc Val() int { return 2 }\n"), 0o644)
+		}}
+
+		stopFirst := false
+		orch, err := New(Config{
+			RepoDir:         repo,
+			Prompt:          "Fix bug so Val() returns 1.",
+			Strategy:        StrategySpeculative,
+			Workers:         3,
+			Rounds:          2,
+			StopOnFirstPass: &stopFirst,
+			AgentWorker:     "fast",
+			AgentIntegrator: "fast",
+			ModelWorker:     "gemini-2.5-flash",
+			ModelIntegrator: "gemini-4-carbon",
+			BuilderModels:   []string{"gemini-3-flash-preview", "gemini-4-neon"},
+			BuilderAgents:   []string{"fast", "claude"},
+			VerifyCmd:       []string{"go", "test", "./..."},
+			Env:             []string{"GOTOOLCHAIN=local"},
+			Backend:         backend,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "spec-synth-r2" {
+			t.Fatalf("expected speculative synth success, got %+v", res)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := map[string]struct{ model, agent string }{
+			"spec-1":        {"gemini-3-flash-preview", "fast"},
+			"spec-2":        {"gemini-4-neon", "claude"},
+			"spec-3":        {"gemini-3-flash-preview", "fast"},
+			"spec-synth-r2": {"gemini-4-carbon", "fast"},
+		}
+		for id, exp := range want {
+			tk, ok := tasks[id]
+			if !ok {
+				t.Fatalf("worker %s was not called", id)
+			}
+			if tk.Model != exp.model || tk.Agent != exp.agent {
+				t.Errorf("worker %s got (model=%q, agent=%q), want (%q, %q)", id, tk.Model, tk.Agent, exp.model, exp.agent)
+			}
 		}
 	})
 }

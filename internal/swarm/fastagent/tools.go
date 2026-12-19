@@ -17,6 +17,8 @@ package fastagent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,9 +36,11 @@ import (
 )
 
 const (
-	maxReadFileBytes = 32 * 1024
-	maxCmdOutBytes   = 12 * 1024
-	defaultCmdTime   = 30 * time.Second
+	maxReadFileBytes       = 32 * 1024
+	maxCmdOutBytes         = 12 * 1024
+	goTestCompactThreshold = 4 * 1024
+	readDedupWindowTurns   = 6
+	defaultCmdTime         = 30 * time.Second
 )
 
 func toolDeclarations(includeBoard bool) []Tool {
@@ -181,10 +185,22 @@ func toolDeclarations(includeBoard bool) []Tool {
 	return []Tool{{FunctionDeclarations: decls}}
 }
 
+type seenFileEntry struct {
+	hash       string
+	turn       int
+	contentIdx int
+}
+
 type toolbox struct {
 	root       string
 	cmdTimeout time.Duration
 	board      *boardClient
+
+	seenMu          sync.Mutex
+	seenFiles       map[string]seenFileEntry
+	currentTurn     int
+	currentModelIdx int
+	currentRespIdx  int
 }
 
 func newToolbox(workDir string, cmdTimeout time.Duration) (*toolbox, error) {
@@ -204,7 +220,96 @@ func newToolbox(workDir string, cmdTimeout time.Duration) (*toolbox, error) {
 	return &toolbox{
 		root:       abs,
 		cmdTimeout: cmdTimeout,
+		seenFiles:  make(map[string]seenFileEntry),
 	}, nil
+}
+
+func (t *toolbox) resetFileCache() {
+	t.seenMu.Lock()
+	t.seenFiles = make(map[string]seenFileEntry)
+	t.currentTurn = 0
+	t.currentModelIdx = 0
+	t.currentRespIdx = 0
+	t.seenMu.Unlock()
+}
+
+func (t *toolbox) setTurnContext(turn, modelIdx, respIdx int) {
+	t.seenMu.Lock()
+	t.currentTurn = turn
+	t.currentModelIdx = modelIdx
+	t.currentRespIdx = respIdx
+	t.seenMu.Unlock()
+}
+
+func (t *toolbox) turnContext() (turn, modelIdx, respIdx int) {
+	t.seenMu.Lock()
+	defer t.seenMu.Unlock()
+	return t.currentTurn, t.currentModelIdx, t.currentRespIdx
+}
+
+func (t *toolbox) recordFileSeen(canonRel, hash string, turn, contentIdx int) {
+	t.seenMu.Lock()
+	if t.seenFiles == nil {
+		t.seenFiles = make(map[string]seenFileEntry)
+	}
+	t.seenFiles[canonRel] = seenFileEntry{
+		hash:       hash,
+		turn:       turn,
+		contentIdx: contentIdx,
+	}
+	t.seenMu.Unlock()
+}
+
+func (t *toolbox) forgetFileSeen(canonRel string) {
+	t.seenMu.Lock()
+	delete(t.seenFiles, canonRel)
+	t.seenMu.Unlock()
+}
+
+func (t *toolbox) lookupUnchangedFile(canonRel, hash string, curTurn int) (int, bool) {
+	if curTurn <= 0 {
+		return 0, false
+	}
+	t.seenMu.Lock()
+	entry, ok := t.seenFiles[canonRel]
+	t.seenMu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	if entry.hash == hash && entry.turn < curTurn && curTurn-entry.turn <= readDedupWindowTurns {
+		return entry.turn, true
+	}
+	return 0, false
+}
+
+func (t *toolbox) invalidateContentIndices(indices []int) {
+	if len(indices) == 0 {
+		return
+	}
+	pruned := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		pruned[idx] = true
+	}
+	t.seenMu.Lock()
+	for k, entry := range t.seenFiles {
+		if pruned[entry.contentIdx] {
+			delete(t.seenFiles, k)
+		}
+	}
+	t.seenMu.Unlock()
+}
+
+func (t *toolbox) canonicalRel(full string) string {
+	rel, err := filepath.Rel(t.root, full)
+	if err != nil {
+		return filepath.ToSlash(full)
+	}
+	return filepath.ToSlash(rel)
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 type toolOutcome struct {
@@ -321,6 +426,8 @@ func (t *toolbox) readFiles(raw json.RawMessage) toolOutcome {
 	if len(args.Paths) == 0 {
 		return toolOutcome{name: "read_files", response: map[string]any{"error": "paths is required"}}
 	}
+	curTurn, _, curRespIdx := t.turnContext()
+	sliced := args.StartLine > 0 || args.EndLine > 0
 	files := make(map[string]any, len(args.Paths))
 	for _, p := range args.Paths {
 		full, err := t.resolvePath(p)
@@ -333,9 +440,21 @@ func (t *toolbox) readFiles(raw json.RawMessage) toolOutcome {
 			files[p] = map[string]any{"error": err.Error()}
 			continue
 		}
+		canonRel := t.canonicalRel(full)
+		hash := sha256Hex(data)
+		if !sliced {
+			if prevTurn, unchanged := t.lookupUnchangedFile(canonRel, hash, curTurn); unchanged {
+				files[p] = map[string]any{
+					"content":   fmt.Sprintf("[unchanged since turn %d; exact content already in context above]", prevTurn),
+					"unchanged": true,
+					"bytes":     len(data),
+				}
+				continue
+			}
+		}
 		content := string(data)
 		totalLines := 0
-		if args.StartLine > 0 || args.EndLine > 0 {
+		if sliced {
 			lines := strings.Split(content, "\n")
 			totalLines = len(lines)
 			start := max(args.StartLine, 1)
@@ -353,6 +472,9 @@ func (t *toolbox) readFiles(raw json.RawMessage) toolOutcome {
 		if len(content) > maxReadFileBytes {
 			content = content[:maxReadFileBytes] + fmt.Sprintf("\n...[truncated: %d bytes total]", len(data))
 			truncated = true
+		}
+		if !sliced && !truncated && curTurn > 0 {
+			t.recordFileSeen(canonRel, hash, curTurn, curRespIdx)
 		}
 		entry := map[string]any{
 			"content": content,
@@ -385,6 +507,7 @@ func (t *toolbox) writeFiles(raw json.RawMessage) toolOutcome {
 	if len(args.Files) == 0 {
 		return toolOutcome{name: "write_files", response: map[string]any{"error": "files is required"}}
 	}
+	curTurn, curModelIdx, _ := t.turnContext()
 	results := make(map[string]any, len(args.Files))
 	mutated := false
 	for _, f := range args.Files {
@@ -400,6 +523,9 @@ func (t *toolbox) writeFiles(raw json.RawMessage) toolOutcome {
 		if err := os.WriteFile(full, []byte(f.Content), 0o644); err != nil {
 			results[f.Path] = map[string]any{"error": err.Error()}
 			continue
+		}
+		if curTurn > 0 {
+			t.recordFileSeen(t.canonicalRel(full), sha256Hex([]byte(f.Content)), curTurn, curModelIdx)
 		}
 		results[f.Path] = map[string]any{"ok": true, "bytes": len(f.Content)}
 		mutated = true
@@ -448,6 +574,7 @@ func (t *toolbox) patchFile(raw json.RawMessage) toolOutcome {
 	if err := os.WriteFile(full, []byte(updated), perm); err != nil {
 		return toolOutcome{name: "patch_file", response: map[string]any{"error": err.Error()}}
 	}
+	t.forgetFileSeen(t.canonicalRel(full))
 	return toolOutcome{
 		name:     "patch_file",
 		response: map[string]any{"ok": true, "path": args.Path, "bytes": len(updated)},
@@ -648,9 +775,15 @@ func (t *toolbox) execShellWithStderr(ctx context.Context, command string, timeo
 	cmd.Stderr = io.MultiWriter(&combined, &stderrBuf)
 	err := cmd.Run()
 
-	out := truncateHeadTail(combined.String(), maxCmdOutBytes)
-	stderrOut := truncateHeadTail(stderrBuf.String(), maxCmdOutBytes)
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+	rawCombined := combined.String()
+	rawStderr := stderrBuf.String()
+	isTimeout := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	if (isTimeout || err != nil) && len(rawCombined) > goTestCompactThreshold && goTestCmdRe.MatchString(command) {
+		rawCombined = compactGoTestOutput(rawCombined)
+	}
+	out := truncateHeadTail(rawCombined, maxCmdOutBytes)
+	stderrOut := truncateHeadTail(rawStderr, maxCmdOutBytes)
+	if isTimeout {
 		return 124, out + fmt.Sprintf("\n[command timed out after %s]", timeout), stderrOut, true
 	}
 	if err != nil {
@@ -673,4 +806,179 @@ func truncateHeadTail(s string, maxBytes int) string {
 	half := maxBytes / 2
 	omitted := len(s) - maxBytes
 	return s[:half] + fmt.Sprintf("\n...[truncated %d bytes]...\n", omitted) + s[len(s)-half:]
+}
+
+var (
+	goTestRunRe        = regexp.MustCompile(`^=== RUN\s+(\S+)`)
+	goTestPauseContRe  = regexp.MustCompile(`^=== (?:PAUSE|CONT)\s+(\S+)`)
+	goTestTopPassRe    = regexp.MustCompile(`^--- PASS:\s+(\S+)`)
+	goTestTopFailRe    = regexp.MustCompile(`^--- FAIL:\s+(\S+)`)
+	goTestIndentPassRe = regexp.MustCompile(`^\s+--- PASS:\s+(\S+)`)
+)
+
+func topTestName(name string) string {
+	if i := strings.IndexByte(name, '/'); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
+func isGoTestDangerLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "FAIL" {
+		return true
+	}
+	for _, marker := range []string{
+		"WARNING: DATA RACE",
+		"race detected",
+		"--- FAIL:",
+		"FAIL\t",
+		"panic:",
+		"fatal error:",
+		"[build failed]",
+		"[setup failed]",
+	} {
+		if strings.Contains(line, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// compactGoTestOutput strips verbose passing `=== RUN` / `--- PASS:` test blocks
+// from failing `go test` output while preserving compilation errors,
+// `WARNING: DATA RACE` blocks, `--- FAIL:` blocks, `panic:` stacks, and
+// package summary lines verbatim.
+func compactGoTestOutput(output string) string {
+	lines := strings.Split(output, "\n")
+	passedTop := make(map[string]bool)
+	failedTop := make(map[string]bool)
+	for _, line := range lines {
+		if m := goTestTopFailRe.FindStringSubmatch(line); len(m) > 1 {
+			failedTop[m[1]] = true
+		} else if m := goTestTopPassRe.FindStringSubmatch(line); len(m) > 1 {
+			passedTop[m[1]] = true
+		}
+	}
+	for name := range failedTop {
+		delete(passedTop, name)
+	}
+	if len(passedTop) == 0 {
+		return output
+	}
+
+	var (
+		kept              []string
+		pending           []string
+		activePassed      = make(map[string]bool)
+		skipIndentPassFor string
+		strippedCount     int
+		inRaceBlock       bool
+	)
+	flushPending := func() {
+		if len(pending) > 0 {
+			kept = append(kept, pending...)
+			pending = pending[:0]
+		}
+		clear(activePassed)
+	}
+
+	for i, line := range lines {
+		if inRaceBlock {
+			kept = append(kept, line)
+			if strings.TrimSpace(line) == "==================" {
+				inRaceBlock = false
+			}
+			continue
+		}
+		if strings.TrimSpace(line) == "==================" && i+1 < len(lines) && strings.Contains(lines[i+1], "WARNING: DATA RACE") {
+			skipIndentPassFor = ""
+			flushPending()
+			kept = append(kept, line)
+			inRaceBlock = true
+			continue
+		}
+
+		if skipIndentPassFor != "" {
+			if m := goTestIndentPassRe.FindStringSubmatch(line); len(m) > 1 && topTestName(m[1]) == skipIndentPassFor {
+				continue
+			}
+			skipIndentPassFor = ""
+		}
+
+		if isGoTestDangerLine(line) {
+			flushPending()
+			kept = append(kept, line)
+			continue
+		}
+
+		if m := goTestRunRe.FindStringSubmatch(line); len(m) > 1 {
+			top := topTestName(m[1])
+			if passedTop[top] {
+				activePassed[top] = true
+				pending = append(pending, line)
+				continue
+			}
+			flushPending()
+			kept = append(kept, line)
+			continue
+		}
+
+		if m := goTestPauseContRe.FindStringSubmatch(line); len(m) > 1 {
+			top := topTestName(m[1])
+			if passedTop[top] {
+				activePassed[top] = true
+				pending = append(pending, line)
+				continue
+			}
+			flushPending()
+			kept = append(kept, line)
+			continue
+		}
+
+		if m := goTestTopPassRe.FindStringSubmatch(line); len(m) > 1 {
+			name := m[1]
+			if passedTop[name] {
+				if activePassed[name] {
+					delete(activePassed, name)
+					strippedCount++
+					skipIndentPassFor = name
+					if len(activePassed) == 0 {
+						pending = pending[:0]
+					} else {
+						pending = append(pending, line)
+					}
+					continue
+				}
+				if len(activePassed) == 0 {
+					strippedCount++
+					skipIndentPassFor = name
+					continue
+				}
+			}
+		}
+
+		if len(activePassed) > 0 {
+			if strings.HasPrefix(line, "ok  \t") || strings.HasPrefix(line, "ok\t") || strings.HasPrefix(line, "?\t") {
+				flushPending()
+				kept = append(kept, line)
+				continue
+			}
+			pending = append(pending, line)
+			continue
+		}
+
+		kept = append(kept, line)
+	}
+	flushPending()
+
+	if strippedCount == 0 {
+		return output
+	}
+	header := fmt.Sprintf("[compacted go test output: omitted %d passing test(s); showing failures, races, panics, and summaries]", strippedCount)
+	compacted := header + "\n" + strings.Join(kept, "\n")
+	if len(compacted) >= len(output) {
+		return output
+	}
+	return compacted
 }

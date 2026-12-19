@@ -115,10 +115,10 @@ func (o *Orchestrator) runSpecAudit(
 		BasePatch:      basePatch,
 		BoardURL:       boardURL,
 		Token:          token,
-		Model:          o.cfg.ModelCoordinator,
+		Model:          o.modelForAuditor(),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
-		ThinkingLevel:  o.thinkingLevelForRole("auditor"),
+		ThinkingLevel:  o.workerThinkingLevel(),
 		MaxTurns:       o.maxTurnsForRole("auditor"),
 	})
 	cancelAudit()
@@ -164,7 +164,7 @@ func (o *Orchestrator) runSpecAudit(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.cfg.ModelWorker,
+		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),

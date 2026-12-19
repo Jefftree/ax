@@ -307,7 +307,7 @@ func (o *Orchestrator) runContractTestBarrier(
 			BoardURL:       boardURL,
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
-			Model:          o.cfg.ModelWorker,
+			Model:          o.modelForIntegrator(o.cfg.ModelWorker),
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),

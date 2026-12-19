@@ -754,6 +754,10 @@ func (s *Service) executeSwarm(
 	integAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentIntegrator())), defaultAgent)
 	coordModel := firstNonEmpty(strings.TrimSpace(req.GetModelCoordinator()), strings.TrimSpace(req.GetModel()))
 	workerModel := firstNonEmpty(strings.TrimSpace(req.GetModelWorker()), strings.TrimSpace(req.GetModel()))
+	integratorModel := strings.TrimSpace(req.GetModelIntegrator())
+	auditorModel := strings.TrimSpace(req.GetModelAuditor())
+	builderModels := cleanStringList(req.GetBuilderModels(), false)
+	builderAgents := cleanStringList(req.GetBuilderAgents(), true)
 
 	var tempPtr *float64
 	if req.Temperature != nil {
@@ -794,8 +798,12 @@ func (s *Service) executeSwarm(
 		AgentCoordinator:    coordAgent,
 		AgentWorker:         workerAgent,
 		AgentIntegrator:     integAgent,
+		BuilderAgents:       builderAgents,
 		ModelCoordinator:    coordModel,
 		ModelWorker:         workerModel,
+		ModelIntegrator:     integratorModel,
+		ModelAuditor:        auditorModel,
+		BuilderModels:       builderModels,
 		Temperature:         tempPtr,
 		ThinkingBudget:      tbPtr,
 		ThinkingLevel:       strings.TrimSpace(req.GetThinkingLevel()),
@@ -1047,10 +1055,18 @@ func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator
 	}
 
 	evCtx := context.WithoutCancel(ctx)
+	startParts := []string{fmt.Sprintf("role=%s", task.Role)}
+	if a := strings.TrimSpace(task.Agent); a != "" {
+		startParts = append(startParts, "agent="+a)
+	}
+	if m := strings.TrimSpace(task.Model); m != "" {
+		startParts = append(startParts, "model="+m)
+	}
+	startParts = append(startParts, fmt.Sprintf("attempt=%d", task.Attempt))
 	_, _ = b.tracker.service.publishEvent(evCtx, b.tracker.key.atespace, b.tracker.key.id, &v1alpha1.SwarmEvent{
 		Kind:       "worker",
 		WorkerId:   task.WorkerID,
-		Message:    fmt.Sprintf("started (role=%s attempt=%d)", task.Role, task.Attempt),
+		Message:    fmt.Sprintf("started (%s)", strings.Join(startParts, " ")),
 		State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
 		TokensUsed: b.tracker.currentTotal(),
 	})
@@ -1166,6 +1182,14 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 		case "fast", "agy", "claude", "codex":
 		default:
 			return fmt.Errorf("unsupported %s %q (want fast, agy, claude, or codex)", name, val)
+		}
+	}
+	for i, val := range req.GetBuilderAgents() {
+		v := strings.ToLower(strings.TrimSpace(val))
+		switch v {
+		case "fast", "agy", "claude", "codex":
+		default:
+			return fmt.Errorf("unsupported builder_agents[%d] %q (want fast, agy, claude, or codex)", i, val)
 		}
 	}
 	if req.GetWorkers() < 0 {
@@ -1299,6 +1323,21 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func cleanStringList(items []string, lower bool) []string {
+	var out []string
+	for _, item := range items {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		if lower {
+			v = strings.ToLower(v)
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 func sanitizeDirName(id string) string {

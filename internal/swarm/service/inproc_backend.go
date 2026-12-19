@@ -159,7 +159,7 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 		}
 		image := strings.TrimSpace(req.GetImage())
 		if image == "" {
-			if agentName == "fast" && defaults.FastImage != "" {
+			if allSwarmAgentsFast(req, agentName) && defaults.FastImage != "" {
 				image = defaults.FastImage
 			} else {
 				image = defaults.Image
@@ -214,6 +214,8 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 			Model:               strings.TrimSpace(req.GetModel()),
 			ModelCoordinator:    coordModel,
 			ModelWorker:         workerModel,
+			ModelIntegrator:     strings.TrimSpace(req.GetModelIntegrator()),
+			ModelAuditor:        strings.TrimSpace(req.GetModelAuditor()),
 			Temperature:         tempPtr,
 			ThinkingBudget:      tbPtr,
 			ThinkingLevel:       strings.TrimSpace(req.GetThinkingLevel()),
@@ -234,4 +236,27 @@ func NewInProcBackendFactory(clients *InProcClients, defaults InProcBackendDefau
 		}
 		return axb, axb.Close, nil
 	}
+}
+
+func allSwarmAgentsFast(req *v1alpha1.CreateSwarmRequest, defaultAgent string) bool {
+	if defaultAgent != "fast" {
+		return false
+	}
+	for _, roleAgent := range []string{
+		req.GetAgentCoordinator(),
+		req.GetAgentWorker(),
+		req.GetAgentIntegrator(),
+	} {
+		v := strings.ToLower(strings.TrimSpace(roleAgent))
+		if v != "" && v != "fast" {
+			return false
+		}
+	}
+	for _, ba := range req.GetBuilderAgents() {
+		v := strings.ToLower(strings.TrimSpace(ba))
+		if v != "" && v != "fast" {
+			return false
+		}
+	}
+	return true
 }

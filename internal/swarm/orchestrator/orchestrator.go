@@ -432,8 +432,12 @@ type Config struct {
 	AgentCoordinator    string
 	AgentWorker         string
 	AgentIntegrator     string
+	BuilderAgents       []string
 	ModelCoordinator    string
 	ModelWorker         string
+	ModelIntegrator     string
+	ModelAuditor        string
+	BuilderModels       []string
 	Temperature         *float64
 	ThinkingBudget      *int
 	ThinkingLevel       string
@@ -508,15 +512,64 @@ func (o *Orchestrator) primaryModel() string {
 	return strings.TrimSpace(o.cfg.ModelWorker)
 }
 
+func cleanNonEmptyStrings(items []string, lower bool) []string {
+	var out []string
+	for _, item := range items {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		if lower {
+			v = strings.ToLower(v)
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (o *Orchestrator) builderModel(idx int, fallback string) string {
+	models := cleanNonEmptyStrings(o.cfg.BuilderModels, false)
+	if len(models) > 0 {
+		return models[idx%len(models)]
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func (o *Orchestrator) builderAgent(idx int, fallbackRole string) string {
+	agents := cleanNonEmptyStrings(o.cfg.BuilderAgents, true)
+	if len(agents) > 0 {
+		return agents[idx%len(agents)]
+	}
+	return o.agentForRole(fallbackRole)
+}
+
+func (o *Orchestrator) modelForIntegrator(fallback string) string {
+	if m := strings.TrimSpace(o.cfg.ModelIntegrator); m != "" {
+		return m
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func (o *Orchestrator) modelForAuditor() string {
+	if m := strings.TrimSpace(o.cfg.ModelAuditor); m != "" {
+		return m
+	}
+	return strings.TrimSpace(o.cfg.ModelCoordinator)
+}
+
+func (o *Orchestrator) workerThinkingLevel() string {
+	if tl := strings.TrimSpace(o.cfg.ThinkingLevelWorker); tl != "" {
+		return tl
+	}
+	return strings.TrimSpace(o.cfg.ThinkingLevel)
+}
+
 func (o *Orchestrator) thinkingLevelForRole(role string) string {
 	switch role {
-	case "coordinator", "auditor", "integrator", "single":
+	case "coordinator", "integrator", "single":
 		return strings.TrimSpace(o.cfg.ThinkingLevel)
 	default:
-		if tl := strings.TrimSpace(o.cfg.ThinkingLevelWorker); tl != "" {
-			return tl
-		}
-		return strings.TrimSpace(o.cfg.ThinkingLevel)
+		return o.workerThinkingLevel()
 	}
 }
 
@@ -1158,12 +1211,31 @@ func (o *Orchestrator) runSpeculative(
 	}
 
 	origSHA := g.OrigBaseSHA()
+	origTestFiles := g.OrigTestFiles()
 	starterSection := FormatStarterFiles(o.cfg.RepoDir)
+	useEquiv := o.useEquivOracle(isOpt)
+	var equivCh <-chan testWriterOutcome
+	if useEquiv {
+		equivCh = o.startEquivOracle(roundCtx, origSHA, origTestFiles, budget, boardURL, liveBoardURL, token, starterSection)
+	}
+
+	type pendingSpecCandidate struct {
+		worker  string
+		patch   string
+		summary string
+	}
+	var (
+		pendingMu sync.Mutex
+		pending   []pendingSpecCandidate
+	)
+
 	for i := 0; i < o.cfg.Workers; i++ {
 		workerID := fmt.Sprintf("spec-%d", i+1)
 		persona := speculativePersona(i, isOpt)
+		workerAgent := o.builderAgent(i, "speculative")
+		workerModel := o.builderModel(i, o.cfg.ModelWorker)
 		wg.Add(1)
-		go func(id string, p specPersona) {
+		go func(id string, p specPersona, agentName, modelName string) {
 			defer wg.Done()
 			if exceeded, _ := budget.Exceeded(); exceeded {
 				return
@@ -1195,14 +1267,14 @@ func (o *Orchestrator) runSpeculative(
 			wres, err := o.cfg.Backend.RunWorker(roundCtx, WorkerTask{
 				WorkerID:       id,
 				Role:           "speculative",
-				Agent:          o.agentForRole("speculative"),
+				Agent:          agentName,
 				Prompt:         prompt,
 				WorkDir:        wt,
 				BaseSHA:        origSHA,
 				BoardURL:       boardURL,
 				LiveBoardURL:   liveBoardURL,
 				Token:          token,
-				Model:          o.cfg.ModelWorker,
+				Model:          modelName,
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
 				ThinkingLevel:  o.thinkingLevelForRole("speculative"),
@@ -1264,6 +1336,16 @@ func (o *Orchestrator) runSpeculative(
 			if strings.TrimSpace(patch) == "" {
 				return
 			}
+			if useEquiv {
+				pendingMu.Lock()
+				pending = append(pending, pendingSpecCandidate{
+					worker:  id,
+					patch:   patch,
+					summary: wres.Summary,
+				})
+				pendingMu.Unlock()
+				return
+			}
 			gres := g.Submit(roundCtx, gate.Submission{
 				Worker:  id,
 				BaseSHA: origSHA,
@@ -1294,11 +1376,76 @@ func (o *Orchestrator) runSpeculative(
 					cancelledSiblings.Add(1)
 				}
 			}
-		}(workerID, persona)
+		}(workerID, persona, workerAgent, workerModel)
 	}
 	wg.Wait()
+
+	var equivTestContent string
+	if equivCh != nil {
+		equivRes := <-equivCh
+		if equivRes.err != nil {
+			postBoardFinding(ctx, b, "equivalence oracle (w-equiv) skipped: "+equivRes.err.Error())
+		} else if strings.TrimSpace(equivRes.content) != "" {
+			validated, verr := o.validateEquivOracle(ctx, origSHA, equivRes.content)
+			if verr != nil {
+				postBoardFinding(ctx, b, "equivalence oracle (w-equiv) rejected: "+verr.Error())
+			} else {
+				equivTestContent = validated
+				postBoardFinding(ctx, b, "equivalence oracle (w-equiv) validated "+contractTestFilename+" against starter reference under -race")
+			}
+		}
+	}
 	cancelRound()
 	res.CancelledSiblings = int(cancelledSiblings.Load())
+
+	if useEquiv && len(pending) > 0 {
+		sort.Slice(pending, func(i, j int) bool { return pending[i].worker < pending[j].worker })
+		for _, cand := range pending {
+			if ctx.Err() != nil {
+				break
+			}
+			if equivTestContent != "" {
+				eqOK, eqOut, eqErr := o.checkSpecEquivalence(ctx, origSHA, origTestFiles, cand.patch, equivTestContent)
+				if !eqOK {
+					rejected.Add(1)
+					stall.RecordError(cand.worker, eqErr)
+					recordAttempt(specAttempt{
+						worker: cand.worker,
+						patch:  cand.patch,
+						score:  0,
+						passed: false,
+						output: eqOut,
+						errMsg: eqErr,
+					})
+					postBoardFinding(ctx, b, fmt.Sprintf("speculative equivalence FAIL from %s: %s\n%s", cand.worker, eqErr, truncateError(eqOut, 2048)))
+					continue
+				}
+			}
+			gres := g.Submit(ctx, gate.Submission{
+				Worker:  cand.worker,
+				BaseSHA: origSHA,
+				Patch:   cand.patch,
+				Summary: cand.summary,
+			})
+			recordAttempt(specAttempt{
+				worker:         cand.worker,
+				patch:          cand.patch,
+				score:          gres.Score,
+				runtime:        gres.Runtime,
+				profileSummary: gres.ProfileSummary,
+				passed:         gres.Accepted,
+				output:         gres.Output,
+				errMsg:         gres.Error,
+			})
+			if gres.Accepted {
+				accepted.Add(1)
+				stall.RecordProgress(cand.worker)
+			} else if ctx.Err() == nil {
+				rejected.Add(1)
+				stall.RecordError(cand.worker, gres.Error)
+			}
+		}
+	}
 
 	for round := 2; round <= rounds; round++ {
 		if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
@@ -1322,7 +1469,7 @@ func (o *Orchestrator) runSpeculative(
 		if err != nil {
 			break
 		}
-		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt, testFreeDebug)
+		synthPrompt := buildSynthesisPrompt(o.cfg.Prompt, starterSection, round, top, isOpt, testFreeDebug, equivTestContent)
 		wres, err := o.cfg.Backend.RunWorker(ctx, WorkerTask{
 			WorkerID:       synthID,
 			Role:           "speculative",
@@ -1333,7 +1480,7 @@ func (o *Orchestrator) runSpeculative(
 			BoardURL:       boardURL,
 			LiveBoardURL:   liveBoardURL,
 			Token:          token,
-			Model:          o.cfg.ModelWorker,
+			Model:          o.modelForIntegrator(o.cfg.ModelWorker),
 			Temperature:    o.cfg.Temperature,
 			ThinkingBudget: o.cfg.ThinkingBudget,
 			ThinkingLevel:  o.thinkingLevelForRole("integrator"),
@@ -1360,6 +1507,23 @@ func (o *Orchestrator) runSpeculative(
 		}
 		if strings.TrimSpace(patch) == "" {
 			continue
+		}
+		if equivTestContent != "" {
+			eqOK, eqOut, eqErr := o.checkSpecEquivalence(ctx, origSHA, origTestFiles, patch, equivTestContent)
+			if !eqOK {
+				rejected.Add(1)
+				stall.RecordError(synthID, eqErr)
+				recordAttempt(specAttempt{
+					worker: synthID,
+					patch:  patch,
+					score:  0,
+					passed: false,
+					output: eqOut,
+					errMsg: eqErr,
+				})
+				postBoardFinding(ctx, b, fmt.Sprintf("speculative equivalence FAIL from %s: %s\n%s", synthID, eqErr, truncateError(eqOut, 2048)))
+				continue
+			}
 		}
 		gres := g.Submit(ctx, gate.Submission{
 			Worker:   synthID,
@@ -1423,7 +1587,7 @@ func topSpecAttempts(attempts []specAttempt, k int) []specAttempt {
 	return valid
 }
 
-func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt, isOpt, testFreeDebug bool) string {
+func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []specAttempt, isOpt, testFreeDebug bool, equivTestContent string) string {
 	var sb strings.Builder
 	sb.WriteString(rootPrompt)
 	fmt.Fprintf(&sb, "\n\n%s\n", InPlaceEditRule)
@@ -1444,6 +1608,9 @@ func buildSynthesisPrompt(rootPrompt, starterSection string, round int, top []sp
 		}
 		sb.WriteString("Combine the fastest algorithms, data structures, and parallelism from the top attempts below, use the benchmark/profile hotspots to eliminate remaining CPU and allocation bottlenecks, and optimize further.\n")
 		sb.WriteString(optimizationBenchmarkHint + "\n")
+		if strings.TrimSpace(equivTestContent) != "" {
+			fmt.Fprintf(&sb, "\nDifferential equivalence oracle (%s): your candidate MUST pass every edge case (empty filters \"\", empty ranges, half-open boundaries, input slice immutability, concurrent -race, exact reference agreement) under `go test -race -timeout 30s ./...` before it will be scored or accepted:\n```go\n%s\n```\n", contractTestFilename, truncateHeadTailError(equivTestContent, maxEquivSynthSnippetBytes))
+		}
 	} else if testFreeDebug {
 		fmt.Fprintf(&sb, "\nRound %d synthesis (test-free debug): this repository has no starter tests, so each Round 1 persona audited a different bug class. ", round)
 		sb.WriteString("Inspect ALL Round 1 diffs below, synthesize the UNION of every valid bug fix (deadlocks/lock ordering, data races, channel/goroutine leaks, ring-buffer/condvar/TTL/dedup invariants), write a thorough temporary -race test suite covering every requirement in PROMPT.md, run `go test -race -timeout 30s ./...` until every test passes cleanly, and call done.\n")
@@ -1762,7 +1929,7 @@ func (o *Orchestrator) runWaveIntegrator(
 		BoardURL:       boardURL,
 		LiveBoardURL:   liveBoardURL,
 		Token:          token,
-		Model:          o.cfg.ModelWorker,
+		Model:          o.modelForIntegrator(o.cfg.ModelWorker),
 		Temperature:    o.cfg.Temperature,
 		ThinkingBudget: o.cfg.ThinkingBudget,
 		ThinkingLevel:  o.thinkingLevelForRole("integrator"),

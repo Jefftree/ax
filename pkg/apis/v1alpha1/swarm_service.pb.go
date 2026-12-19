@@ -542,8 +542,15 @@ type CreateSwarmRequest struct {
 	Fidelity string `protobuf:"bytes,35,opt,name=fidelity,proto3" json:"fidelity,omitempty"`
 	// Optional hard wall-clock timeout in seconds (defaults to wall_budget_seconds or 900s).
 	TimeoutSeconds int32 `protobuf:"varint,36,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Optional per-role model overrides for integrator/synthesizer and spec auditor.
+	ModelIntegrator string `protobuf:"bytes,37,opt,name=model_integrator,json=modelIntegrator,proto3" json:"model_integrator,omitempty"`
+	ModelAuditor    string `protobuf:"bytes,38,opt,name=model_auditor,json=modelAuditor,proto3" json:"model_auditor,omitempty"`
+	// Optional round-robin model list for parallel tournament/speculative builders.
+	BuilderModels []string `protobuf:"bytes,39,rep,name=builder_models,json=builderModels,proto3" json:"builder_models,omitempty"`
+	// Optional round-robin agent harness list for parallel tournament/speculative builders.
+	BuilderAgents []string `protobuf:"bytes,40,rep,name=builder_agents,json=builderAgents,proto3" json:"builder_agents,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateSwarmRequest) Reset() {
@@ -826,6 +833,34 @@ func (x *CreateSwarmRequest) GetTimeoutSeconds() int32 {
 		return x.TimeoutSeconds
 	}
 	return 0
+}
+
+func (x *CreateSwarmRequest) GetModelIntegrator() string {
+	if x != nil {
+		return x.ModelIntegrator
+	}
+	return ""
+}
+
+func (x *CreateSwarmRequest) GetModelAuditor() string {
+	if x != nil {
+		return x.ModelAuditor
+	}
+	return ""
+}
+
+func (x *CreateSwarmRequest) GetBuilderModels() []string {
+	if x != nil {
+		return x.BuilderModels
+	}
+	return nil
+}
+
+func (x *CreateSwarmRequest) GetBuilderAgents() []string {
+	if x != nil {
+		return x.BuilderAgents
+	}
+	return nil
 }
 
 type GetSwarmRequest struct {
@@ -1370,7 +1405,7 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\amessage\x18\x05 \x01(\tR\amessage\x12-\n" +
 	"\x05state\x18\x06 \x01(\x0e2\x17.ax.v1alpha1.SwarmStateR\x05state\x12\x1f\n" +
 	"\vtokens_used\x18\a \x01(\x03R\n" +
-	"tokensUsed\"\x91\v\n" +
+	"tokensUsed\"\xaf\f\n" +
 	"\x12CreateSwarmRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x16\n" +
@@ -1411,7 +1446,11 @@ const file_pkg_apis_v1alpha1_swarm_service_proto_rawDesc = "" +
 	"\vtemperature\x18! \x01(\x01H\x05R\vtemperature\x88\x01\x01\x12,\n" +
 	"\x0fthinking_budget\x18\" \x01(\x05H\x06R\x0ethinkingBudget\x88\x01\x01\x12\x1a\n" +
 	"\bfidelity\x18# \x01(\tR\bfidelity\x12'\n" +
-	"\x0ftimeout_seconds\x18$ \x01(\x05R\x0etimeoutSecondsB\x13\n" +
+	"\x0ftimeout_seconds\x18$ \x01(\x05R\x0etimeoutSeconds\x12)\n" +
+	"\x10model_integrator\x18% \x01(\tR\x0fmodelIntegrator\x12#\n" +
+	"\rmodel_auditor\x18& \x01(\tR\fmodelAuditor\x12%\n" +
+	"\x0ebuilder_models\x18' \x03(\tR\rbuilderModels\x12%\n" +
+	"\x0ebuilder_agents\x18( \x03(\tR\rbuilderAgentsB\x13\n" +
 	"\x11_with_test_writerB\x14\n" +
 	"\x12_with_spec_auditorB\a\n" +
 	"\x05_forkB\x0e\n" +
