@@ -1658,7 +1658,7 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 		}
 	}
 
-	apiViolations := gate.CheckExportedAPI(origAPI, wt)
+	apiViolations := gate.CheckExportedAPIWithPrompt(origAPI, wt, o.cfg.Prompt)
 
 	prodPatch, perr := gate.CaptureDiff(ctx, wt)
 	if perr != nil || strings.TrimSpace(prodPatch) == "" {
@@ -2065,7 +2065,7 @@ func (o *Orchestrator) runTournamentRepairPass(
 		return best, false
 	}
 
-	synthAPIViolations := gate.CheckExportedAPI(origAPI, evalWT)
+	synthAPIViolations := gate.CheckExportedAPIWithPrompt(origAPI, evalWT, o.cfg.Prompt)
 	if len(synthAPIViolations) > 0 {
 		rejected.Add(1)
 		postBoardFinding(ctx, b, fmt.Sprintf("%s violated exported API contract (%s); rejected to preserve %s", workerID, truncateError(gate.FormatAPIViolations(synthAPIViolations), 240), best.worker))

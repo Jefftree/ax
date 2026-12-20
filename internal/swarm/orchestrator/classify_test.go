@@ -371,14 +371,51 @@ func ParseAndAggregate(lines []string, filter string) Stats {
 	if plan.Strategy != StrategySpeculative {
 		t.Fatalf("Strategy = %s, want speculative", plan.Strategy)
 	}
-	if plan.Profile != ProfileSpeculativeOpt {
-		t.Fatalf("Profile = %s, want %s", plan.Profile, ProfileSpeculativeOpt)
+	if plan.Profile != ProfileLightSpeculative {
+		t.Fatalf("Profile = %s, want %s", plan.Profile, ProfileLightSpeculative)
 	}
-	if plan.Workers != 3 || plan.Rounds != 2 || !plan.WithEquivOracle {
-		t.Fatalf("expected workers=3 rounds=2 withEquivOracle=true, got %+v", plan)
+	if plan.Workers != 2 || plan.Rounds != 1 || !plan.WithEquivOracle || plan.ThinkingLevel != "MEDIUM" {
+		t.Fatalf("expected workers=2 rounds=1 withEquivOracle=true thinking=MEDIUM, got %+v", plan)
 	}
 	if !plan.IsOptimization || !plan.HasNonStub {
 		t.Fatalf("expected IsOptimization=true HasNonStub=true, got %+v", plan)
+	}
+
+	// Small opt repo with --prefer-fast routes to single-fast.
+	fastOptPlan := ClassifyRepoWithOptions(realOptDir, optPrompt, ClassifyOptions{PreferFast: true})
+	if fastOptPlan.Strategy != StrategySingle || fastOptPlan.Profile != ProfileSingleFast || fastOptPlan.Workers != 1 {
+		t.Fatalf("small opt PreferFast = %+v, want single/single-fast/1", fastOptPlan)
+	}
+
+	// Larger opt repo (> 4096 B, e.g. h05-opt-columnar) keeps full 3w/2r speculative-opt.
+	pad := "// " + strings.Repeat("columnar engine specification ", 150) + "\n"
+	largeOptDir := writeClassifyRepo(t, map[string]string{
+		"go.mod": "module example.com/optlarge\n\ngo 1.22\n",
+		"engine.go": "package optlarge\n\n" + pad + `
+import "sort"
+
+func Aggregate(vals []int) int {
+	cp := append([]int(nil), vals...)
+	sort.Ints(cp)
+	if len(cp) == 0 {
+		return 0
+	}
+	return cp[(len(cp)*95)/100]
+}
+`,
+	})
+	largePlan := ClassifyRepo(largeOptDir, optPrompt)
+	if largePlan.StarterBytes <= smallOptMaxBytes {
+		t.Fatalf("expected largeOptDir StarterBytes > %d, got %d", smallOptMaxBytes, largePlan.StarterBytes)
+	}
+	if largePlan.Strategy != StrategySpeculative || largePlan.Profile != ProfileSpeculativeOpt {
+		t.Fatalf("large opt repo = %s/%s, want speculative/speculative-opt", largePlan.Strategy, largePlan.Profile)
+	}
+	if largePlan.Workers != 3 || largePlan.Rounds != 2 || !largePlan.WithEquivOracle {
+		t.Fatalf("large opt repo expected workers=3 rounds=2 withEquivOracle=true, got %+v", largePlan)
+	}
+	if plan.EstimatedUSD >= largePlan.EstimatedUSD {
+		t.Fatalf("expected light-speculative est ($%.2f) < speculative-opt est ($%.2f)", plan.EstimatedUSD, largePlan.EstimatedUSD)
 	}
 
 	// Stub-only repo with optimization wording must NOT route to speculative.
@@ -407,7 +444,7 @@ func TestClassifyRepoTier2Tasks(t *testing.T) {
 		{"03-collab-ratelimiter", StrategyTournament, ProfileLightTournament},
 		{"04-collab-query", StrategyTournament, ProfileLightTournament},
 		{"05-spec-racefix", StrategyTournament, ProfileLightTournament},
-		{"06-spec-optimize", StrategySpeculative, ProfileSpeculativeOpt},
+		{"06-spec-optimize", StrategySpeculative, ProfileLightSpeculative},
 	}
 	for _, tc := range cases {
 		t.Run(tc.dir, func(t *testing.T) {
@@ -422,6 +459,16 @@ func TestClassifyRepoTier2Tasks(t *testing.T) {
 					tc.dir, plan.Strategy, plan.Profile, plan.Reason, tc.wantStrat, tc.wantProfile)
 			}
 		})
+	}
+
+	// Verify hard 10 KB optimization benchmark stays on full 3w/2r speculative-opt.
+	h05Dir := filepath.Join("..", "..", "..", "autoresearch", "bench_hard", "tasks", "h05-opt-columnar")
+	if promptBytes, err := os.ReadFile(filepath.Join(h05Dir, "PROMPT.md")); err == nil {
+		plan := ClassifyRepo(h05Dir, string(promptBytes))
+		if plan.Strategy != StrategySpeculative || plan.Profile != ProfileSpeculativeOpt || plan.Workers != 3 || plan.Rounds != 2 {
+			t.Fatalf("h05-opt-columnar: got %s/%s (%dw/%dr), want speculative/speculative-opt (3w/2r)",
+				plan.Strategy, plan.Profile, plan.Workers, plan.Rounds)
+		}
 	}
 }
 
@@ -656,4 +703,140 @@ func TestAdd(t *testing.T) {
 			t.Fatalf("worker %d thinking level = %q, want LOW", i, tl)
 		}
 	}
+}
+
+func TestOrchestratorSmartModeLightSpeculativeExecution(t *testing.T) {
+	makeSmallOptRepo := func(t *testing.T) string {
+		t.Helper()
+		return initGoRepo(t, map[string]string{
+			"go.mod": "module example.com/smallopt\n\ngo 1.22\n",
+			"opt.go": `package smallopt
+
+func Sum(xs []int) int {
+	total := 0
+	for i := 0; i < len(xs); i++ {
+		for j := 0; j < 1; j++ {
+			total += xs[i]
+		}
+	}
+	return total
+}
+`,
+			"opt_test.go": `package smallopt
+
+import "testing"
+
+func TestSum(t *testing.T) {
+	if got := Sum([]int{1, 2, 3}); got != 6 {
+		t.Fatalf("got %d, want 6", got)
+	}
+}
+`,
+		})
+	}
+	prompt := "Optimize Sum benchmark to run faster (< 10ms) while preserving exact results."
+
+	t.Run("passing Round 1 runs 2 MEDIUM workers + LOW w-equiv and skips spec-synth-r2/r3", func(t *testing.T) {
+		repo := makeSmallOptRepo(t)
+		var (
+			mu         sync.Mutex
+			seenLevels = make(map[string]string)
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			seenLevels[task.WorkerID] = task.ThinkingLevel
+			mu.Unlock()
+			switch task.WorkerID {
+			case "w-equiv":
+				src := "package smallopt\nimport \"testing\"\nfunc TestEquivSum(t *testing.T) { if Sum(nil) != 0 || Sum([]int{4, 5}) != 9 { t.Fatal(\"mismatch\") } }\n"
+				return WorkerResult{Summary: "equiv", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, contractTestFilename), []byte(src), 0o644)
+			case "spec-1", "spec-2":
+				src := "package smallopt\n\nfunc Sum(xs []int) int {\n\ttotal := 0\n\tfor _, x := range xs {\n\t\ttotal += x\n\t}\n\treturn total\n}\n"
+				return WorkerResult{Summary: task.WorkerID, Tokens: 60}, os.WriteFile(filepath.Join(task.WorkDir, "opt.go"), []byte(src), 0o644)
+			default:
+				return WorkerResult{Summary: "unexpected", Tokens: 10}, nil
+			}
+		}}
+
+		orch, err := New(Config{
+			RepoDir:      repo,
+			Prompt:       prompt,
+			Strategy:     StrategySmart,
+			VerifyCmd:    []string{"go", "test", "./..."},
+			Env:          []string{"GOTOOLCHAIN=local"},
+			Backend:      backend,
+			MaxWallClock: 30 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.Strategy != StrategySpeculative || res.Profile != ProfileLightSpeculative {
+			t.Fatalf("expected light-speculative success, got %+v", res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, id := range []string{"spec-1", "spec-2"} {
+			if seenLevels[id] != "MEDIUM" {
+				t.Fatalf("%s ThinkingLevel = %q, want MEDIUM (all=%v)", id, seenLevels[id], seenLevels)
+			}
+		}
+		if seenLevels["w-equiv"] != "LOW" {
+			t.Fatalf("w-equiv ThinkingLevel = %q, want LOW (all=%v)", seenLevels["w-equiv"], seenLevels)
+		}
+		for _, forbidden := range []string{"spec-3", "spec-synth-r2", "spec-synth-r3"} {
+			if _, ok := seenLevels[forbidden]; ok {
+				t.Fatalf("unexpected worker %q in passing light-speculative run: %v", forbidden, seenLevels)
+			}
+		}
+	})
+
+	t.Run("runs recovery spec-synth-r2 when both Round-1 workers fail w-equiv", func(t *testing.T) {
+		repo := makeSmallOptRepo(t)
+		var (
+			mu   sync.Mutex
+			seen = make(map[string]bool)
+		)
+		backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
+			mu.Lock()
+			seen[task.WorkerID] = true
+			mu.Unlock()
+			switch task.WorkerID {
+			case "w-equiv":
+				src := "package smallopt\nimport \"testing\"\nfunc TestEquivEmpty(t *testing.T) { if Sum(nil) != 0 { t.Fatal(\"empty\") } }\n"
+				return WorkerResult{Summary: "equiv", Tokens: 40}, os.WriteFile(filepath.Join(task.WorkDir, contractTestFilename), []byte(src), 0o644)
+			case "spec-1", "spec-2":
+				// Broken on empty slice (panics on xs[0]).
+				src := "package smallopt\n\nfunc Sum(xs []int) int {\n\ttotal := xs[0]\n\tfor _, x := range xs[1:] {\n\t\ttotal += x\n\t}\n\treturn total\n}\n"
+				return WorkerResult{Summary: task.WorkerID, Tokens: 60}, os.WriteFile(filepath.Join(task.WorkDir, "opt.go"), []byte(src), 0o644)
+			case "spec-synth-r2":
+				src := "package smallopt\n\nfunc Sum(xs []int) int {\n\ttotal := 0\n\tfor _, x := range xs {\n\t\ttotal += x\n\t}\n\treturn total\n}\n"
+				return WorkerResult{Summary: "fix empty slice", Tokens: 60}, os.WriteFile(filepath.Join(task.WorkDir, "opt.go"), []byte(src), 0o644)
+			default:
+				return WorkerResult{Summary: "unexpected", Tokens: 10}, nil
+			}
+		}}
+
+		orch, err := New(Config{
+			RepoDir:      repo,
+			Prompt:       prompt,
+			Strategy:     StrategySmart,
+			VerifyCmd:    []string{"go", "test", "./..."},
+			Env:          []string{"GOTOOLCHAIN=local"},
+			Backend:      backend,
+			MaxWallClock: 30 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		res := orch.Run(context.Background())
+		if !res.Success || res.BestWorker != "spec-synth-r2" {
+			t.Fatalf("expected recovery spec-synth-r2 win, got %+v", res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !seen["spec-synth-r2"] || seen["spec-synth-r3"] {
+			t.Fatalf("expected spec-synth-r2=true spec-synth-r3=false, got %v", seen)
+		}
+	})
 }

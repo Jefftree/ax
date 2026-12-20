@@ -1228,7 +1228,7 @@ func (o *Orchestrator) runCollabEscalation(
 		}
 	}
 
-	apiViolations := gate.CheckExportedAPI(g.OrigAPI(), evalWT)
+	apiViolations := gate.CheckExportedAPIWithPrompt(g.OrigAPI(), evalWT, o.cfg.Prompt)
 	if len(apiViolations) > 0 {
 		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate violated exported API (%s); kept best commit", truncateError(gate.FormatAPIViolations(apiViolations), 240)))
 		return false, false

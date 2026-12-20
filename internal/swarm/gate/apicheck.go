@@ -29,6 +29,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // OrigAPISnapshot captures all exported top-level Go declarations from non-test
@@ -156,6 +158,18 @@ func snapshotExportedAPIAtCommit(ctx context.Context, repoDir, sha string) OrigA
 // exported function, method, struct field type, interface contract, type
 // definition, const, or var is reported as a crisp violation message.
 func CheckExportedAPI(orig OrigAPISnapshot, worktreeDir string) []string {
+	return CheckExportedAPIWithPrompt(orig, worktreeDir, "")
+}
+
+// CheckExportedAPIWithPrompt compares all starter exported declarations
+// recorded in orig against worktreeDir, additionally allowing strictly additive
+// exported methods on an existing exported interface ONLY when the added
+// method's exact identifier name appears in prompt.
+//
+// Removing or mutating any existing starter exported function, method, struct
+// field, interface method, type definition, const, or var — or adding an
+// interface method not named in prompt — is still reported as API drift.
+func CheckExportedAPIWithPrompt(orig OrigAPISnapshot, worktreeDir, prompt string) []string {
 	if len(orig.Packages) == 0 || strings.TrimSpace(worktreeDir) == "" {
 		return nil
 	}
@@ -262,6 +276,9 @@ func CheckExportedAPI(orig OrigAPISnapshot, worktreeDir string) []string {
 				}
 				for _, mName := range sortedMapKeys(gotT.Methods) {
 					if _, exists := origT.Methods[mName]; !exists {
+						if !strings.HasPrefix(mName, "<embed>") && promptMentionsIdent(prompt, mName) {
+							continue
+						}
 						violations = append(violations, fmt.Sprintf("API DRIFT: %sexported interface %s added unexpected method %q; do not widen starter interfaces because external callers/mocks will fail to compile", prefix, name, gotT.Methods[mName]))
 					}
 				}
@@ -293,6 +310,41 @@ func CheckExportedAPI(orig OrigAPISnapshot, worktreeDir string) []string {
 // FormatAPIViolations renders API drift violations as a newline-separated block.
 func FormatAPIViolations(violations []string) string {
 	return strings.Join(violations, "\n")
+}
+
+func isGoIdentRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// promptMentionsIdent reports whether prompt contains ident as an exact
+// case-sensitive Go exported identifier token (bounded by non-identifier runes).
+func promptMentionsIdent(prompt, ident string) bool {
+	if prompt == "" || ident == "" || !ast.IsExported(ident) {
+		return false
+	}
+	for off := 0; off < len(prompt); {
+		idx := strings.Index(prompt[off:], ident)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(ident)
+		leftOK := true
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(prompt[:start])
+			leftOK = !isGoIdentRune(r)
+		}
+		rightOK := true
+		if end < len(prompt) {
+			r, _ := utf8.DecodeRuneInString(prompt[end:])
+			rightOK = !isGoIdentRune(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+	return false
 }
 
 func collectFileAPI(fset *token.FileSet, pkg *PackageAPI, filename string, src []byte) {

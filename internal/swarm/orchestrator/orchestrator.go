@@ -789,6 +789,9 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 		if strings.TrimSpace(eff.cfg.ThinkingLevel) == "" && plan.ThinkingLevel != "" {
 			eff.cfg.ThinkingLevel = plan.ThinkingLevel
 		}
+		if strings.TrimSpace(eff.cfg.ThinkingLevelWorker) == "" && plan.Profile == ProfileLightSpeculative {
+			eff.cfg.ThinkingLevelWorker = "LOW"
+		}
 		if eff.cfg.StragglerGrace == 0 && plan.StragglerGrace > 0 {
 			eff.cfg.StragglerGrace = plan.StragglerGrace
 		}
@@ -926,6 +929,7 @@ func (o *Orchestrator) Run(ctx context.Context) RunResult {
 	}
 	g, err := gate.New(ctx, gate.Config{
 		RepoDir:       eff.cfg.RepoDir,
+		Prompt:        eff.cfg.Prompt,
 		Mode:          gateMode,
 		RankBySpeed:   rankBySpeed,
 		FastCheck:     eff.cfg.FastCheck,
@@ -1718,8 +1722,15 @@ func (o *Orchestrator) runSpeculative(
 		}
 	}
 
+	effectiveRounds := rounds
+	if isOpt && rounds == 1 && g.Best() == nil && len(topSpecAttempts(attempts, 2)) > 0 {
+		// Run a single recovery synthesis round ONLY when Round 1 produced zero
+		// passing candidates; normal passing light-speculative runs skip
+		// spec-synth-r2 and spec-synth-r3 completely.
+		effectiveRounds = 2
+	}
 	var r2Attempt *specAttempt
-	for round := 2; round <= rounds; round++ {
+	for round := 2; round <= effectiveRounds; round++ {
 		if exceeded, _ := budget.Exceeded(); exceeded || ctx.Err() != nil {
 			break
 		}

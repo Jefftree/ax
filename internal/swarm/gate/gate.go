@@ -66,6 +66,7 @@ type VerifyRunner func(ctx context.Context, dir string, extraEnv, argv []string)
 // Config configures a Gate.
 type Config struct {
 	RepoDir         string
+	Prompt          string
 	Mode            Mode
 	RankBySpeed     bool
 	FastCheck       []string
@@ -210,7 +211,7 @@ func (g *Gate) VerifyWith(ctx context.Context, cmd []string, defaultEnv ...strin
 	}
 	defer RemoveWorktree(g.cfg.RepoDir, tmpDir)
 
-	if violations := CheckExportedAPI(origAPI, tmpDir); len(violations) > 0 {
+	if violations := CheckExportedAPIWithPrompt(origAPI, tmpDir, g.cfg.Prompt); len(violations) > 0 {
 		msg := FormatAPIViolations(violations)
 		res.Stage = "api_check"
 		res.Output = msg
@@ -302,8 +303,9 @@ func (g *Gate) OrigAPI() OrigAPISnapshot {
 func (g *Gate) CheckExportedAPI(worktreeDir string) []string {
 	g.mu.Lock()
 	orig := g.origAPI
+	prompt := g.cfg.Prompt
 	g.mu.Unlock()
-	return CheckExportedAPI(orig, worktreeDir)
+	return CheckExportedAPIWithPrompt(orig, worktreeDir, prompt)
 }
 
 // Leaderboard returns a snapshot of passing speculative submissions ordered by
@@ -379,7 +381,7 @@ func (g *Gate) Submit(ctx context.Context, sub Submission) Result {
 
 	// Stage 1b: enforce starter exported Go API contract.
 	if !sub.SkipAPICheck {
-		if violations := CheckExportedAPI(g.origAPI, tmpDir); len(violations) > 0 {
+		if violations := CheckExportedAPIWithPrompt(g.origAPI, tmpDir, g.cfg.Prompt); len(violations) > 0 {
 			res.Stage = "api_check"
 			res.Error = FormatAPIViolations(violations)
 			res.Duration = time.Since(start)

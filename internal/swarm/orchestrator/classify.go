@@ -33,6 +33,8 @@ import (
 const (
 	// ProfileSpeculativeOpt runs 3-worker 2-round speculative optimization with w-equiv.
 	ProfileSpeculativeOpt = "speculative-opt"
+	// ProfileLightSpeculative runs a 2-worker 1-round speculative optimization with w-equiv (thinking=MEDIUM) for small repos.
+	ProfileLightSpeculative = "light-speculative"
 	// ProfileLightTournament runs a low-cost 2-worker 1-round tournament (thinking=LOW).
 	ProfileLightTournament = "light-tournament"
 	// ProfileSingleFast runs a single worker for small repos when --prefer-fast is set.
@@ -42,6 +44,7 @@ const (
 	// ProfileFullTournament runs a 3-worker 2-round tournament with dual oracle, live streaming, and spec auditor.
 	ProfileFullTournament = "full-tournament"
 
+	smallOptMaxBytes       = 4096
 	smallRepoMaxBytes      = 6000
 	smallRepoMaxFiles      = 5
 	minDecoupledPkgs       = 3
@@ -145,19 +148,53 @@ func ClassifyRepoWithOptions(repoDir, prompt string, opts ClassifyOptions) RepoP
 
 	switch {
 	case plan.IsOptimization && plan.HasNonStub:
-		plan.Strategy = StrategySpeculative
-		plan.Profile = ProfileSpeculativeOpt
-		plan.Workers = 3
-		plan.Rounds = 2
-		plan.WithTestWriter = true
-		plan.WithEquivOracle = true
-		plan.WithSpecAuditor = false
-		plan.DualOracle = false
-		plan.LiveOracleStream = false
-		plan.Reason = fmt.Sprintf(
-			"optimization prompt with non-stub baseline (%d files, %dB, %.0f%% stubs); routing to 3-worker 2-round speculative search with differential equivalence oracle",
-			plan.FileCount, plan.StarterBytes, plan.StubRatio*100,
-		)
+		if plan.StarterBytes <= smallOptMaxBytes {
+			if opts.PreferFast {
+				plan.Strategy = StrategySingle
+				plan.Profile = ProfileSingleFast
+				plan.Workers = 1
+				plan.Rounds = 1
+				plan.WithTestWriter = false
+				plan.WithEquivOracle = false
+				plan.WithSpecAuditor = false
+				plan.DualOracle = false
+				plan.LiveOracleStream = false
+				plan.ThinkingLevel = "LOW"
+				plan.Reason = fmt.Sprintf(
+					"small optimization prompt with non-stub baseline (%d files, %dB <= %dB, %.0f%% stubs) with --prefer-fast; routing to single worker",
+					plan.FileCount, plan.StarterBytes, smallOptMaxBytes, plan.StubRatio*100,
+				)
+			} else {
+				plan.Strategy = StrategySpeculative
+				plan.Profile = ProfileLightSpeculative
+				plan.Workers = 2
+				plan.Rounds = 1
+				plan.WithTestWriter = true
+				plan.WithEquivOracle = true
+				plan.WithSpecAuditor = false
+				plan.DualOracle = false
+				plan.LiveOracleStream = false
+				plan.ThinkingLevel = "MEDIUM"
+				plan.Reason = fmt.Sprintf(
+					"small optimization prompt with non-stub baseline (%d files, %dB <= %dB, %.0f%% stubs); routing to lightweight 2-worker 1-round speculative search with differential equivalence oracle (thinking=MEDIUM)",
+					plan.FileCount, plan.StarterBytes, smallOptMaxBytes, plan.StubRatio*100,
+				)
+			}
+		} else {
+			plan.Strategy = StrategySpeculative
+			plan.Profile = ProfileSpeculativeOpt
+			plan.Workers = 3
+			plan.Rounds = 2
+			plan.WithTestWriter = true
+			plan.WithEquivOracle = true
+			plan.WithSpecAuditor = false
+			plan.DualOracle = false
+			plan.LiveOracleStream = false
+			plan.Reason = fmt.Sprintf(
+				"optimization prompt with non-stub baseline (%d files, %dB, %.0f%% stubs); routing to 3-worker 2-round speculative search with differential equivalence oracle",
+				plan.FileCount, plan.StarterBytes, plan.StubRatio*100,
+			)
+		}
 
 	case allowMultiPkgCollab:
 		plan.Strategy = StrategyCollab
@@ -691,6 +728,8 @@ func estimatePlanCostUSD(plan RepoPlan, model string) float64 {
 		cachedTok = 180_000 * w
 		outputTok = 55_000 * w
 		thoughtTok = 65_000 * w
+	case ProfileLightSpeculative:
+		promptTok, cachedTok, outputTok, thoughtTok = 600_000, 380_000, 100_000, 110_000
 	case ProfileSpeculativeOpt:
 		promptTok, cachedTok, outputTok, thoughtTok = 1_600_000, 1_000_000, 260_000, 280_000
 	default: // ProfileFullTournament

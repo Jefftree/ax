@@ -659,7 +659,7 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 	// Enforce starter exported API contract once on the resulting workspace;
 	// if drifted, run one targeted repair retry directly on the edited files.
 	if werr == nil && merged == 1 && ctx.Err() == nil && (cfg.MaxCostUSD <= 0 || estimatedCostUSD < cfg.MaxCostUSD) {
-		if violations := gate.CheckExportedAPI(origAPI, cfg.AbsDir); len(violations) > 0 {
+		if violations := gate.CheckExportedAPIWithPrompt(origAPI, cfg.AbsDir, cfg.Prompt); len(violations) > 0 {
 			driftMsg := gate.FormatAPIViolations(violations)
 			repairPrompt := cfg.Prompt + "\n\n" + orchestrator.InPlaceEditRule +
 				"\n\nExported API contract check failed on your changes:\n" + driftMsg +
@@ -699,7 +699,7 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 				}
 			}
 			if werr == nil {
-				if remaining := gate.CheckExportedAPI(origAPI, cfg.AbsDir); len(remaining) > 0 {
+				if remaining := gate.CheckExportedAPIWithPrompt(origAPI, cfg.AbsDir, cfg.Prompt); len(remaining) > 0 {
 					errMsg = gate.FormatAPIViolations(remaining)
 					werr = fmt.Errorf("exported API drift remains after repair: %s", errMsg)
 				}

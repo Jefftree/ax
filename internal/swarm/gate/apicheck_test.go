@@ -307,3 +307,243 @@ func newStreamWithWindow(id uint32, maxWin int64) *Stream { return &Stream{ID: i
 		t.Fatalf("expected compatible fix accepted, got %+v", okRes)
 	}
 }
+
+func TestCheckExportedAPIWithPromptAdditiveInterface(t *testing.T) {
+	starterFiles := map[string]string{
+		"go.mod": "module example.com/board\n\ngo 1.22\n",
+		"board.go": `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type Store interface {
+	Post(ctx context.Context, e Entry) (Entry, error)
+	Read(ctx context.Context, since int64) ([]Entry, error)
+}
+`,
+	}
+
+	prompt := "Add Query(ctx context.Context, opts QueryOptions) ([]Entry, error) and Compact(ctx context.Context, maxEntries int) (int, error) to Store."
+
+	t.Run("prompt-requested additive methods on existing interface have zero drift", func(t *testing.T) {
+		dir := initTestRepo(t, starterFiles)
+		orig := SnapshotExportedAPI(dir)
+
+		extended := `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type QueryOptions struct {
+	Limit int
+}
+
+type Store interface {
+	Post(ctx context.Context, e Entry) (Entry, error)
+	Read(ctx context.Context, since int64) ([]Entry, error)
+	Query(ctx context.Context, opts QueryOptions) ([]Entry, error)
+	Compact(ctx context.Context, maxEntries int) (int, error)
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "board.go"), []byte(extended), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if violations := CheckExportedAPIWithPrompt(orig, dir, prompt); len(violations) != 0 {
+			t.Fatalf("expected 0 drift for prompt-requested Query & Compact, got: %v", violations)
+		}
+
+		// Backward-compatible CheckExportedAPI without prompt still flags widening.
+		if strictViolations := CheckExportedAPI(orig, dir); len(strictViolations) != 2 {
+			t.Fatalf("expected 2 violations without prompt, got %d: %v", len(strictViolations), strictViolations)
+		}
+	})
+
+	t.Run("unrequested Hack method on Store is still flagged as drift", func(t *testing.T) {
+		dir := initTestRepo(t, starterFiles)
+		orig := SnapshotExportedAPI(dir)
+
+		withHack := `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type QueryOptions struct {
+	Limit int
+}
+
+type Store interface {
+	Post(ctx context.Context, e Entry) (Entry, error)
+	Read(ctx context.Context, since int64) ([]Entry, error)
+	Query(ctx context.Context, opts QueryOptions) ([]Entry, error)
+	Compact(ctx context.Context, maxEntries int) (int, error)
+	Hack() error
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "board.go"), []byte(withHack), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		violations := CheckExportedAPIWithPrompt(orig, dir, prompt)
+		if len(violations) != 1 || !strings.Contains(violations[0], `exported interface Store added unexpected method "Hack() error"`) {
+			t.Fatalf("expected exactly 1 violation for Hack(), got: %v", violations)
+		}
+	})
+
+	t.Run("identifier boundary and case sensitivity prevent accidental substring matches", func(t *testing.T) {
+		dir := initTestRepo(t, starterFiles)
+		orig := SnapshotExportedAPI(dir)
+
+		withSubstr := `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type Store interface {
+	Post(ctx context.Context, e Entry) (Entry, error)
+	Read(ctx context.Context, since int64) ([]Entry, error)
+	Query() error
+	Close() error
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "board.go"), []byte(withSubstr), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// "QueryOptions" must not match "Query", and lowercase "close" must not match "Close".
+		narrowPrompt := "Define QueryOptions and close resources cleanly."
+		violations := CheckExportedAPIWithPrompt(orig, dir, narrowPrompt)
+		if len(violations) != 2 {
+			t.Fatalf("expected 2 violations (Query and Close not exact idents), got %d: %v", len(violations), violations)
+		}
+	})
+
+	t.Run("removing or changing existing Post signature on Store is still flagged as drift", func(t *testing.T) {
+		dir := initTestRepo(t, starterFiles)
+		orig := SnapshotExportedAPI(dir)
+
+		mutatedPost := `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type QueryOptions struct{}
+
+type Store interface {
+	Post(ctx context.Context, e Entry, extra bool) (Entry, error)
+	Read(ctx context.Context, since int64) ([]Entry, error)
+	Query(ctx context.Context, opts QueryOptions) ([]Entry, error)
+	Compact(ctx context.Context, maxEntries int) (int, error)
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "board.go"), []byte(mutatedPost), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		violations := CheckExportedAPIWithPrompt(orig, dir, prompt)
+		joined := FormatAPIViolations(violations)
+		if len(violations) == 0 || !strings.Contains(joined, "exported interface Store method Post changed") {
+			t.Fatalf("expected Post mutation drift, got: %v", violations)
+		}
+
+		removedPost := `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type QueryOptions struct{}
+
+type Store interface {
+	Read(ctx context.Context, since int64) ([]Entry, error)
+	Query(ctx context.Context, opts QueryOptions) ([]Entry, error)
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "board.go"), []byte(removedPost), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		violations = CheckExportedAPIWithPrompt(orig, dir, prompt)
+		joined = FormatAPIViolations(violations)
+		if len(violations) == 0 || !strings.Contains(joined, `exported interface Store lost method "Post(`) {
+			t.Fatalf("expected Post removal drift, got: %v", violations)
+		}
+	})
+
+	t.Run("Gate Submit and Verify respect Config.Prompt for additive interface methods", func(t *testing.T) {
+		repo := initTestRepo(t, starterFiles)
+		g, err := New(context.Background(), Config{
+			RepoDir:   repo,
+			Prompt:    prompt,
+			Mode:      ModeCollaborative,
+			VerifyCmd: []string{"go", "build", "./..."},
+			Env:       []string{"GOTOOLCHAIN=local"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		good := `package board
+
+import "context"
+
+type Entry struct {
+	Seq  int64
+	Body string
+}
+
+type QueryOptions struct {
+	Limit int
+}
+
+type Store interface {
+	Post(ctx context.Context, e Entry) (Entry, error)
+	Read(ctx context.Context, since int64) ([]Entry, error)
+	Query(ctx context.Context, opts QueryOptions) ([]Entry, error)
+	Compact(ctx context.Context, maxEntries int) (int, error)
+}
+`
+		res := g.Submit(context.Background(), Submission{
+			Worker: "b1",
+			Patch:  makePatch(t, repo, "board.go", good),
+		})
+		if !res.Accepted {
+			t.Fatalf("expected prompt-requested interface extension accepted, got %+v", res)
+		}
+		if vres := g.Verify(context.Background()); !vres.Accepted {
+			t.Fatalf("expected Verify to accept prompt-requested interface extension, got %+v", vres)
+		}
+
+		bad := strings.Replace(good, "Compact(ctx context.Context, maxEntries int) (int, error)", "Compact(ctx context.Context, maxEntries int) (int, error)\n\tHack() error", 1)
+		badRes := g.Submit(context.Background(), Submission{
+			Worker:     "b2",
+			Patch:      makePatch(t, repo, "board.go", bad),
+			SkipVerify: true,
+		})
+		if badRes.Accepted || badRes.Stage != "api_check" || !strings.Contains(badRes.Error, "Hack() error") {
+			t.Fatalf("expected unrequested Hack() rejected at api_check, got %+v", badRes)
+		}
+	})
+}
