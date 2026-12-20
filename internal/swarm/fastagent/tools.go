@@ -44,7 +44,7 @@ const (
 	maxGoTestTimeout       = 20 * time.Second
 )
 
-func toolDeclarations(includeBoard bool) []Tool {
+func toolDeclarations(includeBoard, includeCoord bool) []Tool {
 	decls := []FunctionDeclaration{
 		{
 			Name:        "read_files",
@@ -183,6 +183,9 @@ func toolDeclarations(includeBoard bool) []Tool {
 			},
 		)
 	}
+	if includeCoord {
+		decls = append(decls, coordinatorToolDeclarations()...)
+	}
 	return []Tool{{FunctionDeclarations: decls}}
 }
 
@@ -197,6 +200,7 @@ type toolbox struct {
 	cmdTimeout       time.Duration
 	allowOracleWrite bool
 	board            *boardClient
+	coord            *coordClient
 	logMu            sync.Mutex
 	log              io.Writer
 
@@ -474,6 +478,9 @@ func (t *toolbox) executeOne(ctx context.Context, fc *FunctionCall) toolOutcome 
 	case "swarm_claim_files":
 		return t.swarmClaimFiles(ctx, fc.Args)
 	default:
+		if action, ok := coordActionForTool(fc.Name); ok {
+			return t.execCoordTool(ctx, fc.Name, action, fc.Args)
+		}
 		return toolOutcome{
 			name:     fc.Name,
 			response: map[string]any{"error": fmt.Sprintf("unknown tool %q", fc.Name)},

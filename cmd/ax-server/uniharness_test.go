@@ -57,3 +57,26 @@ func TestSelectAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadEnvMCPServers(t *testing.T) {
+	t.Setenv("AX_UNIHARNESS_MCP_SERVERS", "")
+	t.Setenv("AX_SWARM_MCP_URL", "")
+	t.Setenv("AX_SWARM_BOARD_URL", "http://ax-swarm-board:8090/swarms/s1")
+	t.Setenv("AX_SWARM_COORD_TOKEN", "coord-secret")
+	t.Setenv("AX_SWARM_BOARD_TOKEN", "worker-secret")
+
+	servers, err := loadEnvMCPServers()
+	if err != nil {
+		t.Fatalf("loadEnvMCPServers: %v", err)
+	}
+	srv, ok := servers["ax-swarm"]
+	if !ok {
+		t.Fatalf("expected ax-swarm MCP server, got %+v", servers)
+	}
+	if srv.URL != "http://ax-swarm-board:8090/swarms/s1/mcp" {
+		t.Fatalf("URL = %q, want http://ax-swarm-board:8090/swarms/s1/mcp", srv.URL)
+	}
+	if srv.Headers["Authorization"] != "Bearer coord-secret" {
+		t.Fatalf("Authorization = %q, want Bearer coord-secret", srv.Headers["Authorization"])
+	}
+}

@@ -90,11 +90,15 @@ type Config struct {
 	AllowTextOnly     bool
 	BoardURL          string
 	BoardToken        string
+	CoordURL          string
+	CoordToken        string
 	WorkerID          string
 	DisableLiveOracle bool
 	AllowOracleWrite  bool
 	BoardTimeout      time.Duration
 	BoardHTTPClient   *http.Client
+	CoordTimeout      time.Duration
+	CoordHTTPClient   *http.Client
 	Log               io.Writer
 }
 
@@ -115,6 +119,7 @@ type Agent struct {
 	cfg   Config
 	tools *toolbox
 	board *boardClient
+	coord *coordClient
 	decls []Tool
 }
 
@@ -124,8 +129,13 @@ func New(cfg Config) (*Agent, error) {
 		return nil, errors.New("fastagent: Client is required")
 	}
 	bc := newBoardClient(cfg.BoardURL, cfg.BoardToken, cfg.WorkerID, cfg.BoardTimeout, cfg.BoardHTTPClient)
+	cc := newCoordClient(cfg.CoordURL, cfg.CoordToken, cfg.CoordTimeout, cfg.CoordHTTPClient)
 	if cfg.SystemPrompt == "" {
-		cfg.SystemPrompt = DefaultSystemPrompt
+		if cc != nil {
+			cfg.SystemPrompt = CoordinatorPromptBase
+		} else {
+			cfg.SystemPrompt = DefaultSystemPrompt
+		}
 		if bc != nil {
 			cfg.SystemPrompt += liveBoardSystemHint
 		}
@@ -151,6 +161,7 @@ func New(cfg Config) (*Agent, error) {
 	}
 	tb.allowOracleWrite = cfg.AllowOracleWrite || cfg.SystemPrompt == TestWriterSystemPrompt
 	tb.board = bc
+	tb.coord = cc
 	if cfg.Log != nil {
 		tb.log = cfg.Log
 	} else {
@@ -160,7 +171,8 @@ func New(cfg Config) (*Agent, error) {
 		cfg:   cfg,
 		tools: tb,
 		board: bc,
-		decls: toolDeclarations(bc != nil),
+		coord: cc,
+		decls: toolDeclarations(bc != nil, cc != nil),
 	}, nil
 }
 
@@ -197,7 +209,9 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 		exitedViaDone        bool
 	)
 	defer func() {
-		a.maybeRestoreBestCheckpoint(ctx, bestCheckpoint, latestTestScore, mutatedSinceBuild, lastBuildCompiled, exitedViaDone)
+		if a.coord == nil {
+			a.maybeRestoreBestCheckpoint(ctx, bestCheckpoint, latestTestScore, mutatedSinceBuild, lastBuildCompiled, exitedViaDone)
+		}
 	}()
 
 	makeResult := func(summary, errMsg string) Result {
@@ -306,9 +320,13 @@ func (a *Agent) Run(ctx context.Context, prompt string) (Result, error) {
 					if a.cfg.Log != nil {
 						_, _ = fmt.Fprintf(a.cfg.Log, "[fastagent] turn=%d nudge=text_only count=%d tokens=%d\n", turn, consecutiveTextOnly, usage.TotalTokens)
 					}
+					nudge := textOnlyNudgePrompt
+					if a.coord != nil {
+						nudge = coordTextOnlyNudge
+					}
 					contents = append(contents, Content{
 						Role:  "user",
-						Parts: []Part{{Text: textOnlyNudgePrompt}},
+						Parts: []Part{{Text: nudge}},
 					})
 					continue
 				}

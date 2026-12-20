@@ -52,18 +52,22 @@ const (
 // Config configures the server.
 type Config struct {
 	// Agent is the default registered harness name served by AgentService. Required.
-	Agent  string
-	Logger *slog.Logger
+	Agent string
+	// DefaultMCPServers optionally configures default MCP servers injected
+	// into every session created on this server (e.g. AX Swarm coordinator MCP).
+	DefaultMCPServers map[string]harness.MCPServer
+	Logger            *slog.Logger
 }
 
 // Server implements ax.v1alpha1.AgentServiceServer.
 type Server struct {
 	v1alpha1.UnimplementedAgentServiceServer
 
-	mgr   *session.Manager
-	agent harness.Harness
-	log   *slog.Logger
-	grpc  *grpc.Server
+	mgr               *session.Manager
+	agent             harness.Harness
+	defaultMCPServers map[string]harness.MCPServer
+	log               *slog.Logger
+	grpc              *grpc.Server
 }
 
 // New builds the gRPC server.
@@ -78,7 +82,15 @@ func New(mgr *session.Manager, cfg Config, grpcOpts ...grpc.ServerOption) (*Serv
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	s := &Server{mgr: mgr, agent: h, log: cfg.Logger}
+	var defaultMCP map[string]harness.MCPServer
+	if len(cfg.DefaultMCPServers) > 0 {
+		validated, verr := harness.ValidateMCPServers(cfg.DefaultMCPServers, false)
+		if verr != nil {
+			return nil, fmt.Errorf("default mcp servers: %w", verr)
+		}
+		defaultMCP = validated
+	}
+	s := &Server{mgr: mgr, agent: h, defaultMCPServers: defaultMCP, log: cfg.Logger}
 
 	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxBodyBytes),
@@ -120,7 +132,12 @@ func (s *Server) createSession(req *v1alpha1.CreateSessionRequest, agent string)
 	if agent == "" {
 		agent = s.agent.Name()
 	}
-	sess, err := s.mgr.Create(session.CreateOptions{ID: id, Agent: agent, Model: req.GetModel()})
+	sess, err := s.mgr.Create(session.CreateOptions{
+		ID:         id,
+		Agent:      agent,
+		Model:      req.GetModel(),
+		MCPServers: s.defaultMCPServers,
+	})
 	if err != nil {
 		return nil, "", s.grpcError(err)
 	}

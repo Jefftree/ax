@@ -586,3 +586,53 @@ func TestAgentSelection(t *testing.T) {
 		}
 	}
 }
+
+type mcpCaptureHarness struct {
+	got chan map[string]harness.MCPServer
+}
+
+func (m *mcpCaptureHarness) Name() string            { return "mcpcap" }
+func (m *mcpCaptureHarness) DisplayName() string     { return "MCPCap" }
+func (m *mcpCaptureHarness) Binary() (string, error) { return "/bin/true", nil }
+func (m *mcpCaptureHarness) Run(_ context.Context, req harness.Request, emit func(harness.Event)) (harness.Result, error) {
+	m.got <- req.MCPServers
+	emit(harness.Event{Type: harness.EventText, Text: "ok"})
+	return harness.Result{NativeSessionID: "n1", Text: "ok"}, nil
+}
+func (m *mcpCaptureHarness) Compact(_ context.Context, _ harness.Request, _ func(harness.Event)) (harness.Result, error) {
+	return harness.Result{}, nil
+}
+
+func TestDefaultMCPServersForwardedToHarness(t *testing.T) {
+	h := &mcpCaptureHarness{got: make(chan map[string]harness.MCPServer, 1)}
+	client, _ := newTestServerWithHarness(t, h, Config{
+		DefaultMCPServers: map[string]harness.MCPServer{
+			"ax-swarm": {
+				URL:     "http://ax-swarm-board:8090/swarms/s1/mcp",
+				Headers: map[string]string{"Authorization": "Bearer coord-secret"},
+			},
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := client.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+		SessionId: created.GetId(),
+		Event:     &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "go"}},
+	}); err != nil {
+		t.Fatalf("SendEvents: %v", err)
+	}
+	select {
+	case got := <-h.got:
+		srv, ok := got["ax-swarm"]
+		if !ok || srv.URL != "http://ax-swarm-board:8090/swarms/s1/mcp" || srv.Headers["Authorization"] != "Bearer coord-secret" {
+			t.Fatalf("unexpected forwarded MCPServers: %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for harness request")
+	}
+}

@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -107,9 +108,15 @@ func runUniharness(args []string) error {
 		grpcOpts = append(grpcOpts, grpc.Creds(creds))
 	}
 
+	defaultMCPServers, err := loadEnvMCPServers()
+	if err != nil {
+		return fmt.Errorf("loading MCP server config from env: %w", err)
+	}
+
 	api, err := server.New(mgr, server.Config{
-		Agent:  agent.Name(),
-		Logger: log,
+		Agent:             agent.Name(),
+		DefaultMCPServers: defaultMCPServers,
+		Logger:            log,
 	}, grpcOpts...)
 	if err != nil {
 		return err
@@ -155,6 +162,43 @@ func serveGRPC(ctx context.Context, addr string, gs *grpc.Server, mgr *session.M
 		}
 		return nil
 	}
+}
+
+// loadEnvMCPServers builds default HTTP MCP server configs for in-sandbox
+// uniharness sessions from AX_UNIHARNESS_MCP_SERVERS and/or AX_SWARM_MCP_URL /
+// AX_SWARM_BOARD_URL plus the scoped bearer token.
+func loadEnvMCPServers() (map[string]harness.MCPServer, error) {
+	servers := make(map[string]harness.MCPServer)
+	if raw := strings.TrimSpace(os.Getenv("AX_UNIHARNESS_MCP_SERVERS")); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &servers); err != nil {
+			return nil, fmt.Errorf("parse AX_UNIHARNESS_MCP_SERVERS: %w", err)
+		}
+	}
+	mcpURL := strings.TrimSpace(os.Getenv("AX_SWARM_MCP_URL"))
+	if mcpURL == "" {
+		if boardURL := strings.TrimRight(strings.TrimSpace(os.Getenv("AX_SWARM_BOARD_URL")), "/"); boardURL != "" {
+			mcpURL = boardURL + "/mcp"
+		}
+	}
+	if mcpURL != "" {
+		tok := strings.TrimSpace(os.Getenv("AX_SWARM_COORD_TOKEN"))
+		if tok == "" {
+			tok = strings.TrimSpace(os.Getenv("AX_SWARM_BOARD_TOKEN"))
+		}
+		headers := map[string]string{}
+		if tok != "" {
+			headers["Authorization"] = "Bearer " + tok
+		}
+		servers["ax-swarm"] = harness.MCPServer{
+			Type:    harness.MCPHTTP,
+			URL:     mcpURL,
+			Headers: headers,
+		}
+	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
+	return harness.ValidateMCPServers(servers, false)
 }
 
 // selectAgent picks the harness named by -agent.

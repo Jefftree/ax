@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +27,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
@@ -63,6 +63,11 @@ type HTTPServer struct {
 	hasToken   bool
 	budgetFunc func() BudgetInfo
 	mux        *http.ServeMux
+
+	coordMu        sync.RWMutex
+	coordTokenHash [32]byte
+	hasCoordToken  bool
+	coord          CoordinatorController
 }
 
 // NewHTTPServer creates an authenticated HTTP handler for board and gate.
@@ -107,6 +112,7 @@ func newHTTPServer(b board.Store, g *gate.Gate, tokenHash [32]byte, hasToken boo
 	s.mux.HandleFunc("GET /v1/board/claims", s.auth(s.handleListClaims))
 	s.mux.HandleFunc("DELETE /v1/board/claims", s.auth(s.handleRelease))
 	s.mux.HandleFunc("POST /v1/board/claims/release", s.auth(s.handleRelease))
+	s.registerCoordinatorRoutes()
 	return s
 }
 
@@ -118,12 +124,17 @@ func (s *HTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.hasToken {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "server token unset"})
-			return
+			s.coordMu.RLock()
+			hasCoord := s.hasCoordToken
+			s.coordMu.RUnlock()
+			if !hasCoord {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "server token unset"})
+				return
+			}
 		}
 		hdr := r.Header.Get("Authorization")
 		got, ok := strings.CutPrefix(hdr, "Bearer ")
-		if !ok || !s.matchesToken(got) {
+		if !ok || s.authenticate(got) == RoleNone {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -132,11 +143,7 @@ func (s *HTTPServer) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *HTTPServer) matchesToken(tok string) bool {
-	if !s.hasToken || tok == "" {
-		return false
-	}
-	gotHash := sha256.Sum256([]byte(tok))
-	return subtle.ConstantTimeCompare(gotHash[:], s.tokenHash[:]) == 1
+	return s.authenticate(tok) != RoleNone
 }
 
 func (s *HTTPServer) handlePost(w http.ResponseWriter, r *http.Request) {

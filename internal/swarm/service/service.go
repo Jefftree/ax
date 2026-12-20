@@ -1225,6 +1225,37 @@ func (s *Service) executeSwarm(
 		liveBoardURL = strings.TrimSpace(s.opts.LiveBoardPublicURL)
 	}
 
+	if req.GetMode() == "coordinator" {
+		s.executeCoordinatorSwarm(coordExecParams{
+			execCtx:         execCtx,
+			key:             key,
+			run:             run,
+			req:             req,
+			sw:              sw,
+			repoDir:         repoDir,
+			origSHA:         origSHA,
+			headSHA:         headSHA,
+			coordAgent:      coordAgent,
+			coordModel:      coordModel,
+			workerAgent:     workerAgent,
+			workerModel:     workerModel,
+			liveBoardURL:    liveBoardURL,
+			maxWall:         maxWall,
+			rawBackend:      rawBackend,
+			trackedBackend:  trackedBackend,
+			verifyRunner:    verifyRunner,
+			mirroredBoard:   mirroredBoard,
+			tracker:         tracker,
+			res:             &res,
+			finalDiff:       &finalDiff,
+			budgetHit:       &budgetHit,
+			budgetMsg:       &budgetMsg,
+			flushLocalBoard: flushLocalBoard,
+			persistFinal:    persistFinal,
+		})
+		return
+	}
+
 	orch, err := orchestrator.New(orchestrator.Config{
 		RepoDir:              repoDir,
 		Prompt:               req.GetPrompt(),
@@ -1677,9 +1708,9 @@ func validateContinueSwarmRequest(req *v1alpha1.ContinueSwarmRequest) error {
 	}
 	if rawMode := strings.TrimSpace(req.GetMode()); rawMode != "" {
 		switch normalizeMode(rawMode) {
-		case "auto", "smart", "collab", "speculative", "tournament", "single":
+		case "auto", "smart", "collab", "speculative", "tournament", "coordinator", "single":
 		default:
-			return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, or single)", req.GetMode())
+			return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, coordinator, or single)", req.GetMode())
 		}
 	}
 	if ea := strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())); ea != "" {
@@ -1961,9 +1992,9 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 	}
 	mode := normalizeMode(req.GetMode())
 	switch mode {
-	case "auto", "smart", "collab", "speculative", "tournament", "single":
+	case "auto", "smart", "collab", "speculative", "tournament", "coordinator", "single":
 	default:
-		return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, or single)", req.GetMode())
+		return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, coordinator, or single)", req.GetMode())
 	}
 	for name, val := range map[string]string{
 		"agent":             req.GetAgent(),
@@ -2330,6 +2361,9 @@ func normalizeMode(mode string) string {
 	m := strings.ToLower(strings.TrimSpace(mode))
 	if m == "" {
 		return "auto"
+	}
+	if m == "agent-coord" {
+		return "coordinator"
 	}
 	return m
 }

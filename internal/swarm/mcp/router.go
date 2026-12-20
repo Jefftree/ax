@@ -133,9 +133,21 @@ func (r *SwarmBoardRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case req.Method == http.MethodPost && (path == "/v1/swarms" || path == "/swarms"):
 		r.handleCreateSwarm(w, req)
 		return
-	case req.Method == http.MethodDelete && strings.HasPrefix(path, "/v1/swarms/"):
-		id := strings.TrimPrefix(path, "/v1/swarms/")
-		r.handleDeleteSwarm(w, req, id)
+	case strings.HasPrefix(path, "/v1/swarms/"):
+		rest := strings.TrimPrefix(path, "/v1/swarms/")
+		if swarmID, sub, ok := strings.Cut(rest, "/"); ok {
+			if sub == "mcp" || strings.HasPrefix(sub, "coord/") {
+				r.handleSwarmRequest(w, req, swarmID, "/"+sub)
+				return
+			}
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		if req.Method == http.MethodDelete {
+			r.handleDeleteSwarm(w, req, rest)
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	case strings.HasPrefix(path, "/swarms/"):
 		rest := strings.TrimPrefix(path, "/swarms/")
@@ -253,6 +265,47 @@ func (r *SwarmBoardRouter) RegisterSwarm(ctx context.Context, swarmID, token str
 	return nil
 }
 
+// RegisterSwarmWithCoordinator atomically registers an isolated swarm board
+// with distinct worker and coordinator bearer tokens and attaches ctrl for
+// coordinator-scoped MCP and REST endpoints.
+func (r *SwarmBoardRouter) RegisterSwarmWithCoordinator(
+	ctx context.Context,
+	swarmID, workerToken, coordToken string,
+	ctrl CoordinatorController,
+) error {
+	if strings.TrimSpace(coordToken) == "" {
+		return errors.New("coordinator token is required")
+	}
+	if ctrl == nil {
+		return errors.New("coordinator controller is required")
+	}
+	workerHash := sha256.Sum256([]byte(workerToken))
+	coordHash := sha256.Sum256([]byte(strings.TrimSpace(coordToken)))
+	if subtle.ConstantTimeCompare(workerHash[:], coordHash[:]) == 1 {
+		return errors.New("coordinator token must be distinct from worker token")
+	}
+	if err := r.RegisterSwarm(ctx, swarmID, workerToken); err != nil {
+		return err
+	}
+	if err := r.AttachCoordinator(swarmID, coordToken, ctrl); err != nil {
+		_ = r.DeleteSwarm(context.WithoutCancel(ctx), swarmID)
+		return err
+	}
+	return nil
+}
+
+// AttachCoordinator attaches a scoped coordinator token and controller to an
+// already-registered live swarm board.
+func (r *SwarmBoardRouter) AttachCoordinator(swarmID, coordToken string, ctrl CoordinatorController) error {
+	r.mu.RLock()
+	entry, ok := r.swarms[swarmID]
+	r.mu.RUnlock()
+	if !ok || entry == nil || entry.archived || entry.handler == nil {
+		return fmt.Errorf("%w: %s", ErrSwarmNotFound, swarmID)
+	}
+	return entry.handler.SetCoordinator(coordToken, ctrl)
+}
+
 // Store returns the in-process board.Store registered for swarmID, allowing
 // in-process callers inside ax-server to mirror board activity without an HTTP hop.
 func (r *SwarmBoardRouter) Store(swarmID string) (board.Store, bool) {
@@ -321,6 +374,9 @@ func (r *SwarmBoardRouter) ReadBoard(ctx context.Context, swarmID string, sinceS
 func (r *SwarmBoardRouter) ArchiveSwarm(ctx context.Context, swarmID string) error {
 	r.mu.Lock()
 	entry, ok := r.swarms[swarmID]
+	if ok && entry != nil && entry.handler != nil {
+		entry.handler.ClearCoordinator()
+	}
 	if r.pool != nil {
 		if ok {
 			delete(r.swarms, swarmID)
@@ -379,6 +435,9 @@ func (r *SwarmBoardRouter) DeleteSwarm(ctx context.Context, swarmID string) erro
 	r.mu.Lock()
 	entry, ok := r.swarms[swarmID]
 	if ok {
+		if entry != nil && entry.handler != nil {
+			entry.handler.ClearCoordinator()
+		}
 		delete(r.swarms, swarmID)
 	}
 	r.mu.Unlock()

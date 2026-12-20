@@ -57,6 +57,7 @@ const (
 	StrategySpeculative Strategy = "speculative"
 	StrategyTournament  Strategy = "tournament"
 	StrategySingle      Strategy = "single"
+	StrategyCoordinator Strategy = "coordinator"
 
 	DefaultWorkerMaxTurns            = 25
 	DefaultTournamentBuilderMaxTurns = 32
@@ -271,7 +272,7 @@ func hasNonStubGoFiles(repoDir string) bool {
 // WorkerTask describes a single worker execution unit.
 type WorkerTask struct {
 	WorkerID       string
-	Role           string // "coordinator", "auditor", "worker", "test-writer", "integrator", "speculative", or "single"
+	Role           string // "coordinator", "agent-coordinator", "auditor", "worker", "test-writer", "integrator", "speculative", or "single"
 	Agent          string // optional per-role harness override: "fast", "agy", "claude", or "codex"
 	AllowTextOnly  bool
 	Prompt         string
@@ -284,6 +285,11 @@ type WorkerTask struct {
 	BoardURL       string
 	LiveBoardURL   string
 	Token          string
+	CoordURL       string            // optional coordinator REST base URL (only set for coordinator sandbox)
+	CoordMCPURL    string            // optional coordinator MCP HTTP URL (only set for coordinator sandbox)
+	CoordToken     string            // optional scoped coordinator bearer token (only set for coordinator sandbox)
+	ExtraEnv       map[string]string // optional per-task env overrides (e.g. GOMEMLIMIT, GOMAXPROCS)
+	DisableFork    bool              // create a dedicated non-forked session (used for coordinator sandboxes)
 	Model          string
 	FallbackModels []string
 	Temperature    *float64

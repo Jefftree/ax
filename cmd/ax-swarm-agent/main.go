@@ -79,6 +79,8 @@ func main() {
 	systemPrompt := flag.String("system-prompt", os.Getenv("AX_SWARM_SYSTEM_PROMPT"), "optional system prompt override (env: AX_SWARM_SYSTEM_PROMPT)")
 	boardURL := flag.String("board-url", os.Getenv("AX_SWARM_BOARD_URL"), "optional live swarm board URL (env: AX_SWARM_BOARD_URL)")
 	boardToken := flag.String("board-token", os.Getenv("AX_SWARM_BOARD_TOKEN"), "bearer token for the live swarm board (env: AX_SWARM_BOARD_TOKEN)")
+	coordURL := flag.String("coord-url", os.Getenv("AX_SWARM_COORD_URL"), "optional coordinator REST base URL (env: AX_SWARM_COORD_URL)")
+	coordToken := flag.String("coord-token", os.Getenv("AX_SWARM_COORD_TOKEN"), "scoped coordinator bearer token (env: AX_SWARM_COORD_TOKEN)")
 	workerID := flag.String("worker-id", defaultEnv("AX_SWARM_WORKER_ID", os.Getenv("AX_SWARM_WORKER")), "worker identifier for live swarm board attribution (env: AX_SWARM_WORKER_ID)")
 	disableLiveOracle := flag.Bool("disable-live-oracle", envBool("AX_SWARM_DISABLE_LIVE_ORACLE"), "disable hot-injection of read-only live oracle test files from the board (env: AX_SWARM_DISABLE_LIVE_ORACLE)")
 	allowOracleWrite := flag.Bool("allow-oracle-write", envBool("AX_SWARM_ALLOW_ORACLE_WRITE"), "allow writing swarm_contract*_test.go oracle test files (only for test-writer workers; env: AX_SWARM_ALLOW_ORACLE_WRITE)")
@@ -125,6 +127,8 @@ func main() {
 		AllowTextOnly:     *allowTextOnly,
 		BoardURL:          strings.TrimSpace(*boardURL),
 		BoardToken:        strings.TrimSpace(*boardToken),
+		CoordURL:          strings.TrimSpace(*coordURL),
+		CoordToken:        strings.TrimSpace(*coordToken),
 		WorkerID:          strings.TrimSpace(*workerID),
 		DisableLiveOracle: *disableLiveOracle,
 		AllowOracleWrite:  *allowOracleWrite,
