@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,7 +51,12 @@ const (
 	ModeSpeculative Mode = "speculative"
 )
 
-const maxBoardOutputBytes = 4096
+const (
+	maxBoardOutputBytes    = 4096
+	defaultBenchGOMAXPROCS = 4
+)
+
+var hostNumCPU = runtime.NumCPU
 
 // VerifyRunner executes a verification or build command for dir and returns its
 // combined stdout/stderr output. When nil in Config, Gate runs commands locally
@@ -59,18 +65,19 @@ type VerifyRunner func(ctx context.Context, dir string, extraEnv, argv []string)
 
 // Config configures a Gate.
 type Config struct {
-	RepoDir        string
-	Mode           Mode
-	RankBySpeed    bool
-	FastCheck      []string
-	VerifyCmd      []string
-	FastTimeout    time.Duration
-	VerifyTimeout  time.Duration
-	VerifyRunner   VerifyRunner
-	Board          board.Store
-	Env            []string
-	GitAuthorName  string
-	GitAuthorEmail string
+	RepoDir         string
+	Mode            Mode
+	RankBySpeed     bool
+	FastCheck       []string
+	VerifyCmd       []string
+	FastTimeout     time.Duration
+	VerifyTimeout   time.Duration
+	VerifyRunner    VerifyRunner
+	Board           board.Store
+	Env             []string
+	BenchGOMAXPROCS int
+	GitAuthorName   string
+	GitAuthorEmail  string
 }
 
 // Submission is a single worker patch submitted to the gate.
@@ -141,6 +148,9 @@ func New(ctx context.Context, cfg Config) (*Gate, error) {
 	}
 	if cfg.VerifyTimeout <= 0 {
 		cfg.VerifyTimeout = 2 * time.Minute
+	}
+	if cfg.BenchGOMAXPROCS == 0 {
+		cfg.BenchGOMAXPROCS = defaultBenchGOMAXPROCS
 	}
 	if cfg.GitAuthorName == "" {
 		cfg.GitAuthorName = "ax-swarm"
@@ -1254,7 +1264,38 @@ func (g *Gate) runVerifyCmd(ctx context.Context, dir string, extraEnv, argv []st
 	if g.cfg.VerifyRunner != nil {
 		return g.cfg.VerifyRunner(ctx, dir, extraEnv, argv)
 	}
-	return runCmd(ctx, dir, extraEnv, argv)
+	return runCmd(ctx, dir, g.benchEnvForCmd(extraEnv, argv), argv)
+}
+
+func (g *Gate) benchEnvForCmd(extraEnv, argv []string) []string {
+	maxProcs := g.cfg.BenchGOMAXPROCS
+	if maxProcs == 0 {
+		maxProcs = defaultBenchGOMAXPROCS
+	}
+	if maxProcs < 0 || hostNumCPU() <= maxProcs {
+		return extraEnv
+	}
+	joined := strings.Join(argv, " ")
+	if !strings.Contains(joined, "-bench") {
+		return extraEnv
+	}
+	if strings.Contains(joined, "GOMAXPROCS=") || hasEnvKey(extraEnv, "GOMAXPROCS") || strings.TrimSpace(os.Getenv("GOMAXPROCS")) != "" {
+		return extraEnv
+	}
+	out := make([]string, 0, len(extraEnv)+1)
+	out = append(out, extraEnv...)
+	out = append(out, "GOMAXPROCS="+strconv.Itoa(maxProcs))
+	return out
+}
+
+func hasEnvKey(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func runCmd(ctx context.Context, dir string, extraEnv, argv []string) (string, error) {

@@ -51,11 +51,12 @@ const (
 	liveOracleAssertingTestsMetaKey = "oracle_asserting_tests"
 
 	tournamentIncrementalWriteRule = "Write 1-2 files per tool call (starting with core types and data structures, then remaining modules) and run go build incrementally. NEVER attempt to write the entire 6-file package in a single Turn-1 response."
-	liveOracleBuilderPromptHint    = "Live oracle streaming is active: independent contract tests (swarm_contract_*_test.go) may be hot-injected read-only into /workspace mid-run; as soon as a [LIVE ORACLE INJECTED] banner appears, run `go test -race -timeout 15s ./...`, fix every failing test in your implementation files (never edit injected oracle files), and call done once all tests pass."
+	liveOracleBuilderPromptHint    = "Live oracle streaming is active: functional contract tests (swarm_contract_spec_test.go or swarm_contract_test.go) may be hot-injected read-only into /workspace mid-run; as soon as a [LIVE ORACLE INJECTED] banner appears, run `go test -race -timeout 15s ./...`, fix every failing test in your implementation files (never edit injected oracle files), and make sure concurrency/durability/edge cases are thoroughly hardened because an independent held-out validation suite also gates acceptance."
 )
 
 var (
 	tournamentEvalStragglerTimeout   = 12 * time.Second
+	higherTierStragglerGraceMin      = 45 * time.Second
 	tournamentMatrixTestCmd          = []string{"go", "test", "-race", "-v", "-timeout", "20s", "./..."}
 	tournamentMatrixCmdTimeout       = 35 * time.Second
 	tournamentSpecFallbackTestCmd    = []string{"go", "test", "-race", "-v", "-run", "TestSpec", "-timeout", "12s", "./..."}
@@ -72,29 +73,41 @@ var (
 // auxiliary workers (w-test / w-test-spec + w-test-chaos / w-equiv) finish and
 // a quorum of >=2 builders have already produced valid non-empty patches.
 type stragglerQuorum struct {
-	mu           sync.Mutex
-	grace        time.Duration
-	total        int
-	quorum       int
-	finished     int
-	withPatch    int
-	auxRemaining int
-	timer        *time.Timer
-	stopped      bool
-	triggered    bool
-	onCancel     func()
+	mu                  sync.Mutex
+	grace               time.Duration
+	higherTierGrace     time.Duration
+	armedGrace          time.Duration
+	total               int
+	quorum              int
+	finished            int
+	withPatch           int
+	auxRemaining        int
+	higherTierRemaining int
+	timer               *time.Timer
+	stopped             bool
+	triggered           bool
+	onCancel            func()
 }
 
 func newStragglerQuorum(grace time.Duration, total int, auxCount int, onCancel func()) *stragglerQuorum {
+	return newTieredStragglerQuorum(grace, 0, total, auxCount, 0, onCancel)
+}
+
+func newTieredStragglerQuorum(grace, higherTierGrace time.Duration, total, auxCount, higherTierCount int, onCancel func()) *stragglerQuorum {
 	if auxCount < 0 {
 		auxCount = 0
 	}
+	if higherTierCount < 0 {
+		higherTierCount = 0
+	}
 	return &stragglerQuorum{
-		grace:        grace,
-		total:        total,
-		quorum:       2,
-		auxRemaining: auxCount,
-		onCancel:     onCancel,
+		grace:               grace,
+		higherTierGrace:     higherTierGrace,
+		total:               total,
+		quorum:              2,
+		auxRemaining:        auxCount,
+		higherTierRemaining: higherTierCount,
+		onCancel:            onCancel,
 	}
 }
 
@@ -108,10 +121,17 @@ func (q *stragglerQuorum) markAuxDone() {
 }
 
 func (q *stragglerQuorum) markBuilderDone(hasPatch bool) {
+	q.markBuilderDoneWithTier(hasPatch, false)
+}
+
+func (q *stragglerQuorum) markBuilderDoneWithTier(hasPatch, isHigherTier bool) {
 	q.mu.Lock()
 	q.finished++
 	if hasPatch {
 		q.withPatch++
+	}
+	if isHigherTier && q.higherTierRemaining > 0 {
+		q.higherTierRemaining--
 	}
 	q.maybeArmLocked()
 	q.mu.Unlock()
@@ -132,7 +152,12 @@ func (q *stragglerQuorum) maybeArmLocked() {
 		return
 	}
 	if q.auxRemaining == 0 && q.withPatch >= q.quorum {
-		q.timer = time.AfterFunc(q.grace, func() {
+		d := q.grace
+		if q.higherTierRemaining > 0 && q.higherTierGrace > d {
+			d = q.higherTierGrace
+		}
+		q.armedGrace = d
+		q.timer = time.AfterFunc(d, func() {
 			q.mu.Lock()
 			if q.stopped || q.finished >= q.total || q.triggered {
 				q.mu.Unlock()
@@ -146,6 +171,15 @@ func (q *stragglerQuorum) maybeArmLocked() {
 			}
 		})
 	}
+}
+
+func (q *stragglerQuorum) effectiveGrace() time.Duration {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.armedGrace > 0 {
+		return q.armedGrace
+	}
+	return q.grace
 }
 
 func (q *stragglerQuorum) stop() {
@@ -193,6 +227,7 @@ type testMatrix struct {
 type tournamentCandidate struct {
 	worker        string
 	order         int
+	tier          int
 	patch         string
 	summary       string
 	partial       bool
@@ -208,6 +243,7 @@ type tournamentBuilderSpec struct {
 	thinkingLevel string
 	model         string
 	agent         string
+	tier          int
 }
 
 type crossPollinationHint struct {
@@ -448,6 +484,9 @@ func rankTournamentCandidates(cands []tournamentCandidate) {
 		if a.vetIssues != b.vetIssues {
 			return a.vetIssues < b.vetIssues
 		}
+		if cands[i].tier != cands[j].tier {
+			return cands[i].tier > cands[j].tier
+		}
 		if a.diffIssues != b.diffIssues {
 			return a.diffIssues < b.diffIssues
 		}
@@ -545,7 +584,41 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			agent:         o.builderAgent(2, "worker"),
 		},
 	}
-	return all[:n]
+	out := all[:n]
+	for i := range out {
+		out[i].tier = builderSpecTier(out[i])
+	}
+	return out
+}
+
+func thinkingLevelRank(level string) int {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "MINIMAL":
+		return 1
+	case "LOW":
+		return 2
+	case "MEDIUM":
+		return 3
+	case "HIGH":
+		return 4
+	default:
+		return 0
+	}
+}
+
+// builderSpecTier assigns a deterministic relative reasoning tier to a
+// tournament builder so higher-tier builders (e.g. MEDIUM thinking or frontier
+// model/agent) are protected from premature LOW early-pass cancellation and win
+// equal-matrix ties.
+func builderSpecTier(spec tournamentBuilderSpec) int {
+	tier := thinkingLevelRank(spec.thinkingLevel)
+	if m := strings.TrimSpace(spec.model); m != "" && !strings.Contains(strings.ToLower(m), "flash") {
+		tier += 10
+	}
+	if a := strings.ToLower(strings.TrimSpace(spec.agent)); a != "" && a != "fast" {
+		tier += 10
+	}
+	return tier
 }
 
 // runTournament executes the H13 Tournament topology:
@@ -613,11 +686,36 @@ func (o *Orchestrator) runTournament(
 	}
 	twFiles := make([]contractTestFile, len(twJobs))
 	twErrs := make([]string, len(twJobs))
+	dualOracle := o.useDualTestOracle(StrategyTournament)
 	liveOracleStream := o.useLiveOracleStream(StrategyTournament) && len(twJobs) > 0
+
+	maxTier, minTier := 0, 0
+	for i, sp := range specs {
+		if i == 0 || sp.tier > maxTier {
+			maxTier = sp.tier
+		}
+		if i == 0 || sp.tier < minTier {
+			minTier = sp.tier
+		}
+	}
+	hasTierSplit := maxTier > minTier
+	protectHigherTier := o.cfg.Rounds >= 2 && hasTierSplit
+	higherTierCount := 0
+	if protectHigherTier {
+		for _, sp := range specs {
+			if sp.tier == maxTier {
+				higherTierCount++
+			}
+		}
+	}
+	var higherTierGrace time.Duration
+	if protectHigherTier && o.cfg.StragglerGrace > 0 {
+		higherTierGrace = max(o.cfg.StragglerGrace, higherTierStragglerGraceMin)
+	}
 
 	buildersCtx, cancelBuilders := context.WithCancel(phase1Ctx)
 	defer cancelBuilders()
-	quorum := newStragglerQuorum(o.cfg.StragglerGrace, len(specs), len(twJobs), cancelBuilders)
+	quorum := newTieredStragglerQuorum(o.cfg.StragglerGrace, higherTierGrace, len(specs), len(twJobs), higherTierCount, cancelBuilders)
 	defer quorum.stop()
 
 	evalBaseCtx := ctx
@@ -634,16 +732,38 @@ func (o *Orchestrator) runTournament(
 		errMsg string
 	}
 	var (
-		twWG                sync.WaitGroup
-		oracleReady         = make(chan struct{})
-		phase1ContractTests []contractTestFile
-		earlyEvalWG         sync.WaitGroup
-		earlySlots          = make([]earlyEvalResult, len(specs))
-		earlyWin            atomic.Int32
+		twWG                 sync.WaitGroup
+		oracleReady          = make(chan struct{})
+		phase1ContractTests  []contractTestFile
+		earlyEvalWG          sync.WaitGroup
+		earlySlots           = make([]earlyEvalResult, len(specs))
+		earlyWin             atomic.Int32
+		earlyWinMu           sync.Mutex
+		higherTierUnresolved = higherTierCount
+		deferredEarlyWin     = -1
 	)
 	earlyWin.Store(-1)
 	cancelledByOrchestrator := func() bool {
 		return (quorum.wasTriggered() || earlyWin.Load() >= 0) && phase1Ctx.Err() == nil
+	}
+	resolveHigherTier := func(allowPromote bool) {
+		earlyWinMu.Lock()
+		if higherTierUnresolved > 0 {
+			higherTierUnresolved--
+		}
+		winIdx := -1
+		if allowPromote && higherTierUnresolved == 0 && deferredEarlyWin >= 0 && earlyWin.Load() < 0 {
+			if earlyWin.CompareAndSwap(-1, int32(deferredEarlyWin)) {
+				winIdx = deferredEarlyWin
+			}
+		}
+		earlyWinMu.Unlock()
+		if winIdx >= 0 {
+			quorum.stop()
+			cancelBuilders()
+			cancelEarlyEval()
+			postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass short-circuit: %s promoted after higher-tier builder(s) resolved; cancelling remaining lower-tier builder(s)", specs[winIdx].id))
+		}
 	}
 
 	// Launch independent adversarial test writer(s) in parallel at t=0 (zero added wall time).
@@ -716,8 +836,21 @@ func (o *Orchestrator) runTournament(
 				TotalTests:     totalTests,
 				AssertingTests: assertingTests,
 			}
-			if liveOracleStream && buildersCtx.Err() == nil {
+			// Split-Oracle Train/Val (H29): when DualTestOracle && LiveOracleStream
+			// are both active, publish w-test-spec as the live training oracle
+			// (KindArtifact with oracle_file) and keep w-test-chaos as a held-out
+			// blind validation oracle during Phase 1 (non-artifact KindFinding
+			// with no oracle_file metadata so fastagent never injects it).
+			isHeldOutBlindOracle := dualOracle && j.Lens == lensChaos
+			if liveOracleStream && buildersCtx.Err() == nil && !isHeldOutBlindOracle {
 				publishLiveOracle(phase1Ctx, b, j.WorkerID, j.Filename, content, totalTests, assertingTests)
+			} else if isHeldOutBlindOracle {
+				if parsesGoTestSource(j.Filename, content) {
+					postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("[held-out chaos oracle validated: %s (%s) asserting=%d/%d, kept blind during Phase 1]", j.Filename, j.WorkerID, assertingTests, totalTests))
+				}
+				if totalTests > 0 && assertingTests == 0 {
+					postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("WARNING: oracle %s (%s) has asserting=0/%d (vacuous tests with zero assertions)", j.Filename, j.WorkerID, totalTests))
+				}
 			} else if totalTests > 0 && assertingTests == 0 {
 				postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("WARNING: oracle %s (%s) has asserting=0/%d (vacuous tests with zero assertions)", j.Filename, j.WorkerID, totalTests))
 			}
@@ -741,9 +874,14 @@ func (o *Orchestrator) runTournament(
 			defer wg.Done()
 			out := rawBuilderResult{spec: spec, order: idx}
 			hasValidPatch := false
+			isHigherTier := protectHigherTier && spec.tier == maxTier
+			handedToEarlyEval := false
 			defer func() {
 				rawResults[idx] = out
-				quorum.markBuilderDone(hasValidPatch)
+				quorum.markBuilderDoneWithTier(hasValidPatch, isHigherTier)
+				if isHigherTier && !handedToEarlyEval {
+					resolveHigherTier(!hasValidPatch)
+				}
 			}()
 
 			if exceeded, reason := budget.Exceeded(); exceeded {
@@ -848,12 +986,14 @@ func (o *Orchestrator) runTournament(
 			stall.RecordProgress(spec.id)
 
 			// Round-1 Early-Pass Short-Circuit: evaluate finished builders
-			// immediately against the pristine gate oracle once ALL oracle test
-			// writers complete. On clean 100% pass across every expected oracle
-			// (e.g. both w-test-spec and w-test-chaos when dual-lens is enabled,
-			// >=8 combined tests under -race, 0 API drift, 0 data races),
-			// immediately cancel remaining Phase-1 builders and skip synth-r2.
+			// immediately against the pristine gate oracle (both live w-test-spec
+			// and held-out blind w-test-chaos) once ALL oracle test writers
+			// complete. On clean 100% pass across every expected oracle (>=8
+			// asserting tests under -race, >=2 asserting chaos, 0 API drift,
+			// 0 data races), cancel remaining Phase-1 builders unless a
+			// higher-tier builder is still running on Rounds >= 2.
 			if liveOracleStream && earlyWin.Load() < 0 && buildersCtx.Err() == nil {
+				handedToEarlyEval = true
 				candPatch := out.patch
 				candSummary := out.summary
 				candPartial := out.partial
@@ -861,6 +1001,9 @@ func (o *Orchestrator) runTournament(
 				earlyEvalWG.Add(1)
 				go func() {
 					defer earlyEvalWG.Done()
+					if isHigherTier {
+						defer resolveHigherTier(true)
+					}
 					select {
 					case <-oracleReady:
 					case <-earlyEvalCtx.Done():
@@ -887,6 +1030,7 @@ func (o *Orchestrator) runTournament(
 						cand: tournamentCandidate{
 							worker:        spec.id,
 							order:         idx,
+							tier:          spec.tier,
 							patch:         ev.prodPatch,
 							summary:       candSummary,
 							partial:       candPartial,
@@ -904,11 +1048,25 @@ func (o *Orchestrator) runTournament(
 						valid: true,
 						slot:  slot,
 					}
-					if isEarlyPassWinner(ev, phase1ContractTests, len(twJobs)) && earlyWin.CompareAndSwap(-1, int32(idx)) {
-						quorum.stop()
-						cancelBuilders()
-						cancelEarlyEval()
-						postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass short-circuit: %s passed %d/%d oracle tests under -race across %d/%d oracle(s) (0 API drift, 0 races); cancelling remaining Phase-1 builders", spec.id, ev.matrix.passCount, ev.matrix.totalCount, len(ev.compiledFiles), len(twJobs)))
+					if isEarlyPassWinner(ev, phase1ContractTests, len(twJobs)) {
+						earlyWinMu.Lock()
+						canCancelNow := !protectHigherTier || spec.tier >= maxTier || higherTierUnresolved == 0
+						if canCancelNow {
+							won := earlyWin.CompareAndSwap(-1, int32(idx))
+							earlyWinMu.Unlock()
+							if won {
+								quorum.stop()
+								cancelBuilders()
+								cancelEarlyEval()
+								postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass short-circuit: %s passed %d/%d oracle tests under -race across %d/%d oracle(s) (0 API drift, 0 races); cancelling remaining Phase-1 builders", spec.id, ev.matrix.passCount, ev.matrix.totalCount, len(ev.compiledFiles), len(twJobs)))
+							}
+						} else {
+							if deferredEarlyWin < 0 {
+								deferredEarlyWin = idx
+							}
+							earlyWinMu.Unlock()
+							postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("tournament Phase-1 early-pass deferred: %s passed %d/%d oracle tests under -race across %d/%d oracle(s); waiting for higher-tier builder(s)", spec.id, ev.matrix.passCount, ev.matrix.totalCount, len(ev.compiledFiles), len(twJobs)))
+						}
 					}
 				}()
 			}
@@ -924,7 +1082,7 @@ func (o *Orchestrator) runTournament(
 	cancelPhase1()
 	res.CancelledSiblings = int(cancelledSiblings.Load())
 	if quorum.wasTriggered() && earlyWin.Load() < 0 {
-		postBoardFinding(ctx, b, fmt.Sprintf("tournament straggler quorum reached (%d/%d builders finished with patches); cancelled straggler(s) after %s grace", quorum.patchCount(), len(specs), o.cfg.StragglerGrace))
+		postBoardFinding(ctx, b, fmt.Sprintf("tournament straggler quorum reached (%d/%d builders finished with patches); cancelled straggler(s) after %s grace", quorum.patchCount(), len(specs), quorum.effectiveGrace()))
 	}
 
 	var contractTests []contractTestFile
@@ -980,6 +1138,17 @@ func (o *Orchestrator) runTournament(
 
 	haveEarlyPassing := false
 	launchedEval := false
+	var higherTierEvalPending atomic.Int32
+	if protectHigherTier {
+		for i, rr := range rawResults {
+			if earlySlots[i].done || earlyWinnerIdx >= 0 || strings.TrimSpace(rr.patch) == "" {
+				continue
+			}
+			if rr.spec.tier == maxTier {
+				higherTierEvalPending.Add(1)
+			}
+		}
+	}
 	var evalWG sync.WaitGroup
 	for i, rr := range rawResults {
 		if earlySlots[i].done {
@@ -1001,6 +1170,10 @@ func (o *Orchestrator) runTournament(
 		evalWG.Add(1)
 		go func(idx int, r rawBuilderResult) {
 			defer evalWG.Done()
+			isHigherTierEval := protectHigherTier && r.spec.tier == maxTier
+			if isHigherTierEval {
+				defer higherTierEvalPending.Add(-1)
+			}
 			evalCtx, cancel := context.WithTimeout(evalAllCtx, tournamentEvalCmdTimeout*3)
 			defer cancel()
 			ev, ok := o.evaluateTournamentBuilder(evalCtx, origSHA, origTestFiles, origAPI, contractTests, r.patch)
@@ -1019,6 +1192,7 @@ func (o *Orchestrator) runTournament(
 				cand: tournamentCandidate{
 					worker:        r.spec.id,
 					order:         r.order,
+					tier:          r.spec.tier,
 					patch:         ev.prodPatch,
 					summary:       r.summary,
 					partial:       r.partial,
@@ -1032,7 +1206,11 @@ func (o *Orchestrator) runTournament(
 				valid:         true,
 			}
 			if isEvalAllPassAcrossOracles(ev, contractTests) {
-				cancelEvalAll()
+				if !protectHigherTier || r.spec.tier >= maxTier || higherTierEvalPending.Load() == 0 {
+					cancelEvalAll()
+				} else {
+					armStragglerTimer()
+				}
 			} else if ev.matrix.compiles && ev.matrix.passCount > 0 {
 				armStragglerTimer()
 			}
@@ -1930,6 +2108,7 @@ func (o *Orchestrator) runTournamentRepairPass(
 	return tournamentCandidate{
 		worker:  workerID,
 		order:   best.order,
+		tier:    best.tier,
 		patch:   fullProdPatch,
 		summary: wres.Summary,
 		matrix:  synthMatrix,

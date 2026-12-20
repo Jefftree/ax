@@ -302,6 +302,7 @@ func buildDualTestWriterPrompt(
 		fmt.Fprintf(&sb, "- Write ONLY /workspace/%s. Do NOT edit or create any non-test .go file, do NOT create %s, and NEVER create a nested go.mod.\n", contractChaosTestFilename, contractSpecTestFilename)
 		if forTournament {
 			sb.WriteString("- " + tournamentIncrementalWriteRule + "\n")
+			sb.WriteString("- HELD-OUT BLIND VALIDATION ORACLE: This file is kept blind from Phase-1 builders to prevent overfitting; write thorough, unbiased concurrency, durability, and fault-injection tests that expose subtle implementation bugs.\n")
 		}
 		sb.WriteString("- Use ONLY the exported API from PROMPT.md / starter files / shared types and the Go standard library (no third-party imports).\n")
 		sb.WriteString("- Match the exact package name declared in the starter .go files in /workspace.\n")

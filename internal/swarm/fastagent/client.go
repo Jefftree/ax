@@ -42,6 +42,7 @@ const (
 	DefaultFirstByteTimeout            = 90 * time.Second
 	DefaultLowThinkingFirstByteTimeout = 60 * time.Second
 	DefaultChunkTimeout                = 45 * time.Second
+	DefaultMaxTurnDuration             = 120 * time.Second
 
 	defaultMaxHTTPRetries      = 2
 	defaultMaxTimeoutRetries   = 1
@@ -57,8 +58,9 @@ const (
 )
 
 var (
-	errFirstByteTimeout = errors.New("stream first-byte idle timeout")
-	errChunkIdleTimeout = errors.New("stream chunk idle timeout")
+	errFirstByteTimeout    = errors.New("stream first-byte idle timeout")
+	errChunkIdleTimeout    = errors.New("stream chunk idle timeout")
+	errTurnDurationTimeout = errors.New("turn max duration timeout")
 )
 
 // ClientConfig configures a Gemini REST Client.
@@ -75,6 +77,7 @@ type ClientConfig struct {
 	Timeout             time.Duration
 	FirstByteTimeout    time.Duration
 	ChunkTimeout        time.Duration
+	MaxTurnDuration     time.Duration
 	DisableStreaming    bool
 	MaxRetries          int
 	MaxTimeoutRetries   int
@@ -168,6 +171,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	if cfg.ChunkTimeout <= 0 {
 		cfg.ChunkTimeout = DefaultChunkTimeout
+	}
+	if cfg.MaxTurnDuration < 0 {
+		cfg.MaxTurnDuration = 0
+	} else if cfg.MaxTurnDuration == 0 && len(cfg.FallbackModels) > 0 {
+		cfg.MaxTurnDuration = DefaultMaxTurnDuration
 	}
 	var maxTimeoutRetries int
 	if cfg.MaxRetries < 0 {
@@ -521,7 +529,20 @@ func (c *Client) Generate(ctx context.Context, systemPrompt string, contents []C
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		resp, retryAfter, cls, err := c.doOnce(ctx, endpoint, payload)
+		attemptCtx := ctx
+		var cancelTurn context.CancelFunc
+		if maxTurn := c.cfg.MaxTurnDuration; maxTurn > 0 {
+			attemptCtx, cancelTurn = context.WithTimeout(ctx, maxTurn)
+		}
+		resp, retryAfter, cls, err := c.doOnce(attemptCtx, endpoint, payload)
+		turnTimedOut := cancelTurn != nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		if cancelTurn != nil {
+			cancelTurn()
+		}
+		if err != nil && turnTimedOut {
+			cls = errTimeout
+			err = fmt.Errorf("turn max duration exceeded after %s: %w", c.cfg.MaxTurnDuration, errTurnDurationTimeout)
+		}
 		if err == nil {
 			return resp, nil
 		}
@@ -996,6 +1017,9 @@ func retryReasonLabel(cls errClass, err error) string {
 		}
 		if errors.Is(err, errChunkIdleTimeout) {
 			return "chunk_idle_timeout"
+		}
+		if errors.Is(err, errTurnDurationTimeout) {
+			return "turn_duration_timeout"
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return "request_timeout"
