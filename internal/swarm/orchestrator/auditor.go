@@ -553,17 +553,18 @@ func buildSpecAuditPrompt(rootPrompt, diff string, contractTests []contractTestF
 	sb.WriteString("Audit method (execute systematically before emitting JSON):\n")
 	sb.WriteString("1. Extract every distinct concrete requirement, exported API behavior, error code, SQL/protocol clause, boundary condition, durability/reopen invariant, and concurrency/lifecycle rule from PROMPT.md.\n")
 	if len(contractTests) > 0 {
-		sb.WriteString("2. For EACH requirement, check BOTH: (a) is it accurately and completely implemented in the git diff, AND (b) is it explicitly tested and asserted in swarm_contract_*_test.go?\n")
-		sb.WriteString("3. Flag any requirement that is missing/broken in the diff OR untested in swarm_contract_*_test.go, prioritizing: (i) wrong/missing spec behavior or error codes, (ii) untested spec clauses or boundary values, and (iii) untested concurrency, crash+reopen, partition, backpressure/deadlock, or lifecycle edge cases.\n")
+		sb.WriteString("2. For EACH requirement, inspect the production implementation git diff (using swarm_contract_*_test.go below only as read-only context to spot unexercised production paths) and verify whether the non-test .go code accurately and completely implements it.\n")
+		sb.WriteString("3. Flag ONLY production implementation defects in non-test .go files, prioritizing: (i) wrong/missing spec behavior or error codes, (ii) boundary, crash+reopen, or durability bugs, and (iii) concurrency, data-race, partition, backpressure/deadlock, or lifecycle bugs.\n")
 	} else {
-		sb.WriteString("2. For EACH requirement, verify whether it is accurately and completely implemented in the git diff.\n")
-		sb.WriteString("3. Flag any requirement that is missing, broken, or vulnerable to error-code, boundary, durability/reopen, or concurrency/race bugs.\n")
+		sb.WriteString("2. For EACH requirement, verify whether it is accurately and completely implemented in the non-test .go production git diff.\n")
+		sb.WriteString("3. Flag ONLY production implementation defects in non-test .go files that are missing, broken, or vulnerable to error-code, boundary, durability/reopen, or concurrency/race bugs.\n")
 	}
 	sb.WriteString("\nReply with ONLY a single compact JSON object matching this exact schema (no prose outside the JSON):\n")
-	sb.WriteString(`{"verdict": "PASS" | "GAPS", "gaps": ["concrete missing/broken requirement or untested spec clause naming the exact PROMPT.md requirement"]}`)
+	sb.WriteString(`{"verdict": "PASS" | "GAPS", "gaps": ["concrete production implementation defect naming the exact PROMPT.md requirement and affected non-test .go file"]}`)
 	sb.WriteString("\n\nRules:\n")
-	sb.WriteString("- Return \"verdict\": \"PASS\" and \"gaps\": [] ONLY if every concrete requirement in PROMPT.md is both implemented correctly in the diff and explicitly covered by tests.\n")
-	sb.WriteString("- Otherwise return \"verdict\": \"GAPS\" with at most 5 specific, high-signal, actionable gaps (skip style nits or non-requirements).\n")
+	sb.WriteString("- Report ONLY production implementation defects (bugs, races, missing spec behavior in non-test .go files). NEVER report missing tests, test coverage gaps, or *_test.go suggestions — the repair pass is strictly forbidden from editing or creating *_test.go files.\n")
+	sb.WriteString("- Return \"verdict\": \"PASS\" and \"gaps\": [] if every concrete requirement in PROMPT.md is implemented correctly in the production diff.\n")
+	sb.WriteString("- Otherwise return \"verdict\": \"GAPS\" with at most 5 specific, high-signal, actionable production code defects (skip style nits, test-only suggestions, or non-requirements).\n")
 	fmt.Fprintf(&sb, "\nPROMPT.md specification:\n%s\n", rootPrompt)
 	if trimmedDiff := strings.TrimSpace(diff); trimmedDiff != "" {
 		fmt.Fprintf(&sb, "\nCurrent git diff:\n```diff\n%s\n```\n", truncateHeadTailError(trimmedDiff, maxAuditDiffBytes))
