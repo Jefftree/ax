@@ -366,8 +366,11 @@ func (b *SubprocessBackend) RunWorker(ctx context.Context, task WorkerTask) (Wor
 	if fallbacks := cleanNonEmptyStrings(task.FallbackModels, false); len(fallbacks) > 0 {
 		cmd.Env = append(cmd.Env, "AX_SWARM_FALLBACK_MODELS="+strings.Join(fallbacks, ","))
 	}
-	if task.Role == "test-writer" && task.WorkerID != "w-equiv" {
-		cmd.Env = append(cmd.Env, "AX_SWARM_SYSTEM_PROMPT="+fastagent.TestWriterSystemPrompt)
+	if task.Role == "test-writer" {
+		cmd.Env = append(cmd.Env, "AX_SWARM_ALLOW_ORACLE_WRITE=1")
+		if task.WorkerID != "w-equiv" {
+			cmd.Env = append(cmd.Env, "AX_SWARM_SYSTEM_PROMPT="+fastagent.TestWriterSystemPrompt)
+		}
 	}
 	if task.Temperature != nil {
 		cmd.Env = append(cmd.Env, "AX_SWARM_TEMP="+strconv.FormatFloat(*task.Temperature, 'f', -1, 64))

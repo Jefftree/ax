@@ -92,6 +92,7 @@ type Config struct {
 	BoardToken        string
 	WorkerID          string
 	DisableLiveOracle bool
+	AllowOracleWrite  bool
 	BoardTimeout      time.Duration
 	BoardHTTPClient   *http.Client
 	Log               io.Writer
@@ -148,6 +149,7 @@ func New(cfg Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
+	tb.allowOracleWrite = cfg.AllowOracleWrite || cfg.SystemPrompt == TestWriterSystemPrompt
 	tb.board = bc
 	return &Agent{
 		cfg:   cfg,

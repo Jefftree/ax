@@ -34,15 +34,14 @@ import (
 )
 
 const (
-	DefaultAuditorMaxTurns            = 4
-	DefaultAuditIntegratorMaxTurns    = 22
-	maxAuditDiffBytes                 = 40 * 1024
-	maxAuditTestBytes                 = 24 * 1024
-	maxAuditPerDualTestBytes          = 16 * 1024
-	maxAuditGaps                      = 5
-	minAuditDirectEscalationGaps      = 3
-	minAuditDirectEscalationRemaining = 90 * time.Second
-	minAuditRollbackEscalationRem     = 45 * time.Second
+	DefaultAuditorMaxTurns         = 4
+	DefaultAuditIntegratorMaxTurns = 22
+	maxAuditDiffBytes              = 40 * 1024
+	maxAuditTestBytes              = 24 * 1024
+	maxAuditPerDualTestBytes       = 16 * 1024
+	maxAuditGaps                   = 5
+	minAuditEscalationHeadroom     = 90 * time.Second
+	minAuditRollbackEscalationRem  = 45 * time.Second
 )
 
 var (
@@ -96,11 +95,11 @@ func (o *Orchestrator) useSpecAuditor() bool {
 
 // runSpecAudit runs a fast adversarial spec audit (w-review) after
 // swarm_contract_test.go passes at the post-wave barrier. If concrete gaps are
-// found, it runs a targeted repair pass (integrator-audit or direct
-// synth-escalate when >=3 gaps are found with escalation headroom, plus
-// audit-rollback escalation to synth-escalate if integrator-audit fails, times
-// out, or rolls back) while swarm_contract_*_test.go is still present, gating
-// adoption on CheckExportedAPI + adaptive -race -count=3 stress verification.
+// found, it always runs fast surgical LOW integrator-audit first (audit-first
+// discipline), escalating to synth-escalate only if integrator-audit fails,
+// rolls back, or returns an empty patch AND escalation has not already fired in
+// this swarm, gating adoption on immutable canonical oracles + CheckExportedAPI
+// + adaptive -race -count=3 stress verification.
 func (o *Orchestrator) runSpecAudit(
 	ctx context.Context,
 	pb phaseBudget,
@@ -109,6 +108,7 @@ func (o *Orchestrator) runSpecAudit(
 	budget *BudgetTracker,
 	boardURL, liveBoardURL, token string,
 	merged *atomic.Int64,
+	alreadyEscalated bool,
 ) specAuditOutcome {
 	var outcome specAuditOutcome
 	if !o.useSpecAuditor() {
@@ -212,34 +212,11 @@ func (o *Orchestrator) runSpecAudit(
 
 	rem, hasRem := remainingWallBudget(ctx, pb, time.Now())
 	escAgent, escModel := o.escalationTarget(o.modelForIntegrator(o.primaryModel()))
-	directEscalate := len(audit.Gaps) >= minAuditDirectEscalationGaps &&
-		strings.TrimSpace(o.cfg.EscalationModel) != "" &&
-		(!hasRem || rem >= minAuditDirectEscalationRemaining)
-
-	if directEscalate {
-		postBoardFinding(ctx, b, fmt.Sprintf("spec auditor (w-review) found %d gap(s) (>=%d) with escalation headroom; escalating directly to synth-escalate (agent=%s model=%s)", len(audit.Gaps), minAuditDirectEscalationGaps, escAgent, escModel))
-		culpritFiles := localizeAuditCulpritFiles(o.cfg.RepoDir, "", audit.Gaps)
-		escPrompt := buildAuditEscalationPrompt(o.cfg.Prompt, audit.Gaps, "", "", culpritFiles, FormatLocalizedFiles(o.cfg.RepoDir, culpritFiles, defaultLocalizedInlineBytes), contractFilenames)
-		outcome.escalated = true
-		escRes := o.runSpecAuditRepairPass(ctx, b, g, budget, boardURL, liveBoardURL, token, merged, len(audit.Gaps), auditRepairSpec{
-			workerID:       "synth-escalate",
-			agent:          escAgent,
-			model:          escModel,
-			thinkingLevel:  strings.TrimSpace(o.cfg.ThinkingLevel),
-			maxTurns:       o.maxTurnsForEscalation(),
-			prompt:         escPrompt,
-			preAuditSHA:    preAuditSHA,
-			basePatch:      basePatch,
-			contractTests:  contractTests,
-			preAuditCounts: preAuditTestCounts,
-		})
-		outcome.escalationImproved = escRes.adopted
-		return outcome
-	}
+	canEscalateAudit := !alreadyEscalated && o.hasEscalation()
 
 	auditThinkingLevel = o.workerThinkingLevel()
 	var auditTimeout time.Duration
-	if o.hasEscalation() && pb.enabled && hasRem && rem > minAuditDirectEscalationRemaining {
+	if canEscalateAudit && pb.enabled && hasRem && rem > minAuditEscalationHeadroom {
 		auditTimeout = max(min(rem/2, 90*time.Second), minAuditRollbackEscalationRem)
 	}
 	integAgent := o.agentForRole("integrator")
@@ -259,7 +236,10 @@ func (o *Orchestrator) runSpecAudit(
 		contractTests:  contractTests,
 		preAuditCounts: preAuditTestCounts,
 	})
-	if repairRes.adopted || !o.hasEscalation() || ctx.Err() != nil {
+	if repairRes.adopted || !canEscalateAudit || ctx.Err() != nil {
+		if !repairRes.adopted && alreadyEscalated && o.hasEscalation() && ctx.Err() == nil {
+			postBoardFinding(ctx, b, "audit synth-escalate skipped: escalation already fired earlier in this swarm")
+		}
 		return outcome
 	}
 
@@ -373,6 +353,14 @@ func (o *Orchestrator) runSpecAuditRepairPass(
 			return auditRepairOutcome{failReason: reason}
 		}
 	}
+	var strippedOracles []string
+	patch, strippedOracles = gate.StripContractTestDiffs(patch)
+	if len(strippedOracles) > 0 {
+		postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("[oracle-guard] stripped tampered test edit(s) from %s: %s", spec.workerID, strings.Join(strippedOracles, ", ")))
+	}
+	if strings.TrimSpace(patch) == "" {
+		return auditRepairOutcome{failReason: "empty patch"}
+	}
 
 	gres := g.Submit(ctx, gate.Submission{
 		Worker:     spec.workerID,
@@ -386,6 +374,12 @@ func (o *Orchestrator) runSpecAuditRepairPass(
 		return auditRepairOutcome{failReason: gres.Error, failOutput: gres.Output}
 	}
 	if hasContractTest {
+		if err := materializeCanonicalContractTests(o.cfg.RepoDir, spec.contractTests); err != nil {
+			_ = g.ResetBase(context.WithoutCancel(ctx), spec.preAuditSHA)
+			reason := fmt.Sprintf("failed to restore canonical contract tests: %v", err)
+			postBoardFinding(context.WithoutCancel(ctx), b, spec.workerID+" rolled back: "+reason)
+			return auditRepairOutcome{failReason: reason}
+		}
 		if badFile, ok := invalidContractTestFile(o.cfg.RepoDir, contractFilenames); ok {
 			_ = g.ResetBase(context.WithoutCancel(ctx), spec.preAuditSHA)
 			reason := "removed all tests from " + badFile
@@ -600,10 +594,12 @@ func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection str
 	sb.WriteString("- Use surgical `patch_file` edits on only the affected functions/lines — NEVER rewrite whole `.go` files with `write_files`.\n")
 	if len(contractFiles) > 0 {
 		filesLabel := strings.Join(contractFiles, ", ")
-		fmt.Fprintf(&sb, "- Fix ONLY the listed gaps with minimal `patch_file` edits, add concise tests to the existing contract test file (%s) without creating extra test files (keep `spec*` / `chaos*` helper prefixes distinct if both files exist), run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n", filesLabel)
-		fmt.Fprintf(&sb, "- Do NOT create any new `*_test.go` files, do NOT delete %s or weaken existing passing tests, and preserve all starter exported signatures without introducing data races.\n", filesLabel)
+		sb.WriteString("- Fix ONLY the listed gaps in the implementation files with minimal `patch_file` edits without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, filesLabel)
+		sb.WriteString("- Do NOT create any new `*_test.go` files, and preserve all starter exported signatures without introducing data races.\n")
 	} else {
-		sb.WriteString("- Fix ONLY the listed gaps with minimal `patch_file` edits, add concise tests without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		sb.WriteString("- Fix ONLY the listed gaps in the implementation files with minimal `patch_file` edits without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 		sb.WriteString("- Preserve all starter exported signatures without introducing data races.\n")
 	}
 	if starterSection != "" {
@@ -642,16 +638,12 @@ func buildAuditEscalationPrompt(
 	}
 	sb.WriteString("\nEscalation instructions:\n")
 	if len(contractFiles) > 0 {
-		filesLabel := strings.Join(contractFiles, ", ")
-		fmt.Fprintf(&sb, "- Add targeted concurrent `-race` stress tests covering each gap above INSIDE the existing contract test file (%s) without creating any extra `*_test.go` files (keep `spec*` / `chaos*` helper prefixes distinct if both files exist so symbols never collide).\n", filesLabel)
+		fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, strings.Join(contractFiles, ", "))
 	} else {
-		sb.WriteString("- Add temporary concurrent `-race` stress tests exercising each newly-fixed gap concurrently before calling done.\n")
+		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 	}
-	sb.WriteString("- Fix the root cause of every gap in the implementation files without introducing data races (never mix atomic and non-atomic access on shared fields or read mutable shared state outside the protecting lock).\n")
+	sb.WriteString("- Do NOT create any extra `*_test.go` files; fix the root cause of every gap in the implementation files without introducing data races (never mix atomic and non-atomic access on shared fields or read mutable shared state outside the protecting lock).\n")
 	sb.WriteString("- Preserve ALL starter exported function, method, struct field, interface, type, const, and var signatures (strict monotonic adoption: API drift, build errors, or any race rolls back cleanly).\n")
-	if len(contractFiles) > 0 {
-		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken existing passing tests.\n", strings.Join(contractFiles, ", "))
-	}
 	sb.WriteString("- Run `go test -race -count=3 -timeout 45s ./...` at the repo root until all tests pass cleanly with zero data races, then call done immediately.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)

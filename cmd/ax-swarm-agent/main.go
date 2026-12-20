@@ -81,6 +81,7 @@ func main() {
 	boardToken := flag.String("board-token", os.Getenv("AX_SWARM_BOARD_TOKEN"), "bearer token for the live swarm board (env: AX_SWARM_BOARD_TOKEN)")
 	workerID := flag.String("worker-id", defaultEnv("AX_SWARM_WORKER_ID", os.Getenv("AX_SWARM_WORKER")), "worker identifier for live swarm board attribution (env: AX_SWARM_WORKER_ID)")
 	disableLiveOracle := flag.Bool("disable-live-oracle", envBool("AX_SWARM_DISABLE_LIVE_ORACLE"), "disable hot-injection of read-only live oracle test files from the board (env: AX_SWARM_DISABLE_LIVE_ORACLE)")
+	allowOracleWrite := flag.Bool("allow-oracle-write", envBool("AX_SWARM_ALLOW_ORACLE_WRITE"), "allow writing swarm_contract*_test.go oracle test files (only for test-writer workers; env: AX_SWARM_ALLOW_ORACLE_WRITE)")
 	flag.Parse()
 
 	promptText, err := loadPrompt(*prompt, *promptFile)
@@ -126,6 +127,7 @@ func main() {
 		BoardToken:        strings.TrimSpace(*boardToken),
 		WorkerID:          strings.TrimSpace(*workerID),
 		DisableLiveOracle: *disableLiveOracle,
+		AllowOracleWrite:  *allowOracleWrite,
 		Log:               os.Stderr,
 	})
 	if err != nil {

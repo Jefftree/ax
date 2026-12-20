@@ -192,9 +192,10 @@ type seenFileEntry struct {
 }
 
 type toolbox struct {
-	root       string
-	cmdTimeout time.Duration
-	board      *boardClient
+	root             string
+	cmdTimeout       time.Duration
+	allowOracleWrite bool
+	board            *boardClient
 
 	seenMu          sync.Mutex
 	seenFiles       map[string]seenFileEntry
@@ -245,11 +246,27 @@ func (t *toolbox) markReadOnlyFile(canonRel string) {
 	t.seenMu.Unlock()
 }
 
-func (t *toolbox) isReadOnlyFile(canonRel string) bool {
+// isOracleTestPath reports whether relPath targets a swarm contract oracle
+// test file (basename starting with "swarm_contract" and ending with "_test.go",
+// e.g. swarm_contract_test.go, swarm_contract_spec_test.go,
+// swarm_contract_chaos_test.go, swarm_contract_equiv_test.go).
+func isOracleTestPath(relPath string) bool {
+	base := filepath.Base(filepath.ToSlash(strings.TrimSpace(relPath)))
+	return strings.HasPrefix(base, "swarm_contract") && strings.HasSuffix(base, "_test.go")
+}
+
+func (t *toolbox) isExplicitlyReadOnly(canonRel string) bool {
 	t.seenMu.Lock()
 	_, ok := t.readOnlyFiles[canonRel]
 	t.seenMu.Unlock()
 	return ok
+}
+
+func (t *toolbox) isReadOnlyFile(canonRel string) bool {
+	if !t.allowOracleWrite && isOracleTestPath(canonRel) {
+		return true
+	}
+	return t.isExplicitlyReadOnly(canonRel)
 }
 
 func (t *toolbox) isReadOnlyTarget(full string) (string, bool) {
@@ -279,7 +296,7 @@ func (t *toolbox) installReadOnlyOracle(filename, content string) (bool, error) 
 	newHash := sha256Hex(data)
 
 	// Idempotent: if already installed with identical bytes and protected, skip rewrite and banner.
-	if existing, rerr := os.ReadFile(full); rerr == nil && sha256Hex(existing) == newHash && t.isReadOnlyFile(canonRel) {
+	if existing, rerr := os.ReadFile(full); rerr == nil && sha256Hex(existing) == newHash && t.isExplicitlyReadOnly(canonRel) {
 		return false, nil
 	}
 
@@ -602,7 +619,7 @@ func (t *toolbox) writeFiles(raw json.RawMessage) toolOutcome {
 			continue
 		}
 		if roPath, isRO := t.isReadOnlyTarget(full); isRO {
-			results[f.Path] = map[string]any{"error": fmt.Sprintf("cannot modify read-only live oracle file %q: fix your implementation instead", roPath)}
+			results[f.Path] = map[string]any{"error": fmt.Sprintf("refused to modify read-only oracle test file %s; fix the implementation instead", roPath)}
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -643,7 +660,7 @@ func (t *toolbox) patchFile(raw json.RawMessage) toolOutcome {
 		return toolOutcome{name: "patch_file", response: map[string]any{"error": err.Error()}}
 	}
 	if roPath, isRO := t.isReadOnlyTarget(full); isRO {
-		return toolOutcome{name: "patch_file", response: map[string]any{"error": fmt.Sprintf("cannot modify read-only live oracle file %q: fix your implementation instead", roPath)}}
+		return toolOutcome{name: "patch_file", response: map[string]any{"error": fmt.Sprintf("refused to modify read-only oracle test file %s; fix the implementation instead", roPath)}}
 	}
 	data, err := os.ReadFile(full)
 	if err != nil {
