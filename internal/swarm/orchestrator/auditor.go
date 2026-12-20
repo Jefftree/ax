@@ -36,7 +36,7 @@ import (
 const (
 	DefaultAuditorMaxTurns         = 4
 	DefaultAuditIntegratorMaxTurns = 22
-	maxAuditDiffBytes              = 40 * 1024
+	maxAuditDiffBytes              = 128 * 1024
 	maxAuditTestBytes              = 24 * 1024
 	maxAuditPerDualTestBytes       = 16 * 1024
 	maxAuditGaps                   = 5
@@ -151,12 +151,7 @@ func (o *Orchestrator) runSpecAudit(
 	auditPrompt := buildSpecAuditPrompt(o.cfg.Prompt, diff, contractTests)
 	auditAgent := o.agentForRole("auditor")
 	auditModel := o.modelForAuditor()
-	auditThinkingLevel := o.workerThinkingLevel()
-	if strings.TrimSpace(o.cfg.ModelAuditor) != "" && auditThinkingLevel == "" {
-		if fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
-			auditThinkingLevel = "LOW"
-		}
-	}
+	auditThinkingLevel := o.auditorThinkingLevel(auditModel)
 	wres, werr := o.cfg.Backend.RunWorker(auditCtx, WorkerTask{
 		WorkerID:       "w-review",
 		Role:           "auditor",
@@ -521,7 +516,42 @@ func hasRaceOutput(out string) bool {
 	return strings.Contains(out, "WARNING: DATA RACE") || strings.Contains(out, "DATA RACE")
 }
 
+func isFlashAuditorModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return m == "" || strings.Contains(m, "flash")
+}
+
+func (o *Orchestrator) auditorThinkingLevel(auditModel string) string {
+	// Explicit heavyweight non-Flash ModelAuditor (e.g. gemini-4-carbon,
+	// gemini-pro-latest): keep LOW thinking so frontier auditors complete well
+	// within auditorTimeout.
+	if strings.TrimSpace(o.cfg.ModelAuditor) != "" && !isFlashAuditorModel(auditModel) {
+		if tl := o.workerThinkingLevel(); tl != "" {
+			return tl
+		}
+		if fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
+			return "LOW"
+		}
+		return ""
+	}
+	// Default / Flash auditor: use MEDIUM (or HIGH if explicitly requested)
+	// so w-review traces cross-function bugs instead of burning slots on style
+	// nits at LOW (~8-15s, ~$0.01 on Flash).
+	tl := strings.ToUpper(strings.TrimSpace(o.cfg.ThinkingLevel))
+	if tl == "HIGH" || tl == "MEDIUM" {
+		return tl
+	}
+	if auditModel == "" || fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
+		return "MEDIUM"
+	}
+	return o.workerThinkingLevel()
+}
+
 func countGoTestFuncs(filename, src string) int {
+	return countGoTestFuncsWithPrefix(filename, src, "Test")
+}
+
+func countGoTestFuncsWithPrefix(filename, src, prefix string) int {
 	if strings.TrimSpace(src) == "" {
 		return 0
 	}
@@ -533,7 +563,7 @@ func countGoTestFuncs(filename, src string) int {
 	count := 0
 	for _, d := range f.Decls {
 		fn, ok := d.(*ast.FuncDecl)
-		if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") && fn.Body != nil && len(fn.Body.List) > 0 {
+		if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, prefix) && fn.Body != nil && len(fn.Body.List) > 0 {
 			count++
 		}
 	}
@@ -595,11 +625,11 @@ func buildAuditRepairPrompt(rootPrompt string, gaps []string, starterSection str
 	sb.WriteString("- Use surgical `patch_file` edits on only the affected functions/lines — NEVER rewrite whole `.go` files with `write_files`.\n")
 	if len(contractFiles) > 0 {
 		filesLabel := strings.Join(contractFiles, ", ")
-		sb.WriteString("- Fix ONLY the listed gaps in the implementation files with minimal `patch_file` edits without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		sb.WriteString("- Fix ONLY the listed gaps in the implementation files with minimal `patch_file` edits without creating extra test files, run `go test -race -count=1 -timeout 20s ./...` once, and call done.\n")
 		fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, filesLabel)
 		sb.WriteString("- Do NOT create any new `*_test.go` files, and preserve all starter exported signatures without introducing data races.\n")
 	} else {
-		sb.WriteString("- Fix ONLY the listed gaps in the implementation files with minimal `patch_file` edits without creating extra test files, run `go test -race -count=1 -timeout 45s ./...` once, and call done.\n")
+		sb.WriteString("- Fix ONLY the listed gaps in the implementation files with minimal `patch_file` edits without creating extra test files, run `go test -race -count=1 -timeout 20s ./...` once, and call done.\n")
 		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 		sb.WriteString("- Preserve all starter exported signatures without introducing data races.\n")
 	}
@@ -645,7 +675,7 @@ func buildAuditEscalationPrompt(
 	}
 	sb.WriteString("- Do NOT create any extra `*_test.go` files; fix the root cause of every gap in the implementation files without introducing data races (never mix atomic and non-atomic access on shared fields or read mutable shared state outside the protecting lock).\n")
 	sb.WriteString("- Preserve ALL starter exported function, method, struct field, interface, type, const, and var signatures (strict monotonic adoption: API drift, build errors, or any race rolls back cleanly).\n")
-	sb.WriteString("- Run `go test -race -count=3 -timeout 45s ./...` at the repo root until all tests pass cleanly with zero data races, then call done immediately.\n")
+	sb.WriteString("- Run `go test -race -count=3 -timeout 20s ./...` at the repo root until all tests pass cleanly with zero data races, then call done immediately.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}

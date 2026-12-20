@@ -463,7 +463,8 @@ func TestEnsureGoTestTimeout(t *testing.T) {
 		{"go test ./...", "go test -timeout 15s ./..."},
 		{"go test -race ./...", "go test -timeout 15s -race ./..."},
 		{"GOTOOLCHAIN=local go test -v ./...", "GOTOOLCHAIN=local go test -timeout 15s -v ./..."},
-		{"go test -timeout 30s ./...", "go test -timeout 30s ./..."},
+		{"go test -timeout 30s ./...", "go test -timeout 20s ./..."},
+		{"go test -timeout 10s ./...", "go test -timeout 10s ./..."},
 		{"echo ok && go test ./...", "echo ok && go test -timeout 15s ./..."},
 		{"go build ./...", "go build ./..."},
 	}

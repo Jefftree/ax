@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -819,7 +820,7 @@ func (o *Orchestrator) runTournament(
 				Model:          o.cfg.ModelWorker,
 				Temperature:    o.cfg.Temperature,
 				ThinkingBudget: o.cfg.ThinkingBudget,
-				ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
+				ThinkingLevel:  o.thinkingLevelForTestWriter(j),
 				MaxTurns:       j.MaxTurns,
 			})
 			budget.AddWorkerResult(j.WorkerID, o.costModelHint(o.cfg.ModelWorker, twAgent), wres)
@@ -1350,15 +1351,20 @@ func (o *Orchestrator) runTournament(
 		}
 	} else {
 		// Case B: Run Round 2 Cross-Pollination Repair/Synthesis (synth-r2).
-		// When failure-aware escalation is configured, bound synth-r2 to
-		// min(55% of remaining wall budget, 130s) (min 60s) so it never
-		// consumes all of Phase 2 and starves synth-escalate.
+		// Always cap synth-r2 wall budget when phase budgeting is active:
+		// min(55% remaining, 130s) with escalation or min(55% remaining, 150s)
+		// without escalation, so a stuck synth-r2 cannot starve synth-r3,
+		// synth-escalate, or w-review.
 		r2Adopted := false
 		if ctx.Err() == nil {
 			if exceeded, reason := budget.Exceeded(); !exceeded {
 				var synthR2Timeout time.Duration
-				if o.hasEscalation() && pb.enabled {
-					synthR2Timeout = pb.tournamentSynthR2EscalationTimeout(time.Now())
+				if pb.enabled {
+					if o.hasEscalation() {
+						synthR2Timeout = pb.tournamentSynthR2EscalationTimeout(time.Now())
+					} else {
+						synthR2Timeout = pb.tournamentSynthR2Timeout(time.Now())
+					}
 				}
 				best, r2Adopted = o.runTournamentSynthRound(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
@@ -1418,9 +1424,11 @@ func (o *Orchestrator) runTournament(
 			}
 		}
 
+		nearPassForAudit := best.matrix.totalCount > 0 &&
+			float64(best.matrix.passCount)/float64(best.matrix.totalCount) >= 0.85
 		readyForAudit := best.matrix.compiles &&
 			len(best.matrix.apiViolations) == 0 &&
-			(isTournamentAllPass(best.matrix) || (!contractInstalled && best.matrix.totalCount == 0 && best.matrix.testCmdOK))
+			(isTournamentAllPass(best.matrix) || nearPassForAudit || (!contractInstalled && best.matrix.totalCount == 0 && best.matrix.testCmdOK))
 		if readyForAudit && o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
 			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged, res.Escalated))
 		}
@@ -1761,13 +1769,19 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 			for _, cf := range contractTests {
 				compiledFiles[cf.Filename] = true
 			}
-			// If the combined dual-oracle run timed out (e.g. a single deadlocked
-			// TestChaos_* test), run a fast 12s TestSpec fallback so passing
-			// TestSpec_* results are preserved for ranking and cross-pollination.
-			if timedOut && len(contractTests) == 2 && ctx.Err() == nil && hasContractFile(contractTests, contractSpecTestFilename) {
+			// If the combined dual-oracle run terminated early on EITHER timeout
+			// OR panic (e.g. a TestChaos_* panic/deadlock aborting the binary
+			// before TestSpec_* tests execute), run a fast 12s isolated TestSpec
+			// fallback so passing TestSpec_* results are preserved for ranking
+			// and cross-pollination.
+			expectedSpecTests, expectedSpecPrefixTests := expectedContractSpecTestCounts(contractTests)
+			earlyTerminated := timedOut || (!mat.testCmdOK &&
+				(mat.totalCount < expectedSpecTests ||
+					(expectedSpecPrefixTests > 0 && countObservedTestsWithPrefix(mat, "TestSpec") < expectedSpecPrefixTests)))
+			if earlyTerminated && len(contractTests) == 2 && ctx.Err() == nil && hasContractFile(contractTests, contractSpecTestFilename) {
 				specOut, specErr := o.runEvalCmd(ctx, wt, env, tournamentSpecFallbackCmdTimeout, tournamentSpecFallbackTestCmd[0], tournamentSpecFallbackTestCmd[1:]...)
 				specMat := parseGoTestMatrix(specOut, true, specErr)
-				mat = mergeTimedOutSpecFallback(mat, specMat)
+				mat = mergeEarlyExitSpecFallback(mat, specMat, timedOut)
 			}
 		} else if len(contractTests) == 1 {
 			failedCompile[contractTests[0].Filename] = mat.output
@@ -1838,7 +1852,9 @@ func (o *Orchestrator) runTournamentSynthRound(
 	synthAgent := o.agentForRole("integrator")
 	synthModel := o.modelForIntegrator(o.primaryModel())
 	synthTL := o.thinkingLevelForRole("integrator")
-	if round == 2 && ((workerTimeout > 0 && workerTimeout <= 130*time.Second) || (len(best.matrix.failedTests) <= 2 && best.matrix.compiles && !isHungZeroTestRun(best.matrix))) {
+	if round == 2 && !hasDeadlockOrTimeout(best.matrix) &&
+		((o.hasEscalation() && workerTimeout > 0 && workerTimeout <= 130*time.Second) ||
+			(len(best.matrix.failedTests) <= 2 && best.matrix.compiles && !isHungZeroTestRun(best.matrix))) {
 		if wtl := o.workerThinkingLevel(); wtl != "" {
 			synthTL = wtl
 		}
@@ -2230,6 +2246,47 @@ func isGoTestTimedOut(out string, err error) bool {
 	return false
 }
 
+func hasDeadlockOrTimeout(m testMatrix) bool {
+	if isGoTestTimedOut(m.output, nil) {
+		return true
+	}
+	if strings.Contains(m.output, "DISTILLED DEADLOCK SUMMARY") ||
+		strings.Contains(m.output, "all goroutines are asleep - deadlock") {
+		return true
+	}
+	return slices.Contains(m.failedTests, "timeout:dual_oracle")
+}
+
+func expectedContractSpecTestCounts(files []contractTestFile) (total, specPrefixed int) {
+	for _, cf := range files {
+		if cf.Filename != contractSpecTestFilename {
+			continue
+		}
+		total = cf.TotalTests
+		if total <= 0 {
+			total = countGoTestFuncs(cf.Filename, cf.Content)
+		}
+		specPrefixed = countGoTestFuncsWithPrefix(cf.Filename, cf.Content, "TestSpec")
+		return total, specPrefixed
+	}
+	return 0, 0
+}
+
+func countObservedTestsWithPrefix(m testMatrix, prefix string) int {
+	seen := make(map[string]bool)
+	for name := range m.passedTests {
+		if strings.HasPrefix(name, prefix) {
+			seen[name] = true
+		}
+	}
+	for _, name := range m.failedTests {
+		if strings.HasPrefix(name, prefix) {
+			seen[name] = true
+		}
+	}
+	return len(seen)
+}
+
 func hasContractFile(files []contractTestFile, filename string) bool {
 	for _, cf := range files {
 		if cf.Filename == filename {
@@ -2239,7 +2296,7 @@ func hasContractFile(files []contractTestFile, filename string) bool {
 	return false
 }
 
-func mergeTimedOutSpecFallback(orig, specMat testMatrix) testMatrix {
+func mergeEarlyExitSpecFallback(orig, specMat testMatrix, timedOut bool) testMatrix {
 	if !specMat.testCompiles || specMat.totalCount == 0 {
 		return orig
 	}
@@ -2247,7 +2304,7 @@ func mergeTimedOutSpecFallback(orig, specMat testMatrix) testMatrix {
 		compiles:      orig.compiles,
 		compileErrors: orig.compileErrors,
 		testCompiles:  orig.testCompiles,
-		testCmdOK:     false, // Combined dual-oracle run timed out; never claim all-pass.
+		testCmdOK:     false, // Combined dual-oracle run terminated early; never claim all-pass.
 		hasDataRace:   orig.hasDataRace || specMat.hasDataRace,
 		apiViolations: orig.apiViolations,
 		vetOK:         orig.vetOK,
@@ -2281,14 +2338,22 @@ func mergeTimedOutSpecFallback(orig, specMat testMatrix) testMatrix {
 		}
 	}
 	if len(out.failedTests) == 0 {
-		out.failedTests = append(out.failedTests, "timeout:dual_oracle")
+		if timedOut {
+			out.failedTests = append(out.failedTests, "timeout:dual_oracle")
+		} else {
+			out.failedTests = append(out.failedTests, "panic:dual_oracle")
+		}
 	}
 	out.passCount = len(out.passedTests)
 	out.totalCount = out.passCount + len(out.failedTests)
 
 	origOut := strings.TrimSpace(orig.output)
 	if specMat.testCmdOK {
-		summary := fmt.Sprintf("[spec fallback: passed %d/%d TestSpec tests after dual-oracle timeout]", specMat.passCount, specMat.totalCount)
+		reason := "early exit/panic"
+		if timedOut {
+			reason = "timeout"
+		}
+		summary := fmt.Sprintf("[spec fallback: passed %d/%d TestSpec tests after dual-oracle %s]", specMat.passCount, specMat.totalCount, reason)
 		if origOut != "" {
 			out.output = origOut + "\n" + summary
 		} else {
@@ -2464,7 +2529,7 @@ func buildTournamentSynthPrompt(
 
 	sb.WriteString("\nInstructions:\n")
 	sb.WriteString("- Use surgical `patch_file` edits on the culprit functions/lines instead of rewriting whole `.go` files with `write_files`.\n")
-	sb.WriteString("- Run `go test` (e.g. targeted `-run <FailingTest>` or `go test -race -v -timeout 45s ./...`) after each focused fix instead of chaining blind multi-turn edits.\n")
+	sb.WriteString("- Run `go test` (e.g. targeted `-run <FailingTest>` or `go test -race -v -timeout 20s ./...`) after each focused fix instead of chaining blind multi-turn edits.\n")
 	sb.WriteString("- Fix all failing tests, compile errors, and race conditions directly in the implementation files.\n")
 	if len(installedFiles) > 0 {
 		filesLabel := strings.Join(installedFiles, ", ")
@@ -2472,7 +2537,7 @@ func buildTournamentSynthPrompt(
 	} else {
 		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 	}
-	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
+	sb.WriteString("- Run `go test -race -v -timeout 20s ./...` at the repo root until all tests pass, then call done.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}
@@ -2545,7 +2610,7 @@ func buildTournamentEscalationPrompt(
 	} else {
 		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 	}
-	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until 100% of tests pass with zero races, then call done immediately.\n")
+	sb.WriteString("- Run `go test -race -v -timeout 20s ./...` at the repo root until 100% of tests pass with zero races, then call done immediately.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
 	}

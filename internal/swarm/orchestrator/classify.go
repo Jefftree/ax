@@ -238,10 +238,10 @@ func ClassifyRepoWithOptions(repoDir, prompt string, opts ClassifyOptions) RepoP
 			plan.WithTestWriter = true
 			plan.DualOracle = false
 			plan.LiveOracleStream = false
-			plan.WithSpecAuditor = false
+			plan.WithSpecAuditor = true
 			plan.ThinkingLevel = "LOW"
 			plan.Reason = fmt.Sprintf(
-				"compact multi-package repo (%d decoupled pkgs, %dB <= %dB); routing to lightweight 2-worker 1-round tournament (use --multipkg-collab=true to force package-scoped collab)",
+				"compact multi-package repo (%d decoupled pkgs, %dB <= %dB); routing to lightweight 2-worker 1-round tournament with spec auditor (use --multipkg-collab=true to force package-scoped collab)",
 				plan.DecoupledPackages, plan.StarterBytes, minMultiPkgCollabBytes,
 			)
 		}
@@ -269,10 +269,10 @@ func ClassifyRepoWithOptions(repoDir, prompt string, opts ClassifyOptions) RepoP
 			plan.WithTestWriter = true
 			plan.DualOracle = false
 			plan.LiveOracleStream = false
-			plan.WithSpecAuditor = false
+			plan.WithSpecAuditor = true
 			plan.ThinkingLevel = "LOW"
 			plan.Reason = fmt.Sprintf(
-				"small single-package repo (%d files, %dB <= %dB, %d pkg, no complex systems cues); routing to lightweight 2-worker 1-round tournament (thinking=LOW, no dual-oracle/auditor)",
+				"small single-package repo (%d files, %dB <= %dB, %d pkg, no complex systems cues); routing to lightweight 2-worker 1-round tournament (thinking=LOW, no dual-oracle, with auditor)",
 				plan.FileCount, plan.StarterBytes, smallRepoMaxBytes, plan.PackageCount,
 			)
 		}

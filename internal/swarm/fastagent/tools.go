@@ -40,7 +40,8 @@ const (
 	maxCmdOutBytes         = 12 * 1024
 	goTestCompactThreshold = 4 * 1024
 	readDedupWindowTurns   = 6
-	defaultCmdTime         = 30 * time.Second
+	defaultCmdTime         = 35 * time.Second
+	maxGoTestTimeout       = 20 * time.Second
 )
 
 func toolDeclarations(includeBoard bool) []Tool {
@@ -847,11 +848,35 @@ func (t *toolbox) swarmClaimFiles(ctx context.Context, raw json.RawMessage) tool
 	}
 }
 
-var goTestCmdRe = regexp.MustCompile(`(^|[;&|]\s*|&&\s*|\|\|\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*go\s+test)(\s|$)`)
+var (
+	goTestCmdRe         = regexp.MustCompile(`(^|[;&|]\s*|&&\s*|\|\|\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*go\s+test)(\s|$)`)
+	goTestTimeoutFlagRe = regexp.MustCompile(`(--?(?:test\.)?timeout)(=|\s+)(\S+)`)
+)
 
 func ensureGoTestTimeout(command string) string {
-	if strings.Contains(command, "-timeout") || strings.Contains(command, "-test.timeout") {
+	if !goTestCmdRe.MatchString(command) {
 		return command
+	}
+	if goTestTimeoutFlagRe.MatchString(command) {
+		// Clamp any explicit -timeout > maxGoTestTimeout (or <= 0, which
+		// disables Go's test timeout) strictly below defaultCmdTime so Go
+		// always fires its own timeout alarm and dumps goroutine stacks for
+		// DistillGoroutineDump before SIGKILL.
+		return goTestTimeoutFlagRe.ReplaceAllStringFunc(command, func(match string) string {
+			parts := goTestTimeoutFlagRe.FindStringSubmatch(match)
+			if len(parts) != 4 {
+				return match
+			}
+			flagName, sep, rawVal := parts[1], parts[2], parts[3]
+			dur, err := time.ParseDuration(rawVal)
+			if err != nil {
+				return match
+			}
+			if dur <= 0 || dur > maxGoTestTimeout {
+				return flagName + sep + maxGoTestTimeout.String()
+			}
+			return match
+		})
 	}
 	return goTestCmdRe.ReplaceAllString(command, "${1}${2} -timeout 15s${3}")
 }

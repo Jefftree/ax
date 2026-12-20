@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,4 +110,147 @@ func newStreamInternal(id uint32, maxWin int64) *Stream { return &Stream{ID: id,
 	if res.Tokens != 140 || res.Merged != 1 {
 		t.Fatalf("unexpected runJSON: %+v", res)
 	}
+	if calls[1].MaxTurns != 10 {
+		t.Fatalf("single-api-repair MaxTurns = %d, want 10", calls[1].MaxTurns)
+	}
+}
+
+func TestRunSingleModeSalvagesCleanPartialDiff(t *testing.T) {
+	setupRepo := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/kv\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		starter := "package kv\n\nfunc Get(k string) (string, bool) { return \"\", false }\n"
+		if err := os.WriteFile(filepath.Join(dir, "kv.go"), []byte(starter), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("salvages compiling API-clean partial patch on worker error and exits rc=0", func(t *testing.T) {
+		dir := setupRepo(t)
+		cleanPatch := `diff --git a/kv.go b/kv.go
+--- a/kv.go
++++ b/kv.go
+@@ -1,3 +1,3 @@
+ package kv
+ 
+-func Get(k string) (string, bool) { return "", false }
++func Get(k string) (string, bool) { return k, true }
+`
+		backend := fakeSingleBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+			return orchestrator.WorkerResult{
+				Patch:  cleanPatch,
+				Tokens: 200,
+				Error:  "max turns reached",
+			}, errors.New("max turns reached")
+		}}
+		res, err := runSingleMode(context.Background(), singleModeConfig{
+			AbsDir:   dir,
+			Prompt:   "Implement Get.",
+			Backend:  backend,
+			Agent:    "fast",
+			MaxTurns: 25,
+		})
+		if err != nil {
+			t.Fatalf("expected clean salvaged partial diff to clear error, got err=%v res=%+v", err, res)
+		}
+		if res.Merged != 1 || res.Error != "" {
+			t.Fatalf("unexpected runJSON after salvage: %+v", res)
+		}
+		data, rerr := os.ReadFile(filepath.Join(dir, "kv.go"))
+		if rerr != nil || !strings.Contains(string(data), "return k, true") {
+			t.Fatalf("expected salvaged patch applied to kv.go, got err=%v src=%q", rerr, string(data))
+		}
+	})
+
+	t.Run("rejects broken or API-drifted partial patch on worker error", func(t *testing.T) {
+		dir := setupRepo(t)
+		driftedPatch := `diff --git a/kv.go b/kv.go
+--- a/kv.go
++++ b/kv.go
+@@ -1,3 +1,3 @@
+ package kv
+ 
+-func Get(k string) (string, bool) { return "", false }
++func Get(k string, extra int) (string, bool) { return k, true }
+`
+		backend := fakeSingleBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+			return orchestrator.WorkerResult{
+				Patch:  driftedPatch,
+				Tokens: 150,
+				Error:  "max turns reached",
+			}, errors.New("max turns reached")
+		}}
+		res, err := runSingleMode(context.Background(), singleModeConfig{
+			AbsDir:   dir,
+			Prompt:   "Implement Get.",
+			Backend:  backend,
+			Agent:    "fast",
+			MaxTurns: 25,
+		})
+		if err == nil {
+			t.Fatalf("expected API-drifted partial patch to fail salvage, got res=%+v", res)
+		}
+		data, rerr := os.ReadFile(filepath.Join(dir, "kv.go"))
+		if rerr != nil || !strings.Contains(string(data), `return "", false`) {
+			t.Fatalf("failed salvage must not mutate kv.go, got err=%v src=%q", rerr, string(data))
+		}
+	})
+
+	t.Run("salvages compiling API-clean partial patch from single-api-repair on rerr != nil", func(t *testing.T) {
+		dir := setupRepo(t)
+		driftedPatch := `diff --git a/kv.go b/kv.go
+--- a/kv.go
++++ b/kv.go
+@@ -1,3 +1,3 @@
+ package kv
+ 
+-func Get(k string) (string, bool) { return "", false }
++func Get(k string, extra int) (string, bool) { return k, true }
+`
+		repairPatch := `diff --git a/kv.go b/kv.go
+--- a/kv.go
++++ b/kv.go
+@@ -1,3 +1,3 @@
+ package kv
+ 
+-func Get(k string, extra int) (string, bool) { return k, true }
++func Get(k string) (string, bool) { return k, true }
+`
+		var gotRepairTurns int
+		backend := fakeSingleBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+			switch task.WorkerID {
+			case "single-1":
+				return orchestrator.WorkerResult{Patch: driftedPatch, Tokens: 100}, nil
+			case "single-api-repair":
+				gotRepairTurns = task.MaxTurns
+				return orchestrator.WorkerResult{
+					Patch:  repairPatch,
+					Tokens: 80,
+					Error:  "max turns reached",
+				}, errors.New("max turns reached")
+			default:
+				return orchestrator.WorkerResult{}, nil
+			}
+		}}
+		res, err := runSingleMode(context.Background(), singleModeConfig{
+			AbsDir:   dir,
+			Prompt:   "Implement Get.",
+			Backend:  backend,
+			Agent:    "fast",
+			MaxTurns: 25,
+		})
+		if err != nil {
+			t.Fatalf("expected clean salvaged single-api-repair patch to succeed, got err=%v res=%+v", err, res)
+		}
+		if gotRepairTurns != 10 {
+			t.Fatalf("single-api-repair MaxTurns = %d, want 10", gotRepairTurns)
+		}
+		if res.Merged != 1 || res.Error != "" {
+			t.Fatalf("unexpected runJSON: %+v", res)
+		}
+	})
 }

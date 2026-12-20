@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -635,6 +636,11 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 			if errMsg == "" {
 				errMsg = werr.Error()
 			}
+			if strings.TrimSpace(wres.Patch) != "" && trySalvageSinglePatch(ctx, cfg.AbsDir, origAPI, cfg.Prompt, wres.Patch) {
+				merged = 1
+				errMsg = ""
+				werr = nil
+			}
 			break
 		}
 		if strings.TrimSpace(wres.Patch) == "" {
@@ -667,7 +673,7 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 			if curFiles := orchestrator.FormatStarterFiles(cfg.AbsDir); curFiles != "" {
 				repairPrompt += "\n\n" + curFiles
 			}
-			repairTurns := min(singleMaxTurns, 6)
+			repairTurns := min(singleMaxTurns, 10)
 			rres, rerr := cfg.Backend.RunWorker(ctx, orchestrator.WorkerTask{
 				WorkerID:       "single-api-repair",
 				Role:           "single",
@@ -684,11 +690,16 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 			})
 			addTokens(rres)
 			if rerr != nil {
-				errMsg = rres.Error
-				if errMsg == "" {
-					errMsg = rerr.Error()
+				if strings.TrimSpace(rres.Patch) != "" && trySalvageSinglePatch(ctx, cfg.AbsDir, origAPI, cfg.Prompt, rres.Patch) {
+					errMsg = ""
+					werr = nil
+				} else {
+					errMsg = rres.Error
+					if errMsg == "" {
+						errMsg = rerr.Error()
+					}
+					werr = rerr
 				}
-				werr = rerr
 			} else if strings.TrimSpace(rres.Patch) != "" {
 				if verr := gate.ValidatePatchForRepo(rres.Patch, cfg.AbsDir); verr != nil {
 					errMsg = verr.Error()
@@ -751,6 +762,86 @@ func applyPatch(ctx context.Context, dir, patch string) error {
 		return fmt.Errorf("git apply: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// trySalvageSinglePatch validates and tests a non-empty salvaged partial patch
+// in an isolated copy of dir: if it applies cleanly, compiles under
+// `go build ./...`, and introduces zero exported API violations, it applies the
+// patch to dir and returns true.
+func trySalvageSinglePatch(ctx context.Context, dir string, origAPI gate.OrigAPISnapshot, prompt, patch string) bool {
+	if strings.TrimSpace(patch) == "" {
+		return false
+	}
+	if err := gate.ValidatePatchForRepo(patch, dir); err != nil {
+		return false
+	}
+	salvageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	tmpDir, err := os.MkdirTemp("", "ax-single-salvage-*")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	if err := copySingleDir(dir, tmpDir); err != nil {
+		return false
+	}
+	if err := applyPatch(salvageCtx, tmpDir, patch); err != nil {
+		return false
+	}
+	if !checkSingleGoBuild(salvageCtx, tmpDir) {
+		return false
+	}
+	if violations := gate.CheckExportedAPIWithPrompt(origAPI, tmpDir, prompt); len(violations) > 0 {
+		return false
+	}
+	return applyPatch(salvageCtx, dir, patch) == nil
+}
+
+func checkSingleGoBuild(ctx context.Context, dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
+		return true
+	}
+	cmd := exec.CommandContext(ctx, "go", "build", "./...")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	return cmd.Run() == nil
+}
+
+func copySingleDir(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == src {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == ".git" || name == ".ax" || name == ".uniharness" || name == "verify" {
+				return filepath.SkipDir
+			}
+			rel, rerr := filepath.Rel(src, p)
+			if rerr != nil {
+				return rerr
+			}
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		rel, rerr := filepath.Rel(src, p)
+		if rerr != nil {
+			return rerr
+		}
+		data, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		perm := fs.FileMode(0o644)
+		if info, serr := d.Info(); serr == nil {
+			perm = info.Mode().Perm()
+		}
+		return os.WriteFile(filepath.Join(dst, rel), data, perm)
+	})
 }
 
 func ensureGitRepo(ctx context.Context, dir string) (func(), error) {

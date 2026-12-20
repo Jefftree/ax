@@ -67,8 +67,8 @@ func TestClassifyRepoSmallFourFileRepo(t *testing.T) {
 	if plan.Workers != 2 || plan.Rounds != 1 {
 		t.Fatalf("Workers/Rounds = %d/%d, want 2/1", plan.Workers, plan.Rounds)
 	}
-	if plan.DualOracle || plan.WithSpecAuditor || plan.LiveOracleStream {
-		t.Fatalf("expected DualOracle=false, WithSpecAuditor=false, LiveOracleStream=false, got %+v", plan)
+	if plan.DualOracle || !plan.WithSpecAuditor || plan.LiveOracleStream {
+		t.Fatalf("expected DualOracle=false, WithSpecAuditor=true, LiveOracleStream=false, got %+v", plan)
 	}
 	if plan.ThinkingLevel != "LOW" {
 		t.Fatalf("ThinkingLevel = %q, want LOW", plan.ThinkingLevel)
@@ -651,16 +651,19 @@ func TestAdd(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		workers        []string
-		thinkingLevels []string
+		thinkingByWork = make(map[string]string)
 	)
 	backend := funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
 		mu.Lock()
 		workers = append(workers, task.WorkerID)
-		thinkingLevels = append(thinkingLevels, task.ThinkingLevel)
+		thinkingByWork[task.WorkerID] = task.ThinkingLevel
 		mu.Unlock()
 		if strings.HasPrefix(task.WorkerID, "b") {
 			code := "package smallkv\n\nimport \"errors\"\n\nvar ErrNotImplemented = errors.New(\"not implemented\")\n\nfunc Add(a, b int) (int, error) { return a + b, nil }\n"
 			return WorkerResult{Summary: "implement Add", Tokens: 80}, os.WriteFile(filepath.Join(task.WorkDir, "kv.go"), []byte(code), 0o644)
+		}
+		if task.WorkerID == "w-review" {
+			return WorkerResult{Summary: `{"verdict":"PASS","gaps":[]}`, Tokens: 20}, nil
 		}
 		return WorkerResult{Summary: "noop", Tokens: 10}, nil
 	}}
@@ -684,10 +687,17 @@ func TestAdd(t *testing.T) {
 		t.Fatalf("Strategy = %s, want tournament", res.Strategy)
 	}
 	sort.Strings(workers)
+	sawReview := false
 	for _, w := range workers {
-		if w == "b3" || w == "w-review" || w == "w-test-spec" || w == "w-test-chaos" {
+		if w == "b3" || w == "w-test-spec" || w == "w-test-chaos" {
 			t.Fatalf("unexpected heavyweight worker %q in light-tournament: %v", w, workers)
 		}
+		if w == "w-review" {
+			sawReview = true
+		}
+	}
+	if !sawReview {
+		t.Fatalf("expected w-review spec auditor to run in light-tournament, got %v", workers)
 	}
 	var builders []string
 	for _, w := range workers {
@@ -698,9 +708,15 @@ func TestAdd(t *testing.T) {
 	if strings.Join(builders, ",") != "b1,b2" {
 		t.Fatalf("expected 2 lightweight builders [b1,b2], got %v (all=%v)", builders, workers)
 	}
-	for i, tl := range thinkingLevels {
+	for id, tl := range thinkingByWork {
+		if id == "w-review" {
+			if tl != "MEDIUM" {
+				t.Fatalf("w-review thinking level = %q, want MEDIUM", tl)
+			}
+			continue
+		}
 		if tl != "LOW" {
-			t.Fatalf("worker %d thinking level = %q, want LOW", i, tl)
+			t.Fatalf("worker %s thinking level = %q, want LOW", id, tl)
 		}
 	}
 }

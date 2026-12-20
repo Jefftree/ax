@@ -613,23 +613,24 @@ func TestTournamentBuilderDiversityConfig(t *testing.T) {
 			t.Errorf("%s prompt missing incremental-write instruction", id)
 		}
 	}
-	// Phase-1 builders (b1, b2, b3), dual test writers (w-test-spec, w-test-chaos), and w-review
-	// use ThinkingLevelWorker (LOW) to prevent Turn-1 stalls, while Phase-2 synth-r2 keeps MEDIUM.
+	// Phase-1 builders (b1, b2, b3) and w-test-chaos use ThinkingLevelWorker (LOW)
+	// to prevent Turn-1 stalls, while w-test-spec, Phase-2 synth-r2, and w-review
+	// use MEDIUM thinking.
 	check("b1", "gemini-4-neon", "LOW", 0.0)
 	check("b2", "gemini-4-neon", "LOW", 0.2)
 	check("b3", "gemini-3-flash-preview", "LOW", 0.3)
 
-	for _, id := range []string{"w-test-spec", "w-test-chaos"} {
-		tw, ok := tasks[id]
-		if !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultDualTestWriterMaxTurns || !strings.Contains(tw.Prompt, "Write 1-2 files per tool call") {
-			t.Fatalf("%s expected ThinkingLevel=LOW, MaxTurns=%d + incremental-write rule, got ok=%v tl=%q turns=%d", id, DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
-		}
+	if tw, ok := tasks["w-test-spec"]; !ok || tw.ThinkingLevel != "MEDIUM" || tw.MaxTurns != DefaultDualTestWriterMaxTurns || !strings.Contains(tw.Prompt, "Write 1-2 files per tool call") {
+		t.Fatalf("w-test-spec expected ThinkingLevel=MEDIUM, MaxTurns=%d + incremental-write rule, got ok=%v tl=%q turns=%d", DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
+	}
+	if tw, ok := tasks["w-test-chaos"]; !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultDualTestWriterMaxTurns || !strings.Contains(tw.Prompt, "Write 1-2 files per tool call") {
+		t.Fatalf("w-test-chaos expected ThinkingLevel=LOW, MaxTurns=%d + incremental-write rule, got ok=%v tl=%q turns=%d", DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
 	}
 	if sr, ok := tasks["synth-r2"]; !ok || sr.ThinkingLevel != "MEDIUM" {
 		t.Fatalf("synth-r2 expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, sr.ThinkingLevel)
 	}
-	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "LOW" {
-		t.Fatalf("w-review expected ThinkingLevel=LOW, got ok=%v tl=%q", ok, wr.ThinkingLevel)
+	if wr, ok := tasks["w-review"]; !ok || wr.ThinkingLevel != "MEDIUM" {
+		t.Fatalf("w-review expected ThinkingLevel=MEDIUM, got ok=%v tl=%q", ok, wr.ThinkingLevel)
 	}
 }
 
@@ -1555,10 +1556,11 @@ func TestTournamentHomogeneous3BuilderThinkingMixAndMaxTurns(t *testing.T) {
 	check("b2", "MEDIUM", 0.25, DefaultTournamentBuilderMaxTurns)
 	check("b3", "MEDIUM", 0.1, DefaultTournamentBuilderMaxTurns)
 
-	for _, id := range []string{"w-test-spec", "w-test-chaos"} {
-		if tw, ok := tasks[id]; !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultDualTestWriterMaxTurns {
-			t.Fatalf("%s expected (LOW, %d), got ok=%v (%q, %d)", id, DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
-		}
+	if tw, ok := tasks["w-test-spec"]; !ok || tw.ThinkingLevel != "MEDIUM" || tw.MaxTurns != DefaultDualTestWriterMaxTurns {
+		t.Fatalf("w-test-spec expected (MEDIUM, %d), got ok=%v (%q, %d)", DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
+	}
+	if tw, ok := tasks["w-test-chaos"]; !ok || tw.ThinkingLevel != "LOW" || tw.MaxTurns != DefaultDualTestWriterMaxTurns {
+		t.Fatalf("w-test-chaos expected (LOW, %d), got ok=%v (%q, %d)", DefaultDualTestWriterMaxTurns, ok, tw.ThinkingLevel, tw.MaxTurns)
 	}
 }
 

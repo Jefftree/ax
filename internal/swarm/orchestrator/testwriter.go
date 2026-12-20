@@ -118,6 +118,15 @@ func (o *Orchestrator) testWriterJobs(strat Strategy) []testWriterJob {
 	}
 }
 
+func (o *Orchestrator) thinkingLevelForTestWriter(job testWriterJob) string {
+	if job.Lens == lensSpec {
+		if tl := strings.TrimSpace(o.cfg.ThinkingLevel); tl != "" {
+			return tl
+		}
+	}
+	return o.thinkingLevelForRole("test-writer")
+}
+
 // useTestWriter returns true when collab mode should spawn a parallel w-test
 // worker: multi-worker collab on a Go repo with zero non-hidden *_test.go files
 // (unless explicitly disabled via Config.WithTestWriter).
@@ -230,7 +239,7 @@ func (o *Orchestrator) startContractTests(
 					Model:          o.cfg.ModelWorker,
 					Temperature:    o.cfg.Temperature,
 					ThinkingBudget: o.cfg.ThinkingBudget,
-					ThinkingLevel:  o.thinkingLevelForRole("test-writer"),
+					ThinkingLevel:  o.thinkingLevelForTestWriter(j),
 					MaxTurns:       j.MaxTurns,
 				})
 				budget.AddWorkerResult(j.WorkerID, o.costModelHint(o.cfg.ModelWorker, twAgent), wres)

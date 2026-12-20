@@ -1816,7 +1816,7 @@ func TestCollabAdversarialSpecAuditor(t *testing.T) {
 		if ranAuditInteg {
 			t.Fatal("integrator-audit should not run when w-review returns PASS")
 		}
-		if rev.Role != "auditor" || !rev.AllowTextOnly || rev.MaxTurns != DefaultAuditorMaxTurns || rev.Model != "gemini-2.5-pro" || rev.ThinkingLevel != "LOW" {
+		if rev.Role != "auditor" || !rev.AllowTextOnly || rev.MaxTurns != DefaultAuditorMaxTurns || rev.Model != "gemini-2.5-pro" || rev.ThinkingLevel != "MEDIUM" {
 			t.Fatalf("unexpected w-review task config: %+v", rev)
 		}
 		if !strings.Contains(rev.Prompt, "return a + b") || !strings.Contains(rev.Prompt, "TestOps") {
@@ -2829,7 +2829,7 @@ func (s *Store) Get() int {
 	mu.Lock()
 	gotPrompt := auditPrompt
 	mu.Unlock()
-	if !strings.Contains(gotPrompt, "go test -race -count=1 -timeout 45s ./...") || !strings.Contains(gotPrompt, "without creating extra test files") {
+	if !strings.Contains(gotPrompt, "go test -race -count=1 -timeout 20s ./...") || !strings.Contains(gotPrompt, "without creating extra test files") {
 		t.Fatalf("expected integrator-audit prompt to require -race -count=1 and no extra test files, got:\n%s", gotPrompt)
 	}
 	finalSrc, err := os.ReadFile(filepath.Join(repo, "store.go"))

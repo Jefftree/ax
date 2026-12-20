@@ -29,6 +29,9 @@ const (
 	specRound1BudgetPercent                 = 55
 	tournamentPhase1BudgetPercent           = 55
 	tournamentPhase1EscalationBudgetPercent = 48
+	tournamentSynthR2Percent                = 55
+	tournamentSynthR2Cap                    = 150 * time.Second
+	tournamentSynthR2Floor                  = 60 * time.Second
 	tournamentSynthR2EscalationPercent      = 55
 	tournamentSynthR2EscalationCap          = 130 * time.Second
 	tournamentSynthR2EscalationFloor        = 60 * time.Second
@@ -174,6 +177,28 @@ func (p phaseBudget) tournamentPhase1Timeout(now time.Time, hasEscalation bool) 
 		pct = time.Duration(tournamentPhase1EscalationBudgetPercent)
 	}
 	d := rem * pct / 100
+	if d > rem {
+		d = rem
+	}
+	return d
+}
+
+// tournamentSynthR2Timeout bounds synth-r2 when escalation is not configured
+// to min(55% of remaining wall budget, 150s) with a 60s minimum on real
+// (>=120s) budgets (clamped to rem), so a stuck synth-r2 cannot starve
+// synth-r3 and w-review.
+func (p phaseBudget) tournamentSynthR2Timeout(now time.Time) time.Duration {
+	if !p.enabled {
+		return 0
+	}
+	rem := p.remaining(now)
+	if rem <= 0 {
+		return 0
+	}
+	d := min(rem*tournamentSynthR2Percent/100, tournamentSynthR2Cap)
+	if p.total >= minBudgetForHardPhaseMin && d < tournamentSynthR2Floor {
+		d = tournamentSynthR2Floor
+	}
 	if d > rem {
 		d = rem
 	}
