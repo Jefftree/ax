@@ -912,8 +912,11 @@ func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task or
 			args = append(args, "--fallback-models", strings.Join(fallbacks, ","))
 		}
 	}
-	if task.Role == "test-writer" && task.WorkerID != "w-equiv" {
-		args = append(args, "--system-prompt", fastagent.TestWriterSystemPrompt)
+	if task.Role == "test-writer" {
+		args = append(args, "--allow-oracle-write")
+		if task.WorkerID != "w-equiv" {
+			args = append(args, "--system-prompt", fastagent.TestWriterSystemPrompt)
+		}
 	}
 	temp := task.Temperature
 	if temp == nil {

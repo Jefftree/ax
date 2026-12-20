@@ -323,13 +323,11 @@ func TestSpecAuditFrontierAuditorAndAuditEscalation(t *testing.T) {
 		}
 	})
 
-	t.Run("direct escalation fires when w-review finds >=3 gaps with EscalationModel and >=90s remaining", func(t *testing.T) {
+	t.Run("audit-first runs integrator-audit even when w-review finds >=3 gaps and skips synth-escalate on clean pass", func(t *testing.T) {
 		repo := initTournamentGoRepo(t)
 		var (
 			auditCalls atomic.Int32
 			escCalls   atomic.Int32
-			escPrompt  string
-			mu         sync.Mutex
 		)
 		verifyRunner := func(_ context.Context, _ string, _ []string, argv []string) (string, error) {
 			if len(argv) >= 2 && argv[0] == "go" && argv[1] == "test" {
@@ -342,19 +340,21 @@ func TestSpecAuditFrontierAuditorAndAuditEscalation(t *testing.T) {
 		dual := false
 		withSA := true
 		orch, err := New(Config{
-			RepoDir:            repo,
-			Prompt:             "Implement A=1, B=2, C=3.",
-			Strategy:           StrategyTournament,
-			Workers:            2,
-			ModelCoordinator:   "gemini-3-flash-preview",
-			ModelWorker:        "gemini-3-flash-preview",
-			EscalationModel:    "gemini-4-carbon",
-			WallBudget:         300 * time.Second,
-			WithTestWriter:     &withTW,
-			WithDualTestOracle: &dual,
-			WithSpecAuditor:    &withSA,
-			VerifyCmd:          []string{"go", "test", "./..."},
-			VerifyRunner:       verifyRunner,
+			RepoDir:             repo,
+			Prompt:              "Implement A=1, B=2, C=3.",
+			Strategy:            StrategyTournament,
+			Workers:             2,
+			ModelCoordinator:    "gemini-3-flash-preview",
+			ModelWorker:         "gemini-3-flash-preview",
+			EscalationModel:     "gemini-4-carbon",
+			ThinkingLevel:       "MEDIUM",
+			ThinkingLevelWorker: "LOW",
+			WallBudget:          300 * time.Second,
+			WithTestWriter:      &withTW,
+			WithDualTestOracle:  &dual,
+			WithSpecAuditor:     &withSA,
+			VerifyCmd:           []string{"go", "test", "./..."},
+			VerifyRunner:        verifyRunner,
 			Backend: funcBackend{fn: func(_ context.Context, task WorkerTask) (WorkerResult, error) {
 				switch task.WorkerID {
 				case "w-test":
@@ -367,14 +367,11 @@ func TestSpecAuditFrontierAuditorAndAuditEscalation(t *testing.T) {
 					return WorkerResult{Summary: `{"verdict":"GAPS","gaps":["calc.go: gap 1","calc.go: gap 2","calc.go: gap 3"]}`, Tokens: 20}, nil
 				case "integrator-audit":
 					auditCalls.Add(1)
-					return WorkerResult{Summary: "should not run"}, nil
+					src := "// audit-first-fix\npackage calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
+					return WorkerResult{Summary: "audit fix", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
 				case "synth-escalate":
 					escCalls.Add(1)
-					mu.Lock()
-					escPrompt = task.Prompt
-					mu.Unlock()
-					src := "// direct-escalated\npackage calc\nfunc A() int { return 1 }\nfunc B() int { return 2 }\nfunc C() int { return 3 }\n"
-					return WorkerResult{Summary: "direct fix", Tokens: 30}, os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(src), 0o644)
+					return WorkerResult{Summary: "should not run"}, nil
 				default:
 					return WorkerResult{}, nil
 				}
@@ -384,17 +381,15 @@ func TestSpecAuditFrontierAuditorAndAuditEscalation(t *testing.T) {
 			t.Fatal(err)
 		}
 		res := orch.Run(context.Background())
-		if !res.Success || !res.Escalated || !res.EscalationImproved {
-			t.Fatalf("expected direct escalation success, got %+v", res)
+		if !res.Success || res.Escalated || res.EscalationImproved {
+			t.Fatalf("expected audit-first clean pass without escalation, got %+v", res)
 		}
-		if auditCalls.Load() != 0 || escCalls.Load() != 1 {
-			t.Fatalf("expected integrator-audit skipped (0) and synth-escalate called once (1), got audit=%d esc=%d", auditCalls.Load(), escCalls.Load())
+		if auditCalls.Load() != 1 || escCalls.Load() != 0 {
+			t.Fatalf("expected integrator-audit called once (1) and synth-escalate skipped (0), got audit=%d esc=%d", auditCalls.Load(), escCalls.Load())
 		}
-		mu.Lock()
-		gotPrompt := escPrompt
-		mu.Unlock()
-		if !strings.Contains(gotPrompt, "Culprit files referenced in audit gaps/traces: [calc.go]") {
-			t.Fatalf("expected calc.go localized in direct synth-escalate prompt:\n%s", gotPrompt)
+		finalSrc, err := os.ReadFile(filepath.Join(repo, "calc.go"))
+		if err != nil || !strings.Contains(string(finalSrc), "// audit-first-fix") {
+			t.Fatalf("expected audit-first-fix persisted in calc.go, err=%v src=%s", err, string(finalSrc))
 		}
 	})
 

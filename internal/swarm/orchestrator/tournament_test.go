@@ -1515,6 +1515,7 @@ func TestTournamentHomogeneous3BuilderThinkingMixAndMaxTurns(t *testing.T) {
 		Prompt:              "Implement Val()=1.",
 		Strategy:            StrategyTournament,
 		Workers:             3,
+		Rounds:              2,
 		ModelCoordinator:    "gemini-3-flash-preview",
 		ModelWorker:         "gemini-3-flash-preview",
 		ThinkingLevel:       "MEDIUM",
@@ -1551,7 +1552,7 @@ func TestTournamentHomogeneous3BuilderThinkingMixAndMaxTurns(t *testing.T) {
 		}
 	}
 	check("b1", "LOW", 0.0, DefaultTournamentBuilderMaxTurns)
-	check("b2", "LOW", 0.25, DefaultTournamentBuilderMaxTurns)
+	check("b2", "MEDIUM", 0.25, DefaultTournamentBuilderMaxTurns)
 	check("b3", "MEDIUM", 0.1, DefaultTournamentBuilderMaxTurns)
 
 	for _, id := range []string{"w-test-spec", "w-test-chaos"} {

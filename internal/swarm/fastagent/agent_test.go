@@ -2862,14 +2862,14 @@ func TestLiveOracleInjectionReadOnlyTamperAndPathTraversal(t *testing.T) {
 		t.Fatalf("expected read_files on read-only oracle to succeed, got %+v", readEntry)
 	}
 
-	// 5. Verify DisableLiveOracle prevents Phase-2 integrators from overwriting writable contract tests.
-	t.Run("DisableLiveOracle preserves writable integrator contract tests", func(t *testing.T) {
+	// 5. Verify DisableLiveOracle suppresses board oracle injection while STILL refusing edits to swarm_contract*_test.go.
+	t.Run("DisableLiveOracle skips board injection yet keeps contract tests read-only", func(t *testing.T) {
 		integDir := t.TempDir()
-		existing := "package demo\n// writable integrator copy\n"
+		existing := "package demo\n// canonical integrator copy\n"
 		if err := os.WriteFile(filepath.Join(integDir, "swarm_contract_spec_test.go"), []byte(existing), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		var patchOK bool
+		var patchErr string
 		integSrv := newScriptedServer(t, func(reqNum int, _ *http.Request, body GenerateRequest) (int, any) {
 			switch reqNum {
 			case 1:
@@ -2885,8 +2885,8 @@ func TestLiveOracleInjectionReadOnlyTamperAndPathTraversal(t *testing.T) {
 							Name: "patch_file",
 							Args: mustRaw(t, map[string]string{
 								"path":    "swarm_contract_spec_test.go",
-								"old_str": "writable integrator copy",
-								"new_str": "updated by integrator",
+								"old_str": "canonical integrator copy",
+								"new_str": "tampered by integrator",
 							}),
 						},
 					}}}}},
@@ -2894,7 +2894,7 @@ func TestLiveOracleInjectionReadOnlyTamperAndPathTraversal(t *testing.T) {
 			default:
 				last := body.Contents[len(body.Contents)-1]
 				if m, ok := last.Parts[0].FunctionResponse.Response.(map[string]any); ok {
-					patchOK, _ = m["ok"].(bool)
+					patchErr, _ = m["error"].(string)
 				}
 				return http.StatusOK, GenerateResponse{
 					Candidates: []Candidate{{Content: Content{Role: "model", Parts: []Part{{
@@ -2921,12 +2921,12 @@ func TestLiveOracleInjectionReadOnlyTamperAndPathTraversal(t *testing.T) {
 		if _, err := ia.Run(context.Background(), "repair"); err != nil {
 			t.Fatalf("integrator Run: %v", err)
 		}
-		if !patchOK {
-			t.Fatal("expected integrator patch_file on swarm_contract_spec_test.go to succeed when DisableLiveOracle=true")
+		if !strings.Contains(patchErr, "refused to modify read-only oracle test file") {
+			t.Fatalf("expected integrator patch_file on swarm_contract_spec_test.go to be refused even when DisableLiveOracle=true, got err=%q", patchErr)
 		}
 		got, err := os.ReadFile(filepath.Join(integDir, "swarm_contract_spec_test.go"))
-		if err != nil || !strings.Contains(string(got), "updated by integrator") {
-			t.Fatalf("unexpected integrator contract file: err=%v content=%q", err, string(got))
+		if err != nil || string(got) != existing {
+			t.Fatalf("expected canonical oracle test file untouched (neither overwritten by board nor patched by integrator): err=%v content=%q", err, string(got))
 		}
 	})
 }

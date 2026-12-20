@@ -44,6 +44,7 @@ const (
 	DefaultDualTestWriterMaxTurns = 12
 	maxContractRepairRounds       = 2
 	maxRepairOutputBytes          = 8192
+	immutableOraclePromptRule     = "NEVER edit swarm_contract*_test.go oracle files; they are immutable and any edits to them are stripped before verification."
 )
 
 var (
@@ -779,6 +780,33 @@ func contractTestFilenames(files []contractTestFile) []string {
 	return out
 }
 
+// materializeCanonicalContractTests freshly writes the orchestrator's canonical
+// in-memory contract oracle files onto dir with 0444 permissions so an in-place
+// worktree mutation can never weaken or bypass verification.
+func materializeCanonicalContractTests(dir string, contractTests []contractTestFile) error {
+	for _, cf := range contractTests {
+		name := strings.TrimSpace(cf.Filename)
+		if name == "" || strings.TrimSpace(cf.Content) == "" {
+			continue
+		}
+		clean := filepath.Clean(name)
+		if filepath.IsAbs(clean) || clean == "." || strings.HasPrefix(clean, "..") {
+			return fmt.Errorf("invalid contract test filename %q", name)
+		}
+		full := filepath.Join(dir, clean)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return fmt.Errorf("mkdir for %s: %w", clean, err)
+		}
+		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s before materialize: %w", clean, err)
+		}
+		if err := os.WriteFile(full, []byte(cf.Content), 0o444); err != nil {
+			return fmt.Errorf("materialize %s: %w", clean, err)
+		}
+	}
+	return nil
+}
+
 // runContractTestBarrier installs temporary contract test file(s) onto the
 // staging branch, runs `go test -race -v -timeout 45s ./...`, and runs up to 2
 // targeted repair rounds (integrator-r1, integrator-r2) on failure. Before
@@ -874,7 +902,8 @@ func (o *Orchestrator) runContractTestBarrier(
 
 	if vres.Accepted && !needTakeover {
 		postBoardFinding(ctx, b, fmt.Sprintf("contract tests (%s) passed under -race", strings.Join(installedNames, ", ")))
-		if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged); auditOut.escalated && res != nil {
+		alreadyEscalated := res != nil && res.Escalated
+		if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged, alreadyEscalated); auditOut.escalated && res != nil {
 			res.Escalated = true
 			if auditOut.escalationImproved {
 				res.EscalationImproved = true
@@ -955,7 +984,16 @@ func (o *Orchestrator) runContractTestBarrier(
 			continue
 		}
 		if deletedFile, ok := patchDeletesAnyFile(patch, installedNames); ok {
-			vres.Error = fmt.Sprintf("rejected: %s deleted %s; fix the implementation or mistaken test assertion instead", workerID, deletedFile)
+			vres.Error = fmt.Sprintf("rejected: %s deleted %s; fix the implementation instead", workerID, deletedFile)
+			continue
+		}
+		var strippedOracles []string
+		patch, strippedOracles = gate.StripContractTestDiffs(patch)
+		if len(strippedOracles) > 0 {
+			postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("[oracle-guard] stripped tampered test edit(s) from %s: %s", workerID, strings.Join(strippedOracles, ", ")))
+		}
+		if strings.TrimSpace(patch) == "" {
+			vres.Error = fmt.Sprintf("%s produced no production changes after stripping oracle test edits", workerID)
 			continue
 		}
 
@@ -970,9 +1008,14 @@ func (o *Orchestrator) runContractTestBarrier(
 			vres.Error = strings.TrimSpace(gres.Error + "\n" + gres.Output)
 			continue
 		}
+		if err := materializeCanonicalContractTests(o.cfg.RepoDir, installed); err != nil {
+			_ = g.ResetBase(context.WithoutCancel(ctx), baseSHA)
+			vres.Error = fmt.Sprintf("rejected: failed to restore canonical contract tests: %v", err)
+			continue
+		}
 		if badFile, ok := invalidContractTestFile(o.cfg.RepoDir, installedNames); ok {
 			_ = g.ResetBase(context.WithoutCancel(ctx), baseSHA)
-			vres.Error = fmt.Sprintf("rejected: %s removed all tests from %s; fix the underlying bug or mistaken assertion instead", workerID, badFile)
+			vres.Error = fmt.Sprintf("rejected: %s removed all tests from %s; fix the underlying bug instead", workerID, badFile)
 			continue
 		}
 
@@ -991,7 +1034,8 @@ func (o *Orchestrator) runContractTestBarrier(
 		if vres.Accepted {
 			merged.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("contract tests passed under -race after %s", workerID))
-			if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged); auditOut.escalated && res != nil {
+			alreadyEscalated := res != nil && res.Escalated
+			if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged, alreadyEscalated); auditOut.escalated && res != nil {
 				res.Escalated = true
 				if auditOut.escalationImproved {
 					res.EscalationImproved = true
@@ -1031,14 +1075,14 @@ func (o *Orchestrator) runContractTestBarrier(
 			}
 			improved, allPass := o.runCollabEscalation(
 				ctx, b, g, budget, boardURL, liveBoardURL, token,
-				bestSHA, bestMatrix, installedNames, vres.Error, remainingIncomplete, merged,
+				bestSHA, bestMatrix, installed, vres.Error, remainingIncomplete, merged,
 			)
 			if res != nil && improved {
 				res.EscalationImproved = true
 			}
 			if allPass {
 				postBoardFinding(ctx, b, "contract tests passed under -race after synth-escalate")
-				if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged); auditOut.escalated && res != nil {
+				if auditOut := o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, merged, true); auditOut.escalated && res != nil {
 					res.Escalated = true
 					if auditOut.escalationImproved {
 						res.EscalationImproved = true
@@ -1069,11 +1113,12 @@ func (o *Orchestrator) runCollabEscalation(
 	boardURL, liveBoardURL, token string,
 	bestSHA string,
 	bestMatrix testMatrix,
-	installedNames []string,
+	installed []contractTestFile,
 	gateErr string,
 	remainingIncomplete []incompleteSubtask,
 	merged *atomic.Int64,
 ) (improved bool, allPass bool) {
+	installedNames := contractTestFilenames(installed)
 	escAgent, escModel := o.escalationTarget(o.modelForIntegrator(o.cfg.ModelWorker))
 	postBoardFinding(ctx, b, fmt.Sprintf("escalating to synth-escalate (agent=%s model=%s) after integrator-r%d left %d/%d passing",
 		escAgent, escModel, maxContractRepairRounds, bestMatrix.passCount, bestMatrix.totalCount))
@@ -1138,6 +1183,15 @@ func (o *Orchestrator) runCollabEscalation(
 		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate rejected: attempted to delete %s", deletedFile))
 		return false, false
 	}
+	var strippedOracles []string
+	patch, strippedOracles = gate.StripContractTestDiffs(patch)
+	if len(strippedOracles) > 0 {
+		postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("[oracle-guard] stripped tampered test edit(s) from synth-escalate: %s", strings.Join(strippedOracles, ", ")))
+	}
+	if strings.TrimSpace(patch) == "" {
+		postBoardFinding(ctx, b, "collab synth-escalate produced no production changes after stripping oracle test edits; kept best commit")
+		return false, false
+	}
 
 	evalWT, err := createWorktree(ctx, o.cfg.RepoDir, bestSHA)
 	if err != nil {
@@ -1150,6 +1204,10 @@ func (o *Orchestrator) runCollabEscalation(
 		return false, false
 	}
 	_, _ = gate.StripNewTestFilesFromDir(evalWT, g.OrigTestFiles(), installedNames...)
+	if err := materializeCanonicalContractTests(evalWT, installed); err != nil {
+		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate failed to restore canonical contract tests: %v", err))
+		return false, false
+	}
 	if badFile, ok := invalidContractTestFile(evalWT, installedNames); ok {
 		postBoardFinding(ctx, b, fmt.Sprintf("collab synth-escalate rejected: removed all tests from %s", badFile))
 		return false, false
@@ -1247,7 +1305,7 @@ func buildCollabEscalationPrompt(rootPrompt string, contractFiles, failingTests 
 	}
 	sb.WriteString("- Fix the root cause of every failing test, deadlock, race, or compile error in the implementation files.\n")
 	sb.WriteString("- Preserve ALL passing tests and ALL starter exported signatures (regressions or API drift are rolled back automatically).\n")
-	fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
+	fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, filesLabel)
 	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until all tests pass, then call done immediately.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)
@@ -1288,7 +1346,7 @@ func buildContractRepairPrompt(rootPrompt string, round int, contractFiles, fail
 		sb.WriteString("- Write any missing files and implement the incomplete subtask contracts listed above.\n")
 	}
 	sb.WriteString("- Fix the root cause in the implementation files.\n")
-	fmt.Fprintf(&sb, "- You may also fix a mistaken assumption in %s ONLY if the contract test itself contradicts PROMPT.md. Do NOT delete %s or weaken valid tests.\n", filesLabel, filesLabel)
+	fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, filesLabel)
 	sb.WriteString("- Run `go test -race -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
 	if starterSection != "" {
 		fmt.Fprintf(&sb, "\n%s\n", starterSection)

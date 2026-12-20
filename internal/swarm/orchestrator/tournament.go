@@ -532,27 +532,37 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 	if workerModel == "" {
 		workerModel = primaryModel
 	}
-	// Phase-1 builders default to ThinkingLevelWorker (e.g. LOW) to avoid 180s+
-	// Turn-1 stalls. When running 3+ homogeneous builders (no explicit
-	// BuilderModels and unified model), assign b1/b2 to worker thinking (LOW,
-	// temp 0.0/0.25) for fast quorum and b3 to primary ThinkingLevel (MEDIUM,
-	// temp 0.1) for deep reasoning bounded by straggler grace.
+	// Light-tournament (rounds <= 1 or < 3 builders) keeps all Phase-1 builders
+	// on worker thinking (LOW) for speed and low cost. Full 3-builder tournaments
+	// (rounds >= 2 and workers >= 3) use a 1 LOW + 2 MEDIUM mix: b1 acts as a fast
+	// LOW scout while b2 and b3 run at primary ThinkingLevel (MEDIUM) so quorum=2
+	// guarantees at least one deep MEDIUM architect completes cleanly before
+	// straggler grace can cancel the remaining builder.
 	workerTL := o.thinkingLevelForRole("worker")
-	homogeneousMix := n >= 3 && len(cleanNonEmptyStrings(o.cfg.BuilderModels, false)) == 0 && primaryModel == workerModel
+	fullTournament3w := o.cfg.Rounds >= 2 && n >= 3
+	homogeneousMix := fullTournament3w && len(cleanNonEmptyStrings(o.cfg.BuilderModels, false)) == 0 && primaryModel == workerModel
+	deepTL := workerTL
+	if fullTournament3w {
+		deepTL = strings.TrimSpace(o.cfg.ThinkingLevel)
+		if deepTL == "" && workerTL != "" {
+			deepTL = "MEDIUM"
+		}
+	}
 	b2Temp := 0.2
 	b3Temp := 0.3
+	b2TL := workerTL
 	b3TL := workerTL
 	b3Name := "Fast Pragmatic Alternative"
 	b3Focus := "Take an independent, pragmatic architectural approach using straightforward state structures and defensive input validation, and verify thoroughly under go test -race ./...."
-	if homogeneousMix {
-		b2Temp = 0.25
-		b3Temp = 0.1
-		b3TL = strings.TrimSpace(o.cfg.ThinkingLevel)
-		if b3TL == "" && workerTL != "" {
-			b3TL = "MEDIUM"
+	if fullTournament3w {
+		b2TL = deepTL
+		b3TL = deepTL
+		if homogeneousMix {
+			b2Temp = 0.25
+			b3Temp = 0.1
+			b3Name = "Deep Reasoning & Invariant Architect"
+			b3Focus = "Reason carefully through subtle algorithmic invariants, edge cases, state-machine transitions, and concurrency protocols before implementing cleanly and verifying under go test -race ./...."
 		}
-		b3Name = "Deep Reasoning & Invariant Architect"
-		b3Focus = "Reason carefully through subtle algorithmic invariants, edge cases, state-machine transitions, and concurrency protocols before implementing cleanly and verifying under go test -race ./...."
 	}
 
 	all := []tournamentBuilderSpec{
@@ -570,7 +580,7 @@ func (o *Orchestrator) tournamentBuilderSpecs() []tournamentBuilderSpec {
 			name:          "Concurrency-First & Defensive Edge-Cases",
 			focus:         "Design lock hierarchy, lifecycle/shutdown ordering, boundary conditions, error semantics, and go test -race memory safety first, then implement every requirement in PROMPT.md defensively.",
 			temp:          b2Temp,
-			thinkingLevel: workerTL,
+			thinkingLevel: b2TL,
 			model:         o.builderModel(1, primaryModel),
 			agent:         o.builderAgent(1, "worker"),
 		},
@@ -959,6 +969,11 @@ func (o *Orchestrator) runTournament(
 					return
 				}
 			}
+			var strippedOracles []string
+			patch, strippedOracles = gate.StripContractTestDiffs(patch)
+			if len(strippedOracles) > 0 {
+				postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("[oracle-guard] stripped tampered test edit(s) from %s: %s", spec.id, strings.Join(strippedOracles, ", ")))
+			}
 			if strings.TrimSpace(patch) == "" {
 				out.err = "empty patch"
 				recordErr(spec.id, out.err)
@@ -1270,6 +1285,7 @@ func (o *Orchestrator) runTournament(
 	merged.Add(1)
 
 	var installedFiles []string
+	var installedContractTests []contractTestFile
 	cleanedUp := false
 	cleanupContract := func() {
 		if cleanedUp {
@@ -1295,6 +1311,7 @@ func (o *Orchestrator) runTournament(
 			}
 			if _, cerr := g.CommitBaseFile(ctx, cf.Filename, cf.Content, fmt.Sprintf("swarm(%s): add temporary contract tests", cf.WorkerID)); cerr == nil {
 				installedFiles = append(installedFiles, cf.Filename)
+				installedContractTests = append(installedContractTests, cf)
 			} else {
 				postBoardFinding(ctx, b, fmt.Sprintf("tournament contract test install (%s) skipped: %v", cf.Filename, cerr))
 			}
@@ -1321,7 +1338,7 @@ func (o *Orchestrator) runTournament(
 		// Case A1: Round-1 winner compiles cleanly with 0 API drift and passes 100% of tests.
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament winner %s passed %d/%d tests under -race", best.worker, best.matrix.passCount, best.matrix.totalCount))
 		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
-			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged))
+			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged, res.Escalated))
 		}
 	} else if testFreeNoContract {
 		// Case A2: contract test writers failed/timed out on a test-free repo. Avoid wasting
@@ -1329,7 +1346,7 @@ func (o *Orchestrator) runTournament(
 		// best compiling, API-clean builder ranked via build + API + vet + diff heuristics.
 		postBoardFinding(ctx, b, fmt.Sprintf("tournament w-test unavailable; running w-review + integrator-audit directly on top compiling builder %s (vet_ok=%v)", best.worker, best.matrix.vetOK))
 		if o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
-			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged))
+			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged, res.Escalated))
 		}
 	} else {
 		// Case B: Run Round 2 Cross-Pollination Repair/Synthesis (synth-r2).
@@ -1345,7 +1362,7 @@ func (o *Orchestrator) runTournament(
 				}
 				best, r2Adopted = o.runTournamentSynthRound(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
-					2, synthR2Timeout, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
+					2, synthR2Timeout, origSHA, origTestFiles, origAPI, best, candidates, installedContractTests, &merged, &rejected,
 				)
 			} else {
 				postBoardFinding(ctx, b, "tournament synth-r2 skipped: "+reason)
@@ -1366,7 +1383,7 @@ func (o *Orchestrator) runTournament(
 				if !pb.enabled || pb.remaining(time.Now()) >= minTournamentSynthR3Remaining {
 					best, _ = o.runTournamentSynthRound(
 						ctx, b, g, budget, boardURL, liveBoardURL, token,
-						3, 0, origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
+						3, 0, origSHA, origTestFiles, origAPI, best, candidates, installedContractTests, &merged, &rejected,
 					)
 				}
 			} else {
@@ -1395,7 +1412,7 @@ func (o *Orchestrator) runTournament(
 				var improved bool
 				best, improved = o.runTournamentEscalation(
 					ctx, b, g, budget, boardURL, liveBoardURL, token,
-					origSHA, origTestFiles, origAPI, best, candidates, installedFiles, &merged, &rejected,
+					origSHA, origTestFiles, origAPI, best, candidates, installedContractTests, &merged, &rejected,
 				)
 				res.EscalationImproved = improved
 			}
@@ -1405,7 +1422,7 @@ func (o *Orchestrator) runTournament(
 			len(best.matrix.apiViolations) == 0 &&
 			(isTournamentAllPass(best.matrix) || (!contractInstalled && best.matrix.totalCount == 0 && best.matrix.testCmdOK))
 		if readyForAudit && o.useSpecAuditor() && pb.hasSpecAuditorBudget(time.Now()) {
-			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged))
+			recordAuditOutcome(o.runSpecAudit(ctx, pb, b, g, budget, boardURL, liveBoardURL, token, &merged, res.Escalated))
 		}
 	}
 
@@ -1611,6 +1628,10 @@ func (o *Orchestrator) evaluateTournamentBuilder(
 	}
 	defer removeWorktree(o.cfg.RepoDir, wt)
 
+	rawPatch, _ = gate.StripContractTestDiffs(rawPatch)
+	if strings.TrimSpace(rawPatch) == "" {
+		return tournamentEvalResult{matrix: testMatrix{errMsg: "empty production patch after stripping oracle test edits"}}, false
+	}
 	if out, aerr := applyPatchInDir(ctx, wt, rawPatch); aerr != nil {
 		return tournamentEvalResult{matrix: testMatrix{errMsg: fmt.Sprintf("patch apply failed: %v (%s)", aerr, strings.TrimSpace(out))}}, false
 	}
@@ -1809,7 +1830,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 	origAPI gate.OrigAPISnapshot,
 	best tournamentCandidate,
 	allCandidates []tournamentCandidate,
-	installedFiles []string,
+	installedContractTests []contractTestFile,
 	merged *atomic.Int64,
 	rejected *atomic.Int64,
 ) (tournamentCandidate, bool) {
@@ -1834,7 +1855,7 @@ func (o *Orchestrator) runTournamentSynthRound(
 			round:         round,
 			escalate:      false,
 		},
-		origSHA, origTestFiles, origAPI, best, allCandidates, installedFiles, merged, rejected,
+		origSHA, origTestFiles, origAPI, best, allCandidates, installedContractTests, merged, rejected,
 	)
 }
 
@@ -1849,7 +1870,7 @@ func (o *Orchestrator) runTournamentEscalation(
 	origAPI gate.OrigAPISnapshot,
 	best tournamentCandidate,
 	allCandidates []tournamentCandidate,
-	installedFiles []string,
+	installedContractTests []contractTestFile,
 	merged *atomic.Int64,
 	rejected *atomic.Int64,
 ) (tournamentCandidate, bool) {
@@ -1867,7 +1888,7 @@ func (o *Orchestrator) runTournamentEscalation(
 			round:         0,
 			escalate:      true,
 		},
-		origSHA, origTestFiles, origAPI, best, allCandidates, installedFiles, merged, rejected,
+		origSHA, origTestFiles, origAPI, best, allCandidates, installedContractTests, merged, rejected,
 	)
 }
 
@@ -1894,12 +1915,13 @@ func (o *Orchestrator) runTournamentRepairPass(
 	origAPI gate.OrigAPISnapshot,
 	best tournamentCandidate,
 	allCandidates []tournamentCandidate,
-	installedFiles []string,
+	installedContractTests []contractTestFile,
 	merged *atomic.Int64,
 	rejected *atomic.Int64,
 ) (tournamentCandidate, bool) {
 	workerID := spec.workerID
 	baseSHA := g.BaseSHA()
+	installedFiles := contractTestFilenames(installedContractTests)
 	contractInstalled := len(installedFiles) > 0
 
 	wt, err := createWorktree(ctx, o.cfg.RepoDir, baseSHA)
@@ -1978,6 +2000,16 @@ func (o *Orchestrator) runTournamentRepairPass(
 			return best, false
 		}
 	}
+	var strippedOracles []string
+	patch, strippedOracles = gate.StripContractTestDiffs(patch)
+	if len(strippedOracles) > 0 {
+		postBoardFinding(context.WithoutCancel(ctx), b, fmt.Sprintf("[oracle-guard] stripped tampered test edit(s) from %s: %s", workerID, strings.Join(strippedOracles, ", ")))
+	}
+	if strings.TrimSpace(patch) == "" {
+		rejected.Add(1)
+		postBoardFinding(ctx, b, fmt.Sprintf("%s produced no production changes after stripping oracle test edits; keeping %s (%d/%d)", workerID, best.worker, best.matrix.passCount, best.matrix.totalCount))
+		return best, false
+	}
 
 	// Evaluate synth patch in an isolated temp worktree BEFORE committing to g
 	// so strict monotonic regression protection never mutates baseSHA on failure.
@@ -1995,6 +2027,11 @@ func (o *Orchestrator) runTournamentRepairPass(
 
 	if contractInstalled {
 		_, _ = gate.StripNewTestFilesFromDir(evalWT, origTestFiles, installedFiles...)
+		if err := materializeCanonicalContractTests(evalWT, installedContractTests); err != nil {
+			rejected.Add(1)
+			postBoardFinding(ctx, b, fmt.Sprintf("%s failed to restore canonical contract tests (%v); keeping %s", workerID, err, best.worker))
+			return best, false
+		}
 		if badFile, ok := invalidContractTestFile(evalWT, installedFiles); ok {
 			rejected.Add(1)
 			postBoardFinding(ctx, b, fmt.Sprintf("%s rejected: removed all tests from %s; keeping %s", workerID, badFile, best.worker))
@@ -2431,7 +2468,9 @@ func buildTournamentSynthPrompt(
 	sb.WriteString("- Fix all failing tests, compile errors, and race conditions directly in the implementation files.\n")
 	if len(installedFiles) > 0 {
 		filesLabel := strings.Join(installedFiles, ", ")
-		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
+		fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, filesLabel)
+	} else {
+		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 	}
 	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until all tests pass, then call done.\n")
 	if starterSection != "" {
@@ -2502,7 +2541,9 @@ func buildTournamentEscalationPrompt(
 	sb.WriteString("- Preserve ALL currently passing tests and ALL starter exported function/type/method/field signatures (strict monotonic adoption: regressions or API drift are automatically rolled back).\n")
 	if len(installedFiles) > 0 {
 		filesLabel := strings.Join(installedFiles, ", ")
-		fmt.Fprintf(&sb, "- Do NOT delete %s or weaken valid tests. Only adjust a test in %s if it directly contradicts PROMPT.md.\n", filesLabel, filesLabel)
+		fmt.Fprintf(&sb, "- %s (active read-only oracle files: %s).\n", immutableOraclePromptRule, filesLabel)
+	} else {
+		fmt.Fprintf(&sb, "- %s\n", immutableOraclePromptRule)
 	}
 	sb.WriteString("- Run `go test -race -v -timeout 45s ./...` at the repo root until 100% of tests pass with zero races, then call done immediately.\n")
 	if starterSection != "" {
