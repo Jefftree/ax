@@ -1060,3 +1060,53 @@ func TestCreateSessionFastAgent(t *testing.T) {
 		t.Errorf("commands = %v, want [sleep infinity]", got)
 	}
 }
+
+func TestCreateSessionZeroEgressVerifier(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	const fastImg = "gcr.io/example/fast-worker@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:           "gcr.io/example/uniharness@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+		FastImage:       fastImg,
+		WarmPoolSize:    1,
+		WarmPoolGateway: "gemini-gw",
+		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
+			return nil, func() {}, nil
+		},
+	})
+	defer srv.Close()
+
+	// Wait briefly if warm pool creates a standby actor, then create a zero-egress
+	// verifier session (no Gateway, ax.io/egress=none + ax-swarm/role=verifier).
+	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+		Agent: "fast",
+		Debug: true,
+		Labels: map[string]string{
+			"ax-swarm/role": "verifier",
+			"ax.io/egress":  "none",
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(verifier): %v", err)
+	}
+
+	tasks.mu.Lock()
+	tk := tasks.tasks["default/"+SessionTaskName(sess.Id)]
+	gwCount := len(tasks.gateways)
+	tasks.mu.Unlock()
+	if tk == nil {
+		t.Fatalf("expected dedicated backing task (must not claim gateway-bound warm pool actor)")
+	}
+	if tk.GetSpec().GetGateway() != nil {
+		t.Fatalf("verifier task Gateway = %+v, want nil (zero egress)", tk.GetSpec().GetGateway())
+	}
+	if gwCount != 0 {
+		t.Fatalf("expected zero auto-created default gateways for zero-egress verifier, got %d", gwCount)
+	}
+	for _, ev := range tk.GetSpec().GetEnv() {
+		if ev.GetName() == "GEMINI_API_KEY" {
+			t.Fatalf("zero-egress verifier task must not receive GEMINI_API_KEY env var, got %v", tk.GetSpec().GetEnv())
+		}
+	}
+}

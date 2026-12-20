@@ -405,3 +405,132 @@ func TestMCPToolDiscoveryAndInvocationRoleGating(t *testing.T) {
 		t.Fatalf("resource exhausted HTTP %d (%s), want 429", code, string(raw))
 	}
 }
+
+func TestMCPStreamableHTTPProtocolCompatibility(t *testing.T) {
+	ctx := context.Background()
+	router := NewSwarmBoardRouter(SwarmBoardRouterOptions{})
+	t.Cleanup(func() { _ = router.Close() })
+
+	ctrl := &stubCoordinatorController{}
+	const (
+		swarmID   = "swarm-mcp-proto"
+		workerTok = "worker-proto-secret"
+		coordTok  = "coord-proto-secret"
+	)
+	if err := router.RegisterSwarmWithCoordinator(ctx, swarmID, workerTok, coordTok, ctrl); err != nil {
+		t.Fatalf("RegisterSwarmWithCoordinator: %v", err)
+	}
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	mcpURL := srv.URL + "/swarms/" + swarmID + "/mcp"
+
+	// 1. agy 1.5.32 probes server/discover before initialize; returning JSON-RPC -32601
+	// triggers its clean fallback to standard initialize.
+	code, raw := doTestJSON(t, http.MethodPost, mcpURL, coordTok, RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("0"),
+		Method:  "server/discover",
+		Params:  json.RawMessage(`{}`),
+	})
+	if code != http.StatusOK {
+		t.Fatalf("server/discover HTTP %d: %s", code, string(raw))
+	}
+	var discoverResp RPCResponse
+	if err := json.Unmarshal(raw, &discoverResp); err != nil || discoverResp.Error == nil || discoverResp.Error.Code != -32601 {
+		t.Fatalf("server/discover unexpected response: %s", string(raw))
+	}
+
+	// 2. initialize negotiates supported Streamable HTTP protocol versions (including 2025-11-25 used by agy 1.5.32).
+	for _, tc := range []struct {
+		reqVersion  string
+		wantVersion string
+	}{
+		{"2025-11-25", "2025-11-25"},
+		{"2025-03-26", "2025-03-26"},
+		{"2024-11-05", "2024-11-05"},
+		{"2099-01-01", "2024-11-05"},
+		{"", "2024-11-05"},
+	} {
+		params, _ := json.Marshal(map[string]any{"protocolVersion": tc.reqVersion})
+		code, raw = doTestJSON(t, http.MethodPost, mcpURL, coordTok, RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "initialize",
+			Params:  params,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("initialize(%q) HTTP %d: %s", tc.reqVersion, code, string(raw))
+		}
+		var initResp struct {
+			Result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &initResp); err != nil {
+			t.Fatalf("decode initialize(%q): %v", tc.reqVersion, err)
+		}
+		if initResp.Result.ProtocolVersion != tc.wantVersion {
+			t.Fatalf("initialize(%q) protocolVersion = %q, want %q", tc.reqVersion, initResp.Result.ProtocolVersion, tc.wantVersion)
+		}
+	}
+
+	// 3. Notifications (omitted id, null id, or notifications/* method) return 202 Accepted with empty body.
+	for _, body := range []map[string]any{
+		{"jsonrpc": "2.0", "method": "notifications/initialized"},
+		{"jsonrpc": "2.0", "id": nil, "method": "notifications/initialized"},
+		{"jsonrpc": "2.0", "method": "notifications/roots/list_changed"},
+	} {
+		code, raw = doTestJSON(t, http.MethodPost, mcpURL, coordTok, body)
+		if code != http.StatusAccepted || len(raw) != 0 {
+			t.Fatalf("notification %v = HTTP %d body=%q, want 202 empty", body, code, string(raw))
+		}
+	}
+
+	// 4. ping returns HTTP 200 JSON-RPC empty result.
+	code, raw = doTestJSON(t, http.MethodPost, mcpURL, coordTok, RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("2"),
+		Method:  "ping",
+	})
+	if code != http.StatusOK || !strings.Contains(string(raw), `"result":{}`) {
+		t.Fatalf("ping HTTP %d: %s", code, string(raw))
+	}
+
+	// 5. tools/call with null arguments works cleanly for optional-arg tools like ax_wait_workers.
+	code, raw = doTestJSON(t, http.MethodPost, mcpURL, coordTok, RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("3"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"ax_wait_workers","arguments":null}`),
+	})
+	var nullArgResp struct {
+		Result ToolCallResult `json:"result"`
+		Error  *RPCError      `json:"error"`
+	}
+	if code != http.StatusOK || json.Unmarshal(raw, &nullArgResp) != nil || nullArgResp.Error != nil ||
+		nullArgResp.Result.IsError || len(nullArgResp.Result.Content) == 0 ||
+		!strings.Contains(nullArgResp.Result.Content[0].Text, `"completed_count":1`) {
+		t.Fatalf("tools/call null args HTTP %d: %s", code, string(raw))
+	}
+
+	// 6. GET returns 405 with Allow header; DELETE returns 204 No Content.
+	req, err := http.NewRequest(http.MethodGet, mcpURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+coordTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "POST, DELETE" {
+		t.Fatalf("GET /mcp = HTTP %d Allow=%q, want 405 Allow=POST, DELETE", resp.StatusCode, resp.Header.Get("Allow"))
+	}
+
+	code, _ = doTestJSON(t, http.MethodDelete, mcpURL, coordTok, nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("DELETE /mcp = HTTP %d, want 204", code)
+	}
+}

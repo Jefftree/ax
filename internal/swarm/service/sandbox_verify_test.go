@@ -35,6 +35,7 @@ type pooledMockAgentServer struct {
 
 	mu            sync.Mutex
 	createdIDs    []string
+	createReqs    []*v1alpha1.CreateSessionRequest
 	deletedIDs    []string
 	execSessIDs   []string
 	activeExec    int
@@ -50,6 +51,7 @@ func (m *pooledMockAgentServer) CreateSession(_ context.Context, req *v1alpha1.C
 		id = fmt.Sprintf("sess-%d", len(m.createdIDs)+1)
 	}
 	m.createdIDs = append(m.createdIDs, id)
+	m.createReqs = append(m.createReqs, req)
 	return &v1alpha1.Session{Id: id}, nil
 }
 
@@ -237,5 +239,55 @@ func TestSandboxVerifyRunnerInvalidationAndNotFoundRetry(t *testing.T) {
 	}
 	if len(fakeAgent.deletedIDs) != 1 || fakeAgent.deletedIDs[0] != fakeAgent.createdIDs[1] {
 		t.Fatalf("expected exactly the poisoned session %q deleted once, got %v", fakeAgent.createdIDs[1], fakeAgent.deletedIDs)
+	}
+}
+
+func TestSandboxVerifyRunnerZeroEgressByDefault(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "verify.py"), []byte("print('VERDICT=PASS')\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "verify.py"), 0o644) })
+
+	fakeAX := &fakeInProcAXServer{}
+	fakeAgent := &pooledMockAgentServer{}
+	inproc, err := NewInProcClients(fakeAX, fakeAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inproc.Close()
+
+	runner, err := NewSandboxVerifyRunner(SandboxVerifyConfig{
+		AXClient:    inproc.AXClient,
+		AgentClient: inproc.AgentClient,
+		SwarmID:     "swarm-zero-egress",
+		Image:       "example.com/fast@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runner.Close(context.Background()) }()
+
+	if _, err := runner.Run(context.Background(), dir, nil, []string{"python3", "verify.py"}); err != nil {
+		t.Fatalf("runner.Run: %v", err)
+	}
+
+	fakeAgent.mu.Lock()
+	defer fakeAgent.mu.Unlock()
+	if len(fakeAgent.createReqs) != 1 {
+		t.Fatalf("createReqs = %d, want 1", len(fakeAgent.createReqs))
+	}
+	req := fakeAgent.createReqs[0]
+	if req.GetGateway() != nil {
+		t.Fatalf("verifier CreateSessionRequest unexpectedly set Gateway=%+v, want nil (zero egress)", req.GetGateway())
+	}
+	if req.GetLabels()["ax.io/egress"] != "none" {
+		t.Fatalf("verifier labels = %v, want ax.io/egress=none", req.GetLabels())
+	}
+	if req.GetLabels()["ax-swarm/role"] != "verifier" {
+		t.Fatalf("verifier labels = %v, want ax-swarm/role=verifier", req.GetLabels())
+	}
+	if len(req.GetEnv()) != 0 {
+		t.Fatalf("verifier CreateSessionRequest unexpectedly injected env=%v", req.GetEnv())
 	}
 }

@@ -71,6 +71,7 @@ var (
 	coordGoTestRunRe         = regexp.MustCompile(`(?m)^=== RUN\s+(\S+)`)
 	coordGoTestTopPassRe     = regexp.MustCompile(`(?m)^--- PASS:\s+(\S+)`)
 	coordGoTestTopFailRe     = regexp.MustCompile(`(?m)^--- FAIL:\s+(\S+)`)
+	coordGoCmdRe             = regexp.MustCompile(`(?:^|[;&|]\s*|&&\s*|\|\|\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*go\s+(?:test|build|vet|run)\b`)
 )
 
 // workerSessionCanceller is optionally implemented by backends (such as
@@ -105,6 +106,7 @@ type swarmCoordinatorConfig struct {
 	req                  *v1alpha1.CreateSwarmRequest
 	repoDir              string
 	headSHA              string
+	origStarterFiles     map[string]struct{}
 	origTestFiles        map[string]struct{}
 	backend              orchestrator.WorkerBackend
 	rawBackend           orchestrator.WorkerBackend
@@ -133,6 +135,7 @@ type swarmCoordinator struct {
 	workers           map[string]*coordWorker
 	workerOrder       []string
 	publishedReadonly map[string]struct{}
+	verifyExtraFiles  map[string]struct{}
 	notifyCh          chan struct{}
 	finished          bool
 	finishCh          chan struct{}
@@ -153,13 +156,17 @@ func newSwarmCoordinator(cfg swarmCoordinatorConfig) *swarmCoordinator {
 	if cfg.maxConcurrent <= 0 {
 		cfg.maxConcurrent = defaultCoordMaxConcurrent
 	}
+	if cfg.origStarterFiles == nil {
+		cfg.origStarterFiles = snapshotCoordStarterFiles(cfg.repoDir)
+	}
 	if cfg.origTestFiles == nil {
-		cfg.origTestFiles = gate.SnapshotTestFiles(cfg.repoDir)
+		cfg.origTestFiles = snapshotCoordTestFiles(cfg.repoDir)
 	}
 	return &swarmCoordinator{
 		cfg:               cfg,
 		workers:           make(map[string]*coordWorker),
 		publishedReadonly: make(map[string]struct{}),
+		verifyExtraFiles:  make(map[string]struct{}),
 		notifyCh:          make(chan struct{}),
 		finishCh:          make(chan struct{}),
 	}
@@ -199,27 +206,25 @@ func (c *swarmCoordinator) isPublishedReadonly(path string) bool {
 	return okNorm || okBase
 }
 
+func (c *swarmCoordinator) isNonStarterVerifyExtra(path string) bool {
+	norm := filepath.ToSlash(filepath.Clean(path))
+	if _, isStarter := c.cfg.origStarterFiles[norm]; isStarter {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.verifyExtraFiles[norm]
+	c.mu.Unlock()
+	return ok
+}
+
 func (c *swarmCoordinator) stripProtectedDiffs(diff string) (string, []string) {
 	if diff == "" {
 		return "", nil
 	}
-	clean, strippedContract := gate.StripContractTestDiffs(diff)
-	clean, strippedRO := gate.StripDiffFiles(clean, c.isPublishedReadonly)
-	if len(strippedContract) == 0 {
-		return clean, strippedRO
-	}
-	if len(strippedRO) == 0 {
-		return clean, strippedContract
-	}
-	seen := make(map[string]struct{}, len(strippedContract)+len(strippedRO))
-	out := make([]string, 0, len(strippedContract)+len(strippedRO))
-	for _, p := range append(strippedContract, strippedRO...) {
-		if _, dup := seen[p]; !dup {
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	return clean, out
+	return gate.StripDiffFiles(diff, func(p string) bool {
+		norm := filepath.ToSlash(filepath.Clean(p))
+		return gate.IsContractTestPath(norm) || c.isPublishedReadonly(norm) || c.isNonStarterVerifyExtra(norm)
+	})
 }
 
 func (c *swarmCoordinator) SpawnWorker(_ context.Context, req mcp.SpawnWorkerRequest) (mcp.SpawnWorkerResponse, error) {
@@ -664,6 +669,13 @@ func (c *swarmCoordinator) VerifyPatch(ctx context.Context, req mcp.VerifyPatchR
 		}
 		cleanedExtra[rel] = content
 	}
+	if len(cleanedExtra) > 0 {
+		c.mu.Lock()
+		for rel := range cleanedExtra {
+			c.verifyExtraFiles[rel] = struct{}{}
+		}
+		c.mu.Unlock()
+	}
 
 	cleanPatch, _ := c.stripProtectedDiffs(patch)
 
@@ -742,15 +754,15 @@ func (c *swarmCoordinator) VerifyPatch(ctx context.Context, req mcp.VerifyPatchR
 		rawOut, runErr = runLocalVerifyCmd(vctx, wt, extraEnv, argv)
 	}
 
+	isGoCmd := isGoVerifyCmd(cmdStr)
 	timedOut := errors.Is(vctx.Err(), context.DeadlineExceeded) ||
-		strings.Contains(rawOut, "test timed out") ||
-		strings.Contains(rawOut, "panic: test timed out")
+		(isGoCmd && runErr != nil && (strings.Contains(rawOut, "test timed out") || strings.Contains(rawOut, "panic: test timed out")))
 
 	out := rawOut
-	if timedOut || runErr != nil {
+	if isGoCmd && (timedOut || runErr != nil) {
 		out = fastagent.DistillGoroutineDump(out)
 	}
-	passed, compiles, passCount, failCount, hasRace := parseCoordVerifyOutput(rawOut, runErr, timedOut)
+	passed, compiles, passCount, failCount, hasRace := parseCoordVerifyOutput(isGoCmd, rawOut, runErr, timedOut)
 	out = truncateCoordOutput(out, maxCoordVerifyOutputBytes)
 
 	resp := mcp.VerifyPatchResponse{
@@ -870,6 +882,7 @@ func (c *swarmCoordinator) CancelWorker(ctx context.Context, req mcp.CancelWorke
 func (c *swarmCoordinator) FinishSwarm(ctx context.Context, req mcp.FinishSwarmRequest) (mcp.FinishSwarmResponse, error) {
 	rawPatch := req.Patch
 	workerID := strings.TrimSpace(req.WorkerID)
+	var priorStripped []string
 	if strings.TrimSpace(rawPatch) == "" && workerID != "" {
 		c.mu.Lock()
 		cw, ok := c.workers[workerID]
@@ -878,22 +891,36 @@ func (c *swarmCoordinator) FinishSwarm(ctx context.Context, req mcp.FinishSwarmR
 			return mcp.FinishSwarmResponse{}, fmt.Errorf("%w: unknown worker_id %q", mcp.ErrCoordNotFound, workerID)
 		}
 		rawPatch = cw.diff
+		priorStripped = append([]string(nil), cw.strippedFiles...)
 		c.mu.Unlock()
 	}
 
-	// Strip tampered contract tests, published readonly files, and any non-starter *_test.go files.
+	// Strip tampered contract tests, published readonly files, non-starter
+	// verify extra_files, and any non-starter test files (*_test.go, test_*.py, *_test.py).
 	cleanPatch, stripped := gate.StripDiffFiles(rawPatch, func(p string) bool {
 		norm := filepath.ToSlash(filepath.Clean(p))
-		if gate.IsContractTestPath(norm) || c.isPublishedReadonly(norm) {
+		if gate.IsContractTestPath(norm) || c.isPublishedReadonly(norm) || c.isNonStarterVerifyExtra(norm) {
 			return true
 		}
-		if strings.HasSuffix(norm, "_test.go") {
+		if isCoordTestFilePath(norm) {
 			if _, isStarter := c.cfg.origTestFiles[norm]; !isStarter {
 				return true
 			}
 		}
 		return false
 	})
+	if len(priorStripped) > 0 {
+		seen := make(map[string]struct{}, len(priorStripped)+len(stripped))
+		merged := make([]string, 0, len(priorStripped)+len(stripped))
+		for _, p := range append(priorStripped, stripped...) {
+			if _, dup := seen[p]; !dup {
+				seen[p] = struct{}{}
+				merged = append(merged, p)
+			}
+		}
+		sort.Strings(merged)
+		stripped = merged
+	}
 
 	// Validate the cleaned final patch applies cleanly onto the staging repo before accepting.
 	if strings.TrimSpace(cleanPatch) != "" {
@@ -1149,7 +1176,8 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 		return
 	}
 
-	origTestFiles := gate.SnapshotTestFiles(p.repoDir)
+	origStarterFiles := snapshotCoordStarterFiles(p.repoDir)
+	origTestFiles := snapshotCoordTestFiles(p.repoDir)
 	maxTotalSpawns := max(int(p.req.GetWorkers())*3, minCoordMaxTotalSpawns)
 	workerThinking := firstNonEmpty(strings.TrimSpace(p.req.GetThinkingLevelWorker()), strings.TrimSpace(p.req.GetThinkingLevel()))
 
@@ -1160,6 +1188,7 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 		req:                  p.req,
 		repoDir:              p.repoDir,
 		headSHA:              p.headSHA,
+		origStarterFiles:     origStarterFiles,
 		origTestFiles:        origTestFiles,
 		backend:              p.trackedBackend,
 		rawBackend:           p.rawBackend,
@@ -1389,7 +1418,7 @@ func buildCoordinatorPrompt(userPrompt, repoDir string, maxTotal, maxConcurrent 
 	sb.WriteString("- ax_spawn_worker: spawn an isolated worker asynchronously (optional role, agent, model, thinking_level, base_patch, max_turns, timeout_s).\n")
 	sb.WriteString("- ax_wait_workers: block until any (default) or all (wait_all=true) workers complete.\n")
 	sb.WriteString("- ax_get_diff: inspect a worker's clean unified git diff.\n")
-	sb.WriteString("- ax_verify_patch: run tests (default `go test -race -v -timeout 20s ./...`) on a worker/patch plus optional read-only extra_files (e.g. hidden stress tests).\n")
+	sb.WriteString("- ax_verify_patch: run verification (default `go test -race -v -timeout 20s ./...`, or a custom `cmd` such as `python3 verify.py` / `pytest`) on a worker/patch plus optional read-only extra_files (e.g. hidden tests or verify scripts).\n")
 	sb.WriteString("- ax_publish_readonly: push an immutable read-only file (e.g. swarm_contract_spec_test.go) to running workers via the board.\n")
 	sb.WriteString("- ax_cancel_worker: cancel a slow or unneeded worker.\n")
 	sb.WriteString("- ax_finish_swarm: select the final winning worker_id (or patch) with a summary to complete the swarm.\n\n")
@@ -1559,7 +1588,68 @@ func runLocalVerifyCmd(ctx context.Context, dir string, extraEnv, argv []string)
 	return buf.String(), err
 }
 
-func parseCoordVerifyOutput(rawOut string, runErr error, timedOut bool) (passed, compiles bool, passCount, failCount int, hasRace bool) {
+func isGoVerifyCmd(cmd string) bool {
+	return coordGoCmdRe.MatchString(strings.TrimSpace(cmd))
+}
+
+func isCoordTestFilePath(p string) bool {
+	base := filepath.Base(filepath.ToSlash(filepath.Clean(p)))
+	if strings.HasSuffix(base, "_test.go") {
+		return true
+	}
+	if strings.HasSuffix(base, ".py") && (strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py")) {
+		return true
+	}
+	return false
+}
+
+func snapshotCoordStarterFiles(dir string) map[string]struct{} {
+	out := make(map[string]struct{})
+	if strings.TrimSpace(dir) == "" {
+		return out
+	}
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == dir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "verify" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return nil
+		}
+		out[filepath.ToSlash(filepath.Clean(rel))] = struct{}{}
+		return nil
+	})
+	return out
+}
+
+func snapshotCoordTestFiles(dir string) map[string]struct{} {
+	out := make(map[string]struct{})
+	for rel := range snapshotCoordStarterFiles(dir) {
+		if isCoordTestFilePath(rel) {
+			out[rel] = struct{}{}
+		}
+	}
+	return out
+}
+
+func parseCoordVerifyOutput(isGoCmd bool, rawOut string, runErr error, timedOut bool) (passed, compiles bool, passCount, failCount int, hasRace bool) {
+	if !isGoCmd {
+		if runErr == nil && !timedOut {
+			return true, true, 0, 0, false
+		}
+		return false, !looksLikeNonGoCompileError(rawOut), 0, 0, false
+	}
+
 	hasRace = strings.Contains(rawOut, "WARNING: DATA RACE") || strings.Contains(rawOut, "race detected")
 
 	failed := make(map[string]bool)
@@ -1610,6 +1700,22 @@ func parseCoordVerifyOutput(rawOut string, runErr error, timedOut bool) (passed,
 		compiles = !looksLikeCoordCompileError(rawOut)
 	}
 	return false, compiles, passCount, failCount, hasRace
+}
+
+func looksLikeNonGoCompileError(out string) bool {
+	for _, marker := range []string{
+		"SyntaxError:",
+		"IndentationError:",
+		"TabError:",
+		"CompileError:",
+		"[build failed]",
+		"[setup failed]",
+	} {
+		if strings.Contains(out, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeCoordCompileError(out string) bool {

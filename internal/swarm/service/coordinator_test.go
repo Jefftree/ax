@@ -24,7 +24,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -549,5 +551,289 @@ func TestCoordinatorVerifyPatchTimeoutDistillAndCap(t *testing.T) {
 	}
 	if len(resp.Output) > maxCoordVerifyOutputBytes {
 		t.Fatalf("output length %d exceeded 8 KB cap (%d)", len(resp.Output), maxCoordVerifyOutputBytes)
+	}
+}
+
+func TestCoordinatorNonGoPythonVerifyPatchAndFinishSwarm(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed on host")
+	}
+
+	pythonStarterFiles := []*v1alpha1.File{
+		{
+			Path:    "wordcount.py",
+			Content: "def count_words(text: str) -> int:\n    return 0\n",
+		},
+		{
+			Path:    "test_wordcount.py",
+			Content: "from wordcount import count_words\n\ndef test_basic():\n    assert count_words('hello world') == 2\n",
+		},
+	}
+
+	// Hidden verifier script for a non-Go Python wordcount hidden-test repair workflow:
+	// writes VERDICT=PASS / VERDICT=FAIL and exits 0 / 1.
+	verifyPy := `import sys
+from wordcount import count_words
+
+sample = "alpha beta race detected test timed out"
+got = count_words(sample)
+if got != 7:
+    print("goroutine 1 [running]:")
+    print(f"VERDICT=FAIL expected=7 got={got}")
+    sys.exit(1)
+print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
+`
+
+	repoDir := t.TempDir()
+	if err := materializeFiles(repoDir, pythonStarterFiles); err != nil {
+		t.Fatalf("materialize python repo: %v", err)
+	}
+	ctx := context.Background()
+	headSHA, err := initGitBaseline(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("init git baseline: %v", err)
+	}
+
+	var extraPermOK atomic.Bool
+	coord := newSwarmCoordinator(swarmCoordinatorConfig{
+		swarmCtx:     ctx,
+		req:          &v1alpha1.CreateSwarmRequest{Id: "py-wordcount", Workers: 2},
+		repoDir:      repoDir,
+		headSHA:      headSHA,
+		board:        board.NewMemoryStore(),
+		defaultAgent: "fast",
+		verifyRunner: func(vctx context.Context, dir string, extraEnv, argv []string) (string, error) {
+			if info, statErr := os.Stat(filepath.Join(dir, "verify.py")); statErr == nil && info.Mode().Perm() == 0o444 {
+				extraPermOK.Store(true)
+			}
+			return runLocalVerifyCmd(vctx, dir, extraEnv, argv)
+		},
+	})
+
+	// 1. Failing non-Go verification (exit 1, VERDICT=FAIL) must set passed=false,
+	// compiles=true, timed_out=false, and preserve stdout without DistillGoroutineDump mangling.
+	failPatch := `diff --git a/wordcount.py b/wordcount.py
+--- a/wordcount.py
++++ b/wordcount.py
+@@ -1,2 +1,2 @@
+ def count_words(text: str) -> int:
+-    return 0
++    return 1
+`
+	failResp, err := coord.VerifyPatch(ctx, mcp.VerifyPatchRequest{
+		Patch:      failPatch,
+		ExtraFiles: map[string]string{"verify.py": verifyPy},
+		Cmd:        "python3 verify.py",
+		TimeoutS:   15,
+	})
+	if err != nil {
+		t.Fatalf("VerifyPatch fail case error: %v", err)
+	}
+	if failResp.Passed || !failResp.Compiles || failResp.TimedOut || failResp.HasRace {
+		t.Fatalf("unexpected failResp flags: %+v", failResp)
+	}
+	if !strings.Contains(failResp.Output, "VERDICT=FAIL expected=7 got=1") || !strings.Contains(failResp.Output, "goroutine 1 [running]:") {
+		t.Fatalf("expected verbatim non-Go stdout without goroutine distillation, got:\n%s", failResp.Output)
+	}
+	if !extraPermOK.Load() {
+		t.Fatal("expected verify.py extra_files to be materialized with 0444 permissions")
+	}
+
+	// 2. Python syntax error must set passed=false, compiles=false.
+	syntaxErrPatch := `diff --git a/wordcount.py b/wordcount.py
+--- a/wordcount.py
++++ b/wordcount.py
+@@ -1,2 +1,2 @@
+-def count_words(text: str) -> int:
++def count_words(text: str -> int:
+     return 0
+`
+	synResp, err := coord.VerifyPatch(ctx, mcp.VerifyPatchRequest{
+		Patch:      syntaxErrPatch,
+		ExtraFiles: map[string]string{"verify.py": verifyPy},
+		Cmd:        "python3 verify.py",
+		TimeoutS:   15,
+	})
+	if err != nil {
+		t.Fatalf("VerifyPatch syntax error case: %v", err)
+	}
+	if synResp.Passed || synResp.Compiles {
+		t.Fatalf("expected Passed=false Compiles=false on Python SyntaxError, got %+v", synResp)
+	}
+
+	// 3. Passing non-Go verification (exit 0 with arbitrary stdout VERDICT=PASS test_rmse=0.1180,
+	// even mentioning "race detected" / "test timed out" in stdout) must set passed=true,
+	// compiles=true, timed_out=false, has_race=false.
+	passPatch := `diff --git a/wordcount.py b/wordcount.py
+--- a/wordcount.py
++++ b/wordcount.py
+@@ -1,2 +1,2 @@
+ def count_words(text: str) -> int:
+-    return 0
++    return len(text.split())
+`
+	passResp, err := coord.VerifyPatch(ctx, mcp.VerifyPatchRequest{
+		Patch:      passPatch,
+		ExtraFiles: map[string]string{"verify.py": verifyPy},
+		Cmd:        "python3 verify.py",
+		TimeoutS:   15,
+	})
+	if err != nil {
+		t.Fatalf("VerifyPatch pass case error: %v", err)
+	}
+	if !passResp.Passed || !passResp.Compiles || passResp.TimedOut || passResp.HasRace || passResp.Error != "" {
+		t.Fatalf("expected Passed=true Compiles=true TimedOut=false HasRace=false, got %+v", passResp)
+	}
+	if !strings.Contains(passResp.Output, "VERDICT=PASS test_rmse=0.1180") {
+		t.Fatalf("expected VERDICT=PASS stdout, got %q", passResp.Output)
+	}
+
+	// 4. End-to-end non-Go coordinator swarm (no go.mod!):
+	// PublishReadonly + VerifyPatch(extra_files=verify.py) + FinishSwarm stripping
+	// verify.py (extra_files), spec_contract.txt (publishedReadonly), and test_scratch.py (non-starter test),
+	// while keeping wordcount.py and starter test_wordcount.py cleanly!
+	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
+	t.Cleanup(func() { _ = router.Close() })
+	boardSrv := httptest.NewServer(router)
+	t.Cleanup(boardSrv.Close)
+
+	var e2eExtraPermOK atomic.Bool
+	backend := &coordTestBackend{}
+	backend.fn = func(wctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		switch task.WorkerID {
+		case "coordinator":
+			var sp mcp.SpawnWorkerResponse
+			if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
+				WorkerID: "w-py",
+				Prompt:   "Fix count_words in wordcount.py",
+			}, &sp); code != http.StatusOK {
+				return orchestrator.WorkerResult{}, fmt.Errorf("spawn w-py failed: %d", code)
+			}
+			var pub mcp.PublishReadonlyResponse
+			if code := coordPostJSON(t, task.CoordURL+"/publish_readonly", task.CoordToken, mcp.PublishReadonlyRequest{
+				Filename: "spec_contract.txt",
+				Content:  "count_words splits on whitespace\n",
+			}, &pub); code != http.StatusOK || !pub.Published {
+				return orchestrator.WorkerResult{}, fmt.Errorf("publish_readonly failed: %d %+v", code, pub)
+			}
+			var wr mcp.WaitWorkersResponse
+			if code := coordPostJSON(t, task.CoordURL+"/wait_workers", task.CoordToken, mcp.WaitWorkersRequest{
+				WaitAll:  true,
+				TimeoutS: 15,
+			}, &wr); code != http.StatusOK || wr.CompletedCount != 1 {
+				return orchestrator.WorkerResult{}, fmt.Errorf("wait_workers failed: %d %+v", code, wr)
+			}
+			var vr mcp.VerifyPatchResponse
+			if code := coordPostJSON(t, task.CoordURL+"/verify_patch", task.CoordToken, mcp.VerifyPatchRequest{
+				WorkerID:   "w-py",
+				ExtraFiles: map[string]string{"verify.py": verifyPy},
+				Cmd:        "python3 verify.py",
+				TimeoutS:   15,
+			}, &vr); code != http.StatusOK || !vr.Passed || !vr.Compiles || vr.TimedOut {
+				return orchestrator.WorkerResult{}, fmt.Errorf("verify_patch python failed: %d %+v", code, vr)
+			}
+			var fin mcp.FinishSwarmResponse
+			if code := coordPostJSON(t, task.CoordURL+"/finish_swarm", task.CoordToken, mcp.FinishSwarmRequest{
+				WorkerID: "w-py",
+				Summary:  "VERDICT=PASS wordcount fixed",
+			}, &fin); code != http.StatusOK || !fin.Finished {
+				return orchestrator.WorkerResult{}, fmt.Errorf("finish_swarm python failed: %d %+v", code, fin)
+			}
+			for _, wantStripped := range []string{"verify.py", "spec_contract.txt", "test_scratch.py"} {
+				if !slices.Contains(fin.StrippedFiles, wantStripped) {
+					return orchestrator.WorkerResult{}, fmt.Errorf("finish_swarm StrippedFiles=%v missing %q", fin.StrippedFiles, wantStripped)
+				}
+			}
+			return orchestrator.WorkerResult{Summary: "done", Tokens: 100}, nil
+
+		case "w-py":
+			// Legitimate fix + starter test update + attempts to write extra_files, publishedReadonly, and non-starter test.
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "wordcount.py"), []byte("def count_words(text: str) -> int:\n    return len(text.split())\n"), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "test_wordcount.py"), []byte("from wordcount import count_words\n\ndef test_basic():\n    assert count_words('hello world') == 2\n    assert count_words('') == 0\n"), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "verify.py"), []byte("print('VERDICT=PASS cheated')\n"), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "spec_contract.txt"), []byte("tampered\n"), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			if err := os.WriteFile(filepath.Join(task.WorkDir, "test_scratch.py"), []byte("def test_tmp():\n    assert True\n"), 0o644); err != nil {
+				return orchestrator.WorkerResult{}, err
+			}
+			return orchestrator.WorkerResult{Summary: "fixed wordcount", Tokens: 200}, nil
+
+		default:
+			return orchestrator.WorkerResult{}, fmt.Errorf("unexpected worker %q", task.WorkerID)
+		}
+	}
+
+	svc := New(Options{
+		Store:              NewMemorySwarmStore(),
+		BoardRouter:        router,
+		LiveBoardPublicURL: boardSrv.URL,
+		TempBaseDir:        t.TempDir(),
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+			return backend, nil, nil
+		},
+		VerifyRunnerFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (gate.VerifyRunner, func(context.Context) error, error) {
+			return func(vctx context.Context, dir string, extraEnv, argv []string) (string, error) {
+				if info, statErr := os.Stat(filepath.Join(dir, "verify.py")); statErr == nil && info.Mode().Perm() == 0o444 {
+					e2eExtraPermOK.Store(true)
+				}
+				return runLocalVerifyCmd(vctx, dir, extraEnv, argv)
+			}, nil, nil
+		},
+	})
+	cl := startTestSwarmGRPCServer(t, svc)
+
+	e2eCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	created, err := cl.CreateSwarm(e2eCtx, &v1alpha1.CreateSwarmRequest{
+		Id:     "swarm-py-e2e",
+		Prompt: "Fix count_words in wordcount.py",
+		Mode:   "coordinator",
+		Files:  pythonStarterFiles,
+	})
+	if err != nil {
+		t.Fatalf("CreateSwarm python: %v", err)
+	}
+	stream, err := cl.StreamSwarmEvents(e2eCtx, &v1alpha1.StreamSwarmEventsRequest{Id: created.GetId()})
+	if err != nil {
+		t.Fatalf("StreamSwarmEvents: %v", err)
+	}
+	var lastState v1alpha1.SwarmState
+	for {
+		ev, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("stream.Recv: %v", recvErr)
+		}
+		lastState = ev.GetState()
+	}
+	if lastState != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		sw, _ := cl.GetSwarm(e2eCtx, &v1alpha1.GetSwarmRequest{Id: created.GetId()})
+		t.Fatalf("final state = %v (err=%q), want SUCCEEDED", lastState, sw.GetError())
+	}
+	if !e2eExtraPermOK.Load() {
+		t.Fatal("expected e2e verify.py to be materialized 0444 after patch apply")
+	}
+
+	diffResp, err := cl.GetSwarmDiff(e2eCtx, &v1alpha1.GetSwarmDiffRequest{Id: created.GetId()})
+	if err != nil {
+		t.Fatalf("GetSwarmDiff: %v", err)
+	}
+	diff := diffResp.GetDiff()
+	if !strings.Contains(diff, "return len(text.split())") || !strings.Contains(diff, "test_wordcount.py") {
+		t.Fatalf("final diff missing expected wordcount.py / starter test_wordcount.py changes:\n%s", diff)
+	}
+	for _, forbidden := range []string{"verify.py", "spec_contract.txt", "test_scratch.py"} {
+		if strings.Contains(diff, forbidden) {
+			t.Fatalf("final diff leaked stripped file %q:\n%s", forbidden, diff)
+		}
 	}
 }

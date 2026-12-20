@@ -546,6 +546,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	if fidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
 		fidelity = s.defaultSnapshotFidelity
 	}
+	zeroEgress := isZeroEgressSession(req)
 	reqGatewayName := profile.gatewayName
 	if req.GetGateway() != nil && req.GetGateway().GetName() != "" {
 		reqGatewayName = req.GetGateway().GetName()
@@ -553,10 +554,12 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 
 	// Fast path: claim a pre-booted RUNNING standby fast-agent actor from the
 	// warm pool when the request has matching image/gateway and no workspace,
-	// source_tag, custom command, custom env, or custom resources.
+	// source_tag, custom command, custom env, or custom resources. Never claim
+	// a gateway-bound warm actor for a zero-egress session (e.g. verifiers).
 	var claimed warmActor
 	var claimedFromPool bool
 	if s.pool != nil &&
+		!zeroEgress &&
 		profile.name == "fast" &&
 		req.GetSourceTag() == "" &&
 		req.GetWorkspace().GetName() == "" &&
@@ -630,16 +633,23 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		}
 	}
 	var gwRef *v1alpha1.GatewayRef
-	if req.GetGateway() != nil {
+	switch {
+	case req.GetGateway() != nil && req.GetGateway().GetName() != "":
 		gwRef = req.GetGateway()
-	} else {
+	case zeroEgress:
+		// Leave gwRef nil so Substrate attaches no EgressPolicy (zero egress).
+	default:
 		if err := s.ensureDefaultGateway(ctx, atespace, profile); err != nil {
 			_ = s.store.DeleteSession(context.WithoutCancel(ctx), atespace, id)
 			return nil, err
 		}
 		gwRef = &v1alpha1.GatewayRef{Name: profile.gatewayName}
 	}
-	envVars := mergeSessionEnv(profile.envVar, req.GetEnv())
+	apiKeyEnvVar := profile.envVar
+	if zeroEgress {
+		apiKeyEnvVar = ""
+	}
+	envVars := mergeSessionEnv(apiKeyEnvVar, req.GetEnv())
 	task := &v1alpha1.Task{
 		ApiVersion: v1alpha1.APIVersion,
 		Kind:       v1alpha1.KindTask,
@@ -673,14 +683,27 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	return rec.Session, nil
 }
 
+// isZeroEgressSession reports whether req requests a network-isolated session
+// (such as a swarm verifier) that must run with no egress Gateway and no API
+// key placeholder injected.
+func isZeroEgressSession(req *v1alpha1.CreateSessionRequest) bool {
+	if req.GetGateway() != nil && req.GetGateway().GetName() != "" {
+		return false
+	}
+	labels := req.GetLabels()
+	return labels["ax.io/egress"] == "none" || labels["ax-swarm/role"] == "verifier"
+}
+
 func mergeSessionEnv(apiKeyEnvVar string, extra []*v1alpha1.EnvVar) []*v1alpha1.EnvVar {
 	out := make([]*v1alpha1.EnvVar, 0, len(extra)+1)
 	seen := make(map[string]struct{}, len(extra)+1)
 	// The egress Gateway replaces the API key header with the real Secret
 	// outside the sandbox; the placeholder enables API-key auth in the harness
 	// without exposing credentials inside the sandbox.
-	out = append(out, &v1alpha1.EnvVar{Name: apiKeyEnvVar, Value: "placeholder"})
-	seen[apiKeyEnvVar] = struct{}{}
+	if apiKeyEnvVar != "" {
+		out = append(out, &v1alpha1.EnvVar{Name: apiKeyEnvVar, Value: "placeholder"})
+		seen[apiKeyEnvVar] = struct{}{}
+	}
 	for _, ev := range extra {
 		if ev == nil || ev.GetName() == "" {
 			continue

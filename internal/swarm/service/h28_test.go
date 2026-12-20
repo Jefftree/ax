@@ -288,7 +288,9 @@ func TestH28SandboxVerifyTransientCrashRetryAndDynamicTTL(t *testing.T) {
 		})
 		defer svc.Close()
 
-		vr, closeVR, err := svc.defaultVerifyRunnerFactory(context.Background(), "swarm-ttl-1", &v1alpha1.CreateSwarmRequest{})
+		vr, closeVR, err := svc.defaultVerifyRunnerFactory(context.Background(), "swarm-ttl-1", &v1alpha1.CreateSwarmRequest{
+			Gateway: "gemini-gw",
+		})
 		if err != nil {
 			t.Fatalf("defaultVerifyRunnerFactory: %v", err)
 		}
@@ -304,8 +306,11 @@ func TestH28SandboxVerifyTransientCrashRetryAndDynamicTTL(t *testing.T) {
 		if req.GetTtlSeconds() != 1020 {
 			t.Fatalf("verifier session TtlSeconds = %d, want 1020 (900s + 120s buffer)", req.GetTtlSeconds())
 		}
-		if req.GetGateway().GetName() != "gemini-gw" {
-			t.Fatalf("verifier session Gateway = %q, want gemini-gw", req.GetGateway().GetName())
+		if req.GetGateway() != nil {
+			t.Fatalf("verifier session Gateway = %+v, want nil (zero egress by default)", req.GetGateway())
+		}
+		if req.GetLabels()["ax.io/egress"] != "none" || req.GetLabels()["ax-swarm/role"] != "verifier" {
+			t.Fatalf("verifier session labels = %v, want ax.io/egress=none and ax-swarm/role=verifier", req.GetLabels())
 		}
 	})
 }

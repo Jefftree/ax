@@ -1396,6 +1396,9 @@ func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, 
 			fidelity = parsed
 		}
 	}
+	// Verifier sessions run zero-egress (Gateway: "") by default so untrusted
+	// candidate code evaluated during verification cannot exfiltrate hidden
+	// tests or make external network calls.
 	runner, err := NewSandboxVerifyRunner(SandboxVerifyConfig{
 		AXClient:         s.opts.InProc.AXClient,
 		AgentClient:      s.opts.InProc.AgentClient,
@@ -1403,7 +1406,6 @@ func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, 
 		SwarmID:          swarmID,
 		Image:            image,
 		WorkspaceName:    strings.TrimSpace(req.GetWorkspaceName()),
-		Gateway:          firstNonEmpty(strings.TrimSpace(req.GetGateway()), s.opts.DefaultGateway),
 		Agent:            "fast",
 		SnapshotFidelity: fidelity,
 		TTLSeconds:       axbackend.ComputeSessionTTLSeconds(resolveRequestMaxWall(req, s.defaultTimeout)),

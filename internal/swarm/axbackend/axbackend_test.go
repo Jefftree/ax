@@ -1540,10 +1540,19 @@ func TestAXBackendAgyACPModelGuard(t *testing.T) {
 		{"agy", "gemini-pro-latest", ""},
 		{"agy", "gemini-4-neon", ""},
 		{"agy", "models/gemini-3-flash-preview", ""},
+		// Effort tiers rejected by agy 1.5.32 session/set_model (-32602 Unknown model ID).
+		{"agy", "gemini-3.8-flash-minimal", ""},
+		{"agy", "gemini-3.8-flash-xhigh", ""},
+		{"agy", "gemini-4-neon-max", ""},
+		{"agy", "gemini-3.1-pro-medium", ""},
+		{"agy", "gemini-3.1-pro-xhigh", ""},
 		// Valid agy ACP effort-suffixed IDs preserved verbatim.
 		{"agy", "gemini-3.1-pro-low", "gemini-3.1-pro-low"},
+		{"agy", "gemini-3.1-pro-high", "gemini-3.1-pro-high"},
+		{"agy", "gemini-3.8-flash-low", "gemini-3.8-flash-low"},
 		{"agy", "gemini-3.8-flash-medium", "gemini-3.8-flash-medium"},
 		{"agy", "gemini-4-neon-low", "gemini-4-neon-low"},
+		{"agy", "gemini-4-neon-xhigh", "gemini-4-neon-xhigh"},
 		{"agy", "gemini-4-carbon-low", "gemini-4-carbon-low"},
 		// fast preserves all REST IDs untouched.
 		{"fast", "gemini-3-flash-preview", "gemini-3-flash-preview"},

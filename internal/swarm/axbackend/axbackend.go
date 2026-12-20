@@ -831,7 +831,9 @@ func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
 // agy ACP requires effort-suffixed Gemini 3/4 IDs (e.g. gemini-3.1-pro-low,
 // gemini-3.8-flash-medium, gemini-4-neon-low, gemini-4-carbon-low) and rejects
 // Gemini REST-only IDs (gemini-3-flash-preview, gemini-2.5-*, *-latest, or
-// bare Gemini IDs without an effort suffix).
+// bare Gemini IDs without an effort suffix) as well as effort tiers that agy
+// rejects with -32602 Unknown model ID (such as -minimal, -max, or
+// gemini-3.1-pro-medium).
 func isAgyACPModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
 	if lower == "" || strings.HasPrefix(lower, "models/") {
@@ -845,12 +847,23 @@ func isAgyACPModel(model string) bool {
 			return false
 		}
 	}
-	for _, suffix := range []string{"-preview", "-latest", "-exp"} {
+	for _, suffix := range []string{"-preview", "-latest", "-exp", "-minimal", "-max"} {
 		if strings.HasSuffix(lower, suffix) {
 			return false
 		}
 	}
-	for _, effort := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max"} {
+	if strings.HasPrefix(lower, "gemini-3.1-pro-") {
+		return lower == "gemini-3.1-pro-low" || lower == "gemini-3.1-pro-high"
+	}
+	if strings.HasPrefix(lower, "gemini-3.") && strings.Contains(lower, "-flash-") {
+		for _, effort := range []string{"-low", "-medium", "-high"} {
+			if strings.HasSuffix(lower, effort) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, effort := range []string{"-low", "-medium", "-high", "-xhigh"} {
 		if strings.HasSuffix(lower, effort) {
 			return true
 		}

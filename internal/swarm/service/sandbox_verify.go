@@ -45,9 +45,10 @@ const (
 	sandboxVerifyDiscardDeleteTimeout = 10 * time.Second
 
 	sandboxVerifyScript = `set -e
+chmod -R u+w /tmp/verify-* 2>/dev/null || true
 rm -rf /tmp/verify-*
 VERDIR=$(mktemp -d /tmp/verify-XXXXXX)
-cleanup() { rm -rf "$VERDIR"; }
+cleanup() { chmod -R u+w "$VERDIR" 2>/dev/null || true; rm -rf "$VERDIR"; }
 trap cleanup EXIT
 tar -xzf - -C "$VERDIR"
 cd "$VERDIR"
@@ -60,12 +61,14 @@ exit "$rc"`
 // verification commands inside ephemeral debug-enabled AgentService sessions
 // via ExecSession (so ax-server does not need a local Go/gcc toolchain).
 type SandboxVerifyConfig struct {
-	AXClient         v1alpha1.AXClient
-	AgentClient      v1alpha1.AgentServiceClient
-	Atespace         string
-	SwarmID          string
-	Image            string
-	WorkspaceName    string
+	AXClient      v1alpha1.AXClient
+	AgentClient   v1alpha1.AgentServiceClient
+	Atespace      string
+	SwarmID       string
+	Image         string
+	WorkspaceName string
+	// Gateway optionally attaches an egress Gateway to verifier sessions. Leave
+	// empty (default) for zero-egress isolation (no external network, no API keys).
 	Gateway          string
 	Agent            string
 	SnapshotFidelity ateapipb.SnapshotFidelity
@@ -273,11 +276,18 @@ func (r *SandboxVerifyRunner) checkoutSession(ctx context.Context) (string, erro
 		}
 	}
 	idle := int32(60)
+	labels := map[string]string{
+		"ax-swarm/role":  "verifier",
+		"ax-swarm/swarm": r.cfg.SwarmID,
+	}
+	if r.cfg.Gateway == "" {
+		labels["ax.io/egress"] = "none"
+	}
 	req := &v1alpha1.CreateSessionRequest{
 		Atespace:           r.cfg.Atespace,
 		Agent:              r.cfg.Agent,
 		SessionId:          uuid.NewString(),
-		Labels:             map[string]string{"ax-swarm/role": "verifier", "ax-swarm/swarm": r.cfg.SwarmID},
+		Labels:             labels,
 		IdleSuspendSeconds: &idle,
 		SnapshotFidelity:   r.cfg.SnapshotFidelity,
 		Debug:              true,

@@ -289,10 +289,11 @@ func (s *Server) callTool(ctx context.Context, params ToolCallParams) ToolCallRe
 }
 
 func unmarshalArgs(raw json.RawMessage, dst any) error {
-	if len(raw) == 0 {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
 		return nil
 	}
-	return json.Unmarshal(raw, dst)
+	return json.Unmarshal([]byte(trimmed), dst)
 }
 
 func currentHead(ctx context.Context, dir string) string {

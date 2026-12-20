@@ -490,6 +490,7 @@ func (s *HTTPServer) handleMCPUnsupportedMethod(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	w.Header().Set("Allow", "POST, DELETE")
 	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed; use POST for MCP JSON-RPC"})
 }
 
@@ -523,7 +524,7 @@ func (s *HTTPServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": "2024-11-05",
+				"protocolVersion": negotiateMCPProtocolVersion(req.Params),
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "ax-swarm", "version": "0.1.0"},
 			},
@@ -570,7 +571,7 @@ func (s *HTTPServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Result:  res,
 		})
 	default:
-		if len(req.ID) == 0 {
+		if isJSONRPCNotificationID(req.ID) || strings.HasPrefix(req.Method, "notifications/") {
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
@@ -580,6 +581,24 @@ func (s *HTTPServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Error:   &RPCError{Code: -32601, Message: "method not found: " + req.Method},
 		})
 	}
+}
+
+func negotiateMCPProtocolVersion(raw json.RawMessage) string {
+	var p struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &p) == nil {
+		switch v := strings.TrimSpace(p.ProtocolVersion); v {
+		case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+			return v
+		}
+	}
+	return "2024-11-05"
+}
+
+func isJSONRPCNotificationID(id json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(id))
+	return trimmed == "" || trimmed == "null"
 }
 
 func (s *HTTPServer) callMCPTool(ctx context.Context, role AuthRole, params ToolCallParams) ToolCallResult {
