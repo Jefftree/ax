@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -44,17 +45,18 @@ const (
 	DefaultChunkTimeout                = 45 * time.Second
 	DefaultMaxTurnDuration             = 120 * time.Second
 
-	defaultMaxHTTPRetries      = 2
-	defaultMaxTimeoutRetries   = 1
-	defaultMaxRateLimitRetries = 5
-	fallbackRateLimitThreshold = 2
-	defaultRetryBaseDelay      = 500 * time.Millisecond
-	defaultRateLimitBaseDelay  = 2 * time.Second
-	maxRetryDelay              = 15 * time.Second
-	maxRateLimitDelay          = 30 * time.Second
-	maxRetryAfterDelay         = 60 * time.Second
-	maxErrorBodyBytes          = 4096
-	maxSSETokenBytes           = 4 * 1024 * 1024
+	defaultMaxHTTPRetries       = 2
+	defaultMaxTimeoutRetries    = 1
+	defaultMaxRateLimitRetries  = 5
+	fallbackRateLimitThreshold  = 2
+	defaultRetryBaseDelay       = 500 * time.Millisecond
+	defaultRateLimitBaseDelay   = 2 * time.Second
+	maxRetryDelay               = 15 * time.Second
+	maxRateLimitDelay           = 30 * time.Second
+	maxRetryAfterDelay          = 60 * time.Second
+	maxErrorBodyBytes           = 4096
+	maxSSETokenBytes            = 4 * 1024 * 1024
+	maxFallbackToolSummaryChars = 2000
 )
 
 var (
@@ -391,7 +393,7 @@ func (c *Client) buildRequest(model, systemPrompt string, contents []Content, to
 			IncludeThoughts: true,
 		}
 	}
-	reqContents := stripThoughtParts(contents, stripThoughtBefore)
+	reqContents := sanitizeContentsForFallback(contents, stripThoughtBefore)
 	reqBody := GenerateRequest{
 		Contents:         reqContents,
 		Tools:            tools,
@@ -415,44 +417,180 @@ func (c *Client) buildRequest(model, systemPrompt string, contents []Content, to
 	return payload, endpoint, nil
 }
 
-// stripThoughtParts returns a shallow copy of contents where turns before limit
-// have Thought: true parts dropped and ThoughtSignature cleared so switching
-// Gemini models mid-conversation never fails with 400 thought-signature mismatch.
-func stripThoughtParts(contents []Content, limit int) []Content {
+// sanitizeContentsForFallback returns a new contents slice safe to send after
+// switching Gemini models mid-conversation. It preserves Turn-0 (contents[0],
+// the original user task prompt) verbatim, drops Thought parts and clears
+// ThoughtSignature on prior turns before limit, converts any prior turns before
+// limit containing functionCall/functionResponse parts into plain-text
+// summaries (capped at maxFallbackToolSummaryChars per tool call/result) so
+// strict Gemini 3 models never return HTTP 400 on unsigned functionCall parts,
+// enforces strict alternating user/model roles (merging adjacent same-role text
+// turns), and guarantees the returned history ends on a user turn. It never
+// mutates caller's contents slice.
+func sanitizeContentsForFallback(contents []Content, limit int) []Content {
 	if limit <= 0 || len(contents) == 0 {
 		return contents
 	}
 	if limit > len(contents) {
 		limit = len(contents)
 	}
-	out := make([]Content, len(contents))
-	copy(out, contents)
-	for i := 0; i < limit; i++ {
-		parts := out[i].Parts
-		cleaned := make([]Part, 0, len(parts))
-		changed := false
-		for _, p := range parts {
+
+	out := make([]Content, 0, len(contents)+1)
+	out = append(out, Content{
+		Role:  contents[0].Role,
+		Parts: append([]Part(nil), contents[0].Parts...),
+	})
+
+	appendSanitized := func(role string, parts []Part) {
+		if len(parts) == 0 {
+			return
+		}
+		if len(out) > 0 && normalizeContentRole(out[len(out)-1].Role) == normalizeContentRole(role) {
+			out[len(out)-1].Parts = append(out[len(out)-1].Parts, parts...)
+			return
+		}
+		out = append(out, Content{
+			Role:  role,
+			Parts: parts,
+		})
+	}
+
+	for i := 1; i < limit; i++ {
+		c := contents[i]
+		role := normalizeContentRole(c.Role)
+		var (
+			textParts []Part
+			callDescs []string
+			respDescs []string
+		)
+		for _, p := range c.Parts {
 			if p.Thought {
-				changed = true
 				continue
 			}
-			if p.ThoughtSignature != "" {
-				p.ThoughtSignature = ""
-				changed = true
+			if p.FunctionCall != nil {
+				callDescs = append(callDescs, formatFallbackFunctionCall(p.FunctionCall))
+				continue
 			}
-			cleaned = append(cleaned, p)
-		}
-		if changed {
-			if len(cleaned) == 0 {
-				cleaned = []Part{{Text: " "}}
+			if p.FunctionResponse != nil {
+				respDescs = append(respDescs, formatFallbackFunctionResponse(p.FunctionResponse))
+				continue
 			}
-			out[i] = Content{
-				Role:  out[i].Role,
-				Parts: cleaned,
+			if p.Text != "" {
+				textParts = append(textParts, Part{Text: p.Text})
 			}
 		}
+		if len(callDescs) > 0 {
+			textParts = append(textParts, Part{
+				Text: "[previous tool calls: " + strings.Join(callDescs, ", ") + "]",
+			})
+		}
+		if len(respDescs) > 0 {
+			textParts = append(textParts, Part{
+				Text: "[previous tool results: " + strings.Join(respDescs, "; ") + "]",
+			})
+		}
+		if len(textParts) == 0 {
+			continue
+		}
+		appendSanitized(role, textParts)
+	}
+
+	if limit < len(contents) {
+		tail := contents[limit:]
+		if len(out) > 0 && len(tail) > 0 {
+			lastRole := normalizeContentRole(out[len(out)-1].Role)
+			nextRole := normalizeContentRole(tail[0].Role)
+			if lastRole == nextRole {
+				if lastRole == "model" {
+					out = append(out, Content{
+						Role:  "user",
+						Parts: []Part{{Text: "Continue."}},
+					})
+				} else if isPlainTextParts(tail[0].Parts) {
+					out[len(out)-1].Parts = append(out[len(out)-1].Parts, tail[0].Parts...)
+					tail = tail[1:]
+				} else {
+					out = append(out, Content{
+						Role:  "model",
+						Parts: []Part{{Text: "Acknowledged."}},
+					})
+				}
+			}
+		}
+		out = append(out, tail...)
+	}
+
+	if len(out) > 0 && normalizeContentRole(out[len(out)-1].Role) != "user" {
+		out = append(out, Content{
+			Role:  "user",
+			Parts: []Part{{Text: "Continue from the previous tool outputs above."}},
+		})
 	}
 	return out
+}
+
+func normalizeContentRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "model":
+		return "model"
+	default:
+		return "user"
+	}
+}
+
+func isPlainTextParts(parts []Part) bool {
+	for _, p := range parts {
+		if p.Thought || p.ThoughtSignature != "" || p.FunctionCall != nil || p.FunctionResponse != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func formatFallbackFunctionCall(fc *FunctionCall) string {
+	if fc == nil {
+		return ""
+	}
+	argsStr := ""
+	if trimmed := bytes.TrimSpace(fc.Args); len(trimmed) > 0 && string(trimmed) != "null" {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, trimmed); err == nil {
+			argsStr = compact.String()
+		} else {
+			argsStr = string(trimmed)
+		}
+		argsStr = truncateFallbackString(argsStr, maxFallbackToolSummaryChars)
+	}
+	return fmt.Sprintf("%s(%s)", fc.Name, argsStr)
+}
+
+func formatFallbackFunctionResponse(fr *FunctionResponse) string {
+	if fr == nil {
+		return ""
+	}
+	var resStr string
+	if b, err := json.Marshal(fr.Response); err == nil {
+		resStr = string(b)
+	} else {
+		resStr = fmt.Sprintf("%v", fr.Response)
+	}
+	resStr = truncateFallbackString(resStr, maxFallbackToolSummaryChars)
+	return fmt.Sprintf("%s=%s", fr.Name, resStr)
+}
+
+func truncateFallbackString(s string, maxChars int) string {
+	if maxChars <= 0 || len(s) <= maxChars {
+		return s
+	}
+	const suffix = "...[truncated]"
+	if maxChars <= len(suffix) {
+		return s[:maxChars]
+	}
+	cut := maxChars - len(suffix)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
 }
 
 // Generate sends a streaming generateContent request (with automatic fallback

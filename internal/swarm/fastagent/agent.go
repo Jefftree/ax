@@ -151,6 +151,11 @@ func New(cfg Config) (*Agent, error) {
 	}
 	tb.allowOracleWrite = cfg.AllowOracleWrite || cfg.SystemPrompt == TestWriterSystemPrompt
 	tb.board = bc
+	if cfg.Log != nil {
+		tb.log = cfg.Log
+	} else {
+		tb.log = os.Stderr
+	}
 	return &Agent{
 		cfg:   cfg,
 		tools: tb,

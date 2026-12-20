@@ -196,6 +196,8 @@ type toolbox struct {
 	cmdTimeout       time.Duration
 	allowOracleWrite bool
 	board            *boardClient
+	logMu            sync.Mutex
+	log              io.Writer
 
 	seenMu          sync.Mutex
 	seenFiles       map[string]seenFileEntry
@@ -267,6 +269,16 @@ func (t *toolbox) isReadOnlyFile(canonRel string) bool {
 		return true
 	}
 	return t.isExplicitlyReadOnly(canonRel)
+}
+
+func (t *toolbox) logOracleRefused(path string) {
+	w := t.log
+	if w == nil {
+		w = os.Stderr
+	}
+	t.logMu.Lock()
+	_, _ = fmt.Fprintf(w, "[fastagent] oracle_refused=%s\n", path)
+	t.logMu.Unlock()
 }
 
 func (t *toolbox) isReadOnlyTarget(full string) (string, bool) {
@@ -619,6 +631,7 @@ func (t *toolbox) writeFiles(raw json.RawMessage) toolOutcome {
 			continue
 		}
 		if roPath, isRO := t.isReadOnlyTarget(full); isRO {
+			t.logOracleRefused(roPath)
 			results[f.Path] = map[string]any{"error": fmt.Sprintf("refused to modify read-only oracle test file %s; fix the implementation instead", roPath)}
 			continue
 		}
@@ -660,6 +673,7 @@ func (t *toolbox) patchFile(raw json.RawMessage) toolOutcome {
 		return toolOutcome{name: "patch_file", response: map[string]any{"error": err.Error()}}
 	}
 	if roPath, isRO := t.isReadOnlyTarget(full); isRO {
+		t.logOracleRefused(roPath)
 		return toolOutcome{name: "patch_file", response: map[string]any{"error": fmt.Sprintf("refused to modify read-only oracle test file %s; fix the implementation instead", roPath)}}
 	}
 	data, err := os.ReadFile(full)
