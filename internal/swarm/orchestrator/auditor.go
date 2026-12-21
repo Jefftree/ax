@@ -517,18 +517,16 @@ func hasRaceOutput(out string) bool {
 }
 
 func (o *Orchestrator) auditorThinkingLevel(auditModel string) string {
-	// Keep w-review at LOW thinking (matching pre-H33 workerThinkingLevel/LOW)
-	// so adversarial spec audits complete in ~2-5s without hitting auditorTimeout
-	// on large diffs or heavyweight models.
-	if tl := o.workerThinkingLevel(); tl != "" {
-		return tl
+	// Keep w-review at LOW thinking (even in smart full-tournament where
+	// ThinkingLevel=MEDIUM and ThinkingLevelWorker=="") so adversarial spec
+	// audits complete in ~2-5s instead of hitting auditorTimeout on large diffs.
+	if tl := o.workerThinkingLevel(); strings.EqualFold(tl, "MINIMAL") {
+		return strings.ToUpper(tl)
 	}
-	if strings.TrimSpace(o.cfg.ModelAuditor) != "" {
-		if fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
-			return "LOW"
-		}
+	if auditModel == "" || fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
+		return "LOW"
 	}
-	return ""
+	return o.workerThinkingLevel()
 }
 
 func countGoTestFuncs(filename, src string) int {

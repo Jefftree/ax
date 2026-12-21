@@ -287,6 +287,12 @@ func TestChaos_7(t *testing.T) { if V() < 7 { t.Fatal("7") } }
 	if saw, tl := runNearPass(t, 6); !saw || tl != "LOW" {
 		t.Fatalf("6/7 (85.7%%) near-pass: sawReview=%v reviewTL=%q, want true / LOW", saw, tl)
 	}
+	// Smart full-tournament sets ThinkingLevel=MEDIUM with empty ThinkingLevelWorker;
+	// auditorThinkingLevel must still clamp w-review to LOW so large diffs do not time out.
+	smartOrch := &Orchestrator{cfg: Config{ThinkingLevel: "MEDIUM", ModelWorker: "gemini-3-flash-preview"}}
+	if got := smartOrch.auditorThinkingLevel("gemini-3-flash-preview"); got != "LOW" {
+		t.Fatalf("smart full-tournament auditorThinkingLevel = %q, want LOW", got)
+	}
 	if saw, _ := runNearPass(t, 5); saw {
 		t.Fatalf("5/7 (71.4%%) below 85%% threshold should NOT trigger w-review")
 	}

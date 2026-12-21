@@ -837,3 +837,16 @@ print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
 		}
 	}
 }
+
+func TestCoordinatorFinishSwarmRejectsEmptyWorkerAndPatch(t *testing.T) {
+	repo := t.TempDir()
+	coord := newSwarmCoordinator(swarmCoordinatorConfig{
+		swarmCtx: context.Background(),
+		req:      &v1alpha1.CreateSwarmRequest{Workers: 2},
+		repoDir:  repo,
+	})
+	_, err := coord.FinishSwarm(context.Background(), mcp.FinishSwarmRequest{Summary: "oops"})
+	if !errors.Is(err, mcp.ErrCoordInvalidArgument) {
+		t.Fatalf("FinishSwarm(empty) err = %v, want ErrCoordInvalidArgument", err)
+	}
+}
