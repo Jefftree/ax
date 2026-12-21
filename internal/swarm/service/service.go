@@ -39,7 +39,6 @@ import (
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/gate"
 	"github.com/google/ax/internal/swarm/mcp"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -50,12 +49,12 @@ import (
 )
 
 const (
-	// DefaultSwarmAgent is the opinionated server-side default worker harness
+	// DefaultSwarmAgent is the server-side default worker harness
 	// when a CreateSwarmRequest omits agent.
-	DefaultSwarmAgent = "fast"
-	// DefaultSwarmModel is the opinionated server-side default worker model
-	// when a CreateSwarmRequest omits model.
-	DefaultSwarmModel = "gemini-3-flash-preview"
+	DefaultSwarmAgent = "agy"
+	// DefaultSwarmModel is the server-side default worker model
+	// when a CreateSwarmRequest omits model (empty uses the harness default).
+	DefaultSwarmModel = ""
 
 	defaultSwarmTimeout   = 15 * time.Minute
 	gitCloneTimeout       = 2 * time.Minute
@@ -65,6 +64,27 @@ const (
 	cancelWaitTimeout     = 5 * time.Second
 	persistCleanupTimeout = 10 * time.Second
 )
+
+type swarmRunResult struct {
+	Success           bool
+	Strategy          string
+	Workers           int
+	BaseSHA           string
+	TokensUsed        int64
+	PromptTokens      int64
+	OutputTokens      int64
+	CachedTokens      int64
+	ThoughtTokens     int64
+	EstimatedCostUSD  float64
+	Merged            int
+	Rejected          int
+	CancelledSiblings int
+	BestWorker        string
+	BestScore         float64
+	BestScoreSet      bool
+	BoardPersisted    bool
+	Error             string
+}
 
 var (
 	validSwarmIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -93,16 +113,12 @@ type Options struct {
 	LiveBoardPublicURL string
 	// DefaultImage is the server fallback digest-pinned image when a request omits image.
 	DefaultImage string
-	// DefaultFastImage is the optional slim image fallback for agent="fast".
-	DefaultFastImage string
-	// DefaultAgent is the server fallback agent harness when a request omits agent (defaults to "fast").
+	// DefaultVerifierImage is the optional digest-pinned sandbox image for zero-egress verifiers.
+	DefaultVerifierImage string
+	// DefaultAgent is the server fallback agent harness when a request omits agent (defaults to "agy").
 	DefaultAgent string
-	// DefaultModel is the server fallback model when a request omits model (defaults to "gemini-3-flash-preview").
+	// DefaultModel is the server fallback model when a request omits model.
 	DefaultModel string
-	// DefaultAuditorModel is the optional server fallback model for adversarial spec auditor (w-review).
-	DefaultAuditorModel string
-	// DefaultEscalationModel is the optional server fallback escalation model (also accepts "<agent>/<model>").
-	DefaultEscalationModel string
 	// DefaultGateway is the optional server fallback AX egress gateway when a request omits gateway.
 	DefaultGateway string
 	// DefaultFidelity is the fallback SnapshotFidelity when a request omits fidelity.
@@ -165,8 +181,6 @@ func New(opts Options) *Service {
 	}
 	opts.DefaultAgent = firstNonEmpty(strings.ToLower(strings.TrimSpace(opts.DefaultAgent)), DefaultSwarmAgent)
 	opts.DefaultModel = firstNonEmpty(strings.TrimSpace(opts.DefaultModel), DefaultSwarmModel)
-	opts.DefaultAuditorModel = strings.TrimSpace(opts.DefaultAuditorModel)
-	opts.DefaultEscalationModel = strings.TrimSpace(opts.DefaultEscalationModel)
 	opts.DefaultGateway = strings.TrimSpace(opts.DefaultGateway)
 
 	s := &Service{
@@ -184,11 +198,8 @@ func New(opts Options) *Service {
 	if s.backendFactory == nil && opts.InProc != nil {
 		s.backendFactory = NewInProcBackendFactory(opts.InProc, InProcBackendDefaults{
 			Image:            opts.DefaultImage,
-			FastImage:        opts.DefaultFastImage,
 			Agent:            opts.DefaultAgent,
 			Model:            opts.DefaultModel,
-			AuditorModel:     opts.DefaultAuditorModel,
-			EscalationModel:  opts.DefaultEscalationModel,
 			Gateway:          opts.DefaultGateway,
 			SnapshotFidelity: opts.DefaultFidelity,
 			IdleGraceSeconds: 60,
@@ -333,15 +344,8 @@ func (s *Service) launchSwarm(ctx context.Context, req *v1alpha1.CreateSwarmRequ
 	}
 	mode := normalizeMode(req.GetMode())
 	workers := req.GetWorkers()
-	if workers == 0 && mode != "smart" {
-		switch {
-		case mode == "single":
-			workers = 1
-		case mode == "tournament" || (mode == "auto" && req.GetPreferTournament()):
-			workers = 2
-		default:
-			workers = 3
-		}
+	if workers == 0 {
+		workers = 3
 	}
 	gateway := firstNonEmpty(strings.TrimSpace(req.GetGateway()), s.opts.DefaultGateway)
 
@@ -810,13 +814,12 @@ func (s *Service) executeSwarm(
 
 	var (
 		finalDiff string
-		finalErr  string
-		res       orchestrator.RunResult
+		res       swarmRunResult
 		budgetHit atomic.Bool
 		budgetMsg atomic.Value
 	)
 
-	// Dedicated child context so central hard token-budget cancellation is
+	// Dedicated child context so central hard budget cancellation is
 	// distinguished cleanly from external CancelSwarm cancellation.
 	execCtx, cancelExec := context.WithCancel(runCtx)
 	defer cancelExec()
@@ -825,7 +828,7 @@ func (s *Service) executeSwarm(
 		now := timestamppb.Now()
 		sw.State = state
 		if res.Strategy != "" {
-			sw.ResolvedStrategy = string(res.Strategy)
+			sw.ResolvedStrategy = res.Strategy
 		} else if sw.ResolvedStrategy == "" {
 			sw.ResolvedStrategy = sw.Mode
 		}
@@ -839,8 +842,6 @@ func (s *Service) executeSwarm(
 		sw.ThoughtTokens = max(sw.ThoughtTokens, res.ThoughtTokens)
 		sw.NonCachedTokens = max(sw.TotalTokens-sw.CachedTokens, 0)
 		sw.EstimatedCostUsd = max(sw.EstimatedCostUsd, res.EstimatedCostUSD)
-		sw.Escalated = res.Escalated
-		sw.EscalationImproved = res.EscalationImproved
 		sw.Merged = int32(res.Merged)
 		sw.Rejected = int32(res.Rejected)
 		sw.CancelledSiblings = int32(res.CancelledSiblings)
@@ -859,9 +860,6 @@ func (s *Service) executeSwarm(
 			slog.Warn("persisting terminal swarm state", "swarm_id", key.id, "error", err)
 		}
 		msg := fmt.Sprintf("swarm %s (strategy=%s merged=%d tokens=%d cost=$%.4f)", strings.ToLower(strings.TrimPrefix(state.String(), "SWARM_STATE_")), sw.ResolvedStrategy, sw.Merged, sw.TotalTokens, sw.EstimatedCostUsd)
-		if sw.Escalated {
-			msg += fmt.Sprintf(" [escalated improved=%v]", sw.EscalationImproved)
-		}
 		if errMsg != "" {
 			msg += ": " + errMsg
 		}
@@ -986,68 +984,12 @@ func (s *Service) executeSwarm(
 		})
 	}
 
-	var multiPkgCollabPtr *bool
-	if req.MultipkgCollab != nil {
-		v := req.GetMultipkgCollab()
-		multiPkgCollabPtr = &v
-	}
-
 	defaultAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgent())), s.opts.DefaultAgent, DefaultSwarmAgent)
 	defaultModel := firstNonEmpty(strings.TrimSpace(req.GetModel()), s.opts.DefaultModel, DefaultSwarmModel)
 	coordAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentCoordinator())), defaultAgent)
 	workerAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentWorker())), defaultAgent)
-	integAgent := firstNonEmpty(strings.ToLower(strings.TrimSpace(req.GetAgentIntegrator())), defaultAgent)
 	coordModel := firstNonEmpty(strings.TrimSpace(req.GetModelCoordinator()), defaultModel)
 	workerModel := firstNonEmpty(strings.TrimSpace(req.GetModelWorker()), defaultModel)
-	integratorModel := strings.TrimSpace(req.GetModelIntegrator())
-	auditorModel := firstNonEmpty(strings.TrimSpace(req.GetModelAuditor()), s.opts.DefaultAuditorModel)
-	escalationModel := firstNonEmpty(strings.TrimSpace(req.GetEscalationModel()), s.opts.DefaultEscalationModel)
-	builderModels := cleanStringList(req.GetBuilderModels(), false)
-	builderAgents := cleanStringList(req.GetBuilderAgents(), true)
-
-	// Pre-resolve smart/auto classification on the materialized repo so:
-	// (1) sw.Workers and sw.ResolvedStrategy are persisted immediately while RUNNING,
-	// (2) single-worker smart/auto runs skip ForkSession base-session overhead.
-	var (
-		preResolvedSingle  bool
-		preResolvedWorkers int32
-	)
-	switch req.GetMode() {
-	case "smart":
-		plan := orchestrator.ClassifyRepoWithOptions(repoDir, req.GetPrompt(), orchestrator.ClassifyOptions{
-			PreferFast:     req.GetPreferFast(),
-			MultiPkgCollab: multiPkgCollabPtr,
-			Model:          firstNonEmpty(coordModel, workerModel),
-		})
-		sw.ResolvedStrategy = string(plan.Strategy)
-		if plan.Strategy == orchestrator.StrategySingle {
-			preResolvedSingle = true
-			preResolvedWorkers = 1
-		} else if req.GetWorkers() > 0 {
-			preResolvedWorkers = req.GetWorkers()
-		} else if plan.Workers > 0 {
-			preResolvedWorkers = int32(plan.Workers)
-		} else {
-			preResolvedWorkers = 2
-		}
-		if sw.Workers != preResolvedWorkers {
-			sw.Workers = preResolvedWorkers
-		}
-		if err := s.store.UpdateSwarm(execCtx, sw, nil); err != nil {
-			slog.Warn("persisting initial smart classification", "swarm_id", key.id, "error", err)
-		}
-	case "auto":
-		strat := orchestrator.SelectStrategyWithThreshold(req.GetPrompt(), repoDir, orchestrator.StrategyAuto, int(req.GetAutoSingleThreshold()))
-		if strat == orchestrator.StrategySingle {
-			preResolvedSingle = true
-			preResolvedWorkers = 1
-			sw.ResolvedStrategy = string(strat)
-			sw.Workers = 1
-			if err := s.store.UpdateSwarm(execCtx, sw, nil); err != nil {
-				slog.Warn("persisting initial auto-single classification", "swarm_id", key.id, "error", err)
-			}
-		}
-	}
 
 	// Track live token usage, USD cost, and enforce central budget caps.
 	tracker := &liveTokenTracker{
@@ -1071,21 +1013,9 @@ func (s *Service) executeSwarm(
 	// from a parent diff on a WorkspaceName-backed swarm, clear WorkspaceName
 	// for the backend so workers materialize from the updated staging repoDir.
 	backendReq := req
-	needClone := (strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(req.GetWorkspaceName()) != "") ||
-		(preResolvedSingle && req.Fork == nil) ||
-		(preResolvedWorkers > 0 && req.GetWorkers() == 0)
-	if needClone {
+	if strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(req.GetWorkspaceName()) != "" {
 		backendReq = proto.Clone(req).(*v1alpha1.CreateSwarmRequest)
-		if strings.TrimSpace(parentDiff) != "" && strings.TrimSpace(backendReq.GetWorkspaceName()) != "" {
-			backendReq.WorkspaceName = ""
-		}
-		if preResolvedWorkers > 0 && backendReq.GetWorkers() == 0 {
-			backendReq.Workers = preResolvedWorkers
-		}
-		if preResolvedSingle && backendReq.Fork == nil {
-			noFork := false
-			backendReq.Fork = &noFork
-		}
+		backendReq.WorkspaceName = ""
 	}
 	rawBackend, closeBackend, err := s.backendFactory(execCtx, key.id, backendReq)
 	if err != nil {
@@ -1163,203 +1093,39 @@ func (s *Service) executeSwarm(
 		tracker: tracker,
 	}
 
-	verifyCmd := strings.TrimSpace(req.GetVerifyCmd())
-	if verifyCmd == "" {
-		if _, serr := os.Stat(filepath.Join(repoDir, "go.mod")); serr == nil {
-			verifyCmd = "GOTOOLCHAIN=local go test ./..."
-		}
-	}
-
-	wallBudget := time.Duration(req.GetWallBudgetSeconds()) * time.Second
-	stragglerGrace := orchestrator.DefaultStragglerGrace
-	if req.GetMode() == "smart" && req.StragglerGraceSeconds == nil {
-		stragglerGrace = 0
-	}
-	if req.StragglerGraceSeconds != nil {
-		stragglerGrace = time.Duration(req.GetStragglerGraceSeconds()) * time.Second
-	}
 	maxWall := resolveRequestMaxWall(req, s.defaultTimeout)
-
-	maxRetries := 1
-	if req.MaxRetries != nil {
-		maxRetries = int(req.GetMaxRetries())
-	}
-	var withTWPtr *bool
-	if req.WithTestWriter != nil {
-		v := req.GetWithTestWriter()
-		withTWPtr = &v
-	}
-	var withDualOracle *bool
-	if req.WithDualTestOracle != nil {
-		v := req.GetWithDualTestOracle()
-		withDualOracle = &v
-	}
-	var withLiveOracleStream *bool
-	if req.WithLiveOracleStream != nil {
-		v := req.GetWithLiveOracleStream()
-		withLiveOracleStream = &v
-	}
-	var withSAPtr *bool
-	if req.WithSpecAuditor != nil {
-		v := req.GetWithSpecAuditor()
-		withSAPtr = &v
-	}
-	stopFirst := true
-	if req.StopOnFirstPass != nil {
-		stopFirst = req.GetStopOnFirstPass()
-	}
-
-	var tempPtr *float64
-	if req.Temperature != nil {
-		v := req.GetTemperature()
-		tempPtr = &v
-	}
-	var tbPtr *int
-	if req.ThinkingBudget != nil {
-		v := int(req.GetThinkingBudget())
-		tbPtr = &v
-	}
-
 	liveBoardURL := strings.TrimSpace(req.GetLiveBoardUrl())
 	if liveBoardURL == "" {
 		liveBoardURL = strings.TrimSpace(s.opts.LiveBoardPublicURL)
 	}
 
-	if req.GetMode() == "coordinator" {
-		s.executeCoordinatorSwarm(coordExecParams{
-			execCtx:         execCtx,
-			key:             key,
-			run:             run,
-			req:             req,
-			sw:              sw,
-			repoDir:         repoDir,
-			origSHA:         origSHA,
-			headSHA:         headSHA,
-			coordAgent:      coordAgent,
-			coordModel:      coordModel,
-			workerAgent:     workerAgent,
-			workerModel:     workerModel,
-			liveBoardURL:    liveBoardURL,
-			maxWall:         maxWall,
-			rawBackend:      rawBackend,
-			trackedBackend:  trackedBackend,
-			verifyRunner:    verifyRunner,
-			mirroredBoard:   mirroredBoard,
-			tracker:         tracker,
-			res:             &res,
-			finalDiff:       &finalDiff,
-			budgetHit:       &budgetHit,
-			budgetMsg:       &budgetMsg,
-			flushLocalBoard: flushLocalBoard,
-			persistFinal:    persistFinal,
-		})
-		return
-	}
-
-	orch, err := orchestrator.New(orchestrator.Config{
-		RepoDir:              repoDir,
-		Prompt:               req.GetPrompt(),
-		Strategy:             orchestrator.Strategy(req.GetMode()),
-		PreferTournament:     req.GetPreferTournament(),
-		PreferFast:           req.GetPreferFast(),
-		MultiPkgCollab:       multiPkgCollabPtr,
-		Workers:              int(req.GetWorkers()),
-		MaxRetries:           maxRetries,
-		FastCheck:            shellArgv(req.GetFastCheck()),
-		VerifyCmd:            shellArgv(verifyCmd),
-		VerifyTimeout:        2 * time.Minute,
-		VerifyRunner:         verifyRunner,
-		MaxTokens:            req.GetBudgetTokens(),
-		MaxCostUSD:           req.GetBudgetUsd(),
-		MaxWallClock:         maxWall,
-		WallBudget:           wallBudget,
-		StragglerGrace:       stragglerGrace,
-		WithTestWriter:       withTWPtr,
-		WithDualTestOracle:   withDualOracle,
-		WithLiveOracleStream: withLiveOracleStream,
-		WithSpecAuditor:      withSAPtr,
-		StopOnFirstPass:      &stopFirst,
-		Rounds:               int(req.GetRounds()),
-		AutoSingleThreshold:  int(req.GetAutoSingleThreshold()),
-		MaxTurns:             int(req.GetMaxTurns()),
-		AgentCoordinator:     coordAgent,
-		AgentWorker:          workerAgent,
-		AgentIntegrator:      integAgent,
-		EscalationAgent:      strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())),
-		BuilderAgents:        builderAgents,
-		ModelCoordinator:     coordModel,
-		ModelWorker:          workerModel,
-		ModelIntegrator:      integratorModel,
-		ModelAuditor:         auditorModel,
-		EscalationModel:      escalationModel,
-		BuilderModels:        builderModels,
-		Temperature:          tempPtr,
-		ThinkingBudget:       tbPtr,
-		ThinkingLevel:        strings.TrimSpace(req.GetThinkingLevel()),
-		ThinkingLevelWorker:  strings.TrimSpace(req.GetThinkingLevelWorker()),
-		Board:                mirroredBoard,
-		SwarmID:              key.id,
-		BoardRouter:          s.opts.BoardRouter,
-		RetainBoard:          true,
-		LiveBoardURL:         liveBoardURL,
-		Backend:              trackedBackend,
+	s.executeCoordinatorSwarm(coordExecParams{
+		execCtx:         execCtx,
+		key:             key,
+		run:             run,
+		req:             req,
+		sw:              sw,
+		repoDir:         repoDir,
+		origSHA:         origSHA,
+		headSHA:         headSHA,
+		coordAgent:      coordAgent,
+		coordModel:      coordModel,
+		workerAgent:     workerAgent,
+		workerModel:     workerModel,
+		liveBoardURL:    liveBoardURL,
+		maxWall:         maxWall,
+		rawBackend:      rawBackend,
+		trackedBackend:  trackedBackend,
+		verifyRunner:    verifyRunner,
+		mirroredBoard:   mirroredBoard,
+		tracker:         tracker,
+		res:             &res,
+		finalDiff:       &finalDiff,
+		budgetHit:       &budgetHit,
+		budgetMsg:       &budgetMsg,
+		flushLocalBoard: flushLocalBoard,
+		persistFinal:    persistFinal,
 	})
-	if err != nil {
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("init orchestrator: %v", err))
-		return
-	}
-
-	res = orch.Run(execCtx)
-	flushLocalBoard()
-
-	// Capture final unified diff relative to original starter baseline commit
-	// (for continued swarms, this yields the cumulative diff: orig -> child).
-	diffCtx, diffCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	targetSHA := res.BaseSHA
-	if targetSHA == "" {
-		targetSHA = headSHA
-	}
-	if targetSHA != "" && targetSHA != origSHA {
-		if d, derr := gitDiffRange(diffCtx, repoDir, origSHA, targetSHA); derr == nil {
-			finalDiff = d
-		}
-	}
-	diffCancel()
-
-	// Merge tracked token counts and USD cost with orchestrator result in case
-	// a cancelled turn bypassed budget.AddWorkerResult.
-	tTotal, tPrompt, tOut, tCached, tThought, tCost := tracker.snapshot()
-	if tTotal > res.TokensUsed {
-		res.TokensUsed = tTotal
-		res.PromptTokens = tPrompt
-		res.OutputTokens = tOut
-		res.CachedTokens = tCached
-		res.ThoughtTokens = tThought
-	}
-	if tCost > res.EstimatedCostUSD {
-		res.EstimatedCostUSD = tCost
-	}
-
-	switch {
-	case run.cancelled.Load():
-		finalErr = "cancelled"
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_CANCELLED, finalErr)
-	case budgetHit.Load():
-		if msg, ok := budgetMsg.Load().(string); ok && msg != "" {
-			finalErr = msg
-		} else {
-			finalErr = fmt.Sprintf("token budget exceeded (%d/%d)", res.TokensUsed, req.GetBudgetTokens())
-		}
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, finalErr)
-	case res.Success:
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED, "")
-	default:
-		finalErr = res.Error
-		if finalErr == "" {
-			finalErr = "swarm did not succeed"
-		}
-		persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, finalErr)
-	}
 }
 
 func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (gate.VerifyRunner, func(context.Context) error, error) {
@@ -1387,9 +1153,8 @@ func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, 
 		// Fall back to local runner when no in-process AgentClient is wired.
 		return nil, nil, nil
 	}
-	// The verifier session always runs agent="fast", so prefer the slim
-	// AX_FAST_AGENT_IMAGE (pre-warmed /opt/go-cache) whenever configured.
-	image := firstNonEmpty(s.opts.DefaultFastImage, strings.TrimSpace(req.GetImage()), s.opts.DefaultImage)
+	// Prefer the dedicated zero-egress verifier image when configured, falling back to DefaultImage.
+	image := firstNonEmpty(s.opts.DefaultVerifierImage, strings.TrimSpace(req.GetImage()), s.opts.DefaultImage)
 	fidelity := s.opts.DefaultFidelity
 	if f := strings.TrimSpace(req.GetFidelity()); f != "" {
 		if parsed, err := axbackend.ParseSnapshotFidelity(f); err == nil {
@@ -1406,7 +1171,7 @@ func (s *Service) defaultVerifyRunnerFactory(_ context.Context, swarmID string, 
 		SwarmID:          swarmID,
 		Image:            image,
 		WorkspaceName:    strings.TrimSpace(req.GetWorkspaceName()),
-		Agent:            "fast",
+		Agent:            "agy",
 		SnapshotFidelity: fidelity,
 		TTLSeconds:       axbackend.ComputeSessionTTLSeconds(resolveRequestMaxWall(req, s.defaultTimeout)),
 	})
@@ -1509,8 +1274,8 @@ func (t *liveTokenTracker) exceeded() (tokenOver bool, usdOver bool, reason stri
 	return false, false, ""
 }
 
-func (t *liveTokenTracker) record(model, agent string, wres orchestrator.WorkerResult) (total int64, turnCost float64, tokenOver bool, emitUSDEvent bool, reason string) {
-	turnCost = orchestrator.EstimateWorkerResultCostUSD(orchestrator.CostModelHint(model, agent), wres)
+func (t *liveTokenTracker) record(model, agent string, wres axbackend.WorkerResult) (total int64, turnCost float64, tokenOver bool, emitUSDEvent bool, reason string) {
+	turnCost = EstimateWorkerResultCostUSD(CostModelHint(model, agent), wres)
 	t.mu.Lock()
 	if wres.Tokens > 0 {
 		t.totalTokens += wres.Tokens
@@ -1561,16 +1326,14 @@ func (t *liveTokenTracker) record(model, agent string, wres orchestrator.WorkerR
 }
 
 type trackingWorkerBackend struct {
-	inner   orchestrator.WorkerBackend
+	inner   axbackend.WorkerBackend
 	tracker *liveTokenTracker
 }
 
-func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 	if tokenOver, usdOver, reason := b.tracker.exceeded(); tokenOver || usdOver {
-		if tokenOver {
-			b.tracker.cancelBudget(reason)
-		}
-		return orchestrator.WorkerResult{Error: reason}, errors.New(reason)
+		b.tracker.cancelBudget(reason)
+		return axbackend.WorkerResult{Error: reason}, errors.New(reason)
 	}
 
 	evCtx := context.WithoutCancel(ctx)
@@ -1625,9 +1388,7 @@ func (b *trackingWorkerBackend) RunWorker(ctx context.Context, task orchestrator
 			State:      v1alpha1.SwarmState_SWARM_STATE_RUNNING,
 			TokensUsed: total,
 		})
-		if tokenOver {
-			b.tracker.cancelBudget(reason)
-		}
+		b.tracker.cancelBudget(reason)
 	}
 	return wres, err
 }
@@ -1709,17 +1470,8 @@ func validateContinueSwarmRequest(req *v1alpha1.ContinueSwarmRequest) error {
 		return fmt.Errorf("invalid id %q", id)
 	}
 	if rawMode := strings.TrimSpace(req.GetMode()); rawMode != "" {
-		switch normalizeMode(rawMode) {
-		case "auto", "smart", "collab", "speculative", "tournament", "coordinator", "single":
-		default:
-			return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, coordinator, or single)", req.GetMode())
-		}
-	}
-	if ea := strings.ToLower(strings.TrimSpace(req.GetEscalationAgent())); ea != "" {
-		switch ea {
-		case "fast", "agy", "claude", "codex":
-		default:
-			return fmt.Errorf("unsupported escalation_agent %q (want fast, agy, claude, or codex)", req.GetEscalationAgent())
+		if normalizeMode(rawMode) != StrategyCoordinator {
+			return fmt.Errorf("unsupported mode %q (want coordinator)", req.GetMode())
 		}
 	}
 	if req.GetWorkers() < 0 {
@@ -1993,34 +1745,22 @@ func validateCreateSwarmRequest(req *v1alpha1.CreateSwarmRequest) error {
 		return fmt.Errorf("invalid id %q", id)
 	}
 	mode := normalizeMode(req.GetMode())
-	switch mode {
-	case "auto", "smart", "collab", "speculative", "tournament", "coordinator", "single":
-	default:
-		return fmt.Errorf("unsupported mode %q (want auto, smart, collab, speculative, tournament, coordinator, or single)", req.GetMode())
+	if mode != StrategyCoordinator {
+		return fmt.Errorf("unsupported mode %q (want coordinator)", req.GetMode())
 	}
 	for name, val := range map[string]string{
 		"agent":             req.GetAgent(),
 		"agent_coordinator": req.GetAgentCoordinator(),
 		"agent_worker":      req.GetAgentWorker(),
-		"agent_integrator":  req.GetAgentIntegrator(),
-		"escalation_agent":  req.GetEscalationAgent(),
 	} {
 		v := strings.ToLower(strings.TrimSpace(val))
 		if v == "" {
 			continue
 		}
 		switch v {
-		case "fast", "agy", "claude", "codex":
+		case "agy", "claude", "codex":
 		default:
-			return fmt.Errorf("unsupported %s %q (want fast, agy, claude, or codex)", name, val)
-		}
-	}
-	for i, val := range req.GetBuilderAgents() {
-		v := strings.ToLower(strings.TrimSpace(val))
-		switch v {
-		case "fast", "agy", "claude", "codex":
-		default:
-			return fmt.Errorf("unsupported builder_agents[%d] %q (want fast, agy, claude, or codex)", i, val)
+			return fmt.Errorf("unsupported %s %q (want agy, claude, or codex)", name, val)
 		}
 	}
 	if req.GetWorkers() < 0 {
@@ -2361,11 +2101,8 @@ func gitDiffRange(ctx context.Context, dir, fromSHA, toSHA string) (string, erro
 
 func normalizeMode(mode string) string {
 	m := strings.ToLower(strings.TrimSpace(mode))
-	if m == "" {
-		return "auto"
-	}
-	if m == "agent-coord" {
-		return "coordinator"
+	if m == "" || m == "agent-coord" {
+		return StrategyCoordinator
 	}
 	return m
 }
@@ -2379,13 +2116,6 @@ func isTerminalState(st v1alpha1.SwarmState) bool {
 	default:
 		return false
 	}
-}
-
-func shellArgv(cmd string) []string {
-	if strings.TrimSpace(cmd) == "" {
-		return nil
-	}
-	return []string{"bash", "-c", cmd}
 }
 
 func resolveRequestMaxWall(req *v1alpha1.CreateSwarmRequest, fallback time.Duration) time.Duration {
@@ -2411,21 +2141,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func cleanStringList(items []string, lower bool) []string {
-	var out []string
-	for _, item := range items {
-		v := strings.TrimSpace(item)
-		if v == "" {
-			continue
-		}
-		if lower {
-			v = strings.ToLower(v)
-		}
-		out = append(out, v)
-	}
-	return out
 }
 
 func sanitizeDirName(id string) string {

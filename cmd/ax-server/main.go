@@ -69,34 +69,30 @@ func main() {
 	}
 
 	var (
-		listenAddr                  string
-		metricsAddr                 string
-		swarmBoardAddr              string
-		swarmBoardPublicURL         string
-		swarmBoardAdminToken        string
-		swarmSandboxVerify          string
-		swarmDefaultAgent           string
-		swarmDefaultModel           string
-		swarmDefaultAuditorModel    string
-		swarmDefaultEscalationModel string
-		swarmDefaultGateway         string
-		storeURL                    string
-		substrateEndpoint           string
-		substrateAuthority          string
-		substrateTokenFile          string
-		substrateCAFile             string
-		substrateInsecureTLS        bool
-		substratePlaintext          bool
-		routerURL                   string
-		runnerVolumeImage           string
-		uniharnessImage             string
-		fastAgentImage              string
-		warmPoolSize                int
-		warmPoolGateway             string
-		idleSuspendGrace            time.Duration
-		uniharnessAllowBypass       bool
-		uniharnessAllowExec         bool
-		defaultSnapshotFidelity     string
+		listenAddr              string
+		metricsAddr             string
+		swarmBoardAddr          string
+		swarmBoardPublicURL     string
+		swarmBoardAdminToken    string
+		swarmSandboxVerify      string
+		swarmDefaultAgent       string
+		swarmDefaultModel       string
+		swarmDefaultGateway     string
+		storeURL                string
+		substrateEndpoint       string
+		substrateAuthority      string
+		substrateTokenFile      string
+		substrateCAFile         string
+		substrateInsecureTLS    bool
+		substratePlaintext      bool
+		routerURL               string
+		runnerVolumeImage       string
+		uniharnessImage         string
+		verifierImage           string
+		idleSuspendGrace        time.Duration
+		uniharnessAllowBypass   bool
+		uniharnessAllowExec     bool
+		defaultSnapshotFidelity string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -105,10 +101,8 @@ func main() {
 	flag.StringVar(&swarmBoardPublicURL, "swarm-board-public-url", "", "Optional cluster-reachable base URL of the swarm board passed to sandboxed workers (e.g. http://ax-swarm-board.ax-system.svc.cluster.local:8090; env: AX_SWARM_BOARD_PUBLIC_URL)")
 	flag.StringVar(&swarmBoardAdminToken, "swarm-board-admin-token", "", "Optional bearer token required to create swarm boards (env: AX_SWARM_BOARD_ADMIN_TOKEN)")
 	flag.StringVar(&swarmSandboxVerify, "swarm-sandbox-verify", "auto", "SwarmService verification mode: auto (local go if present, else ExecSession sandbox), true, or false (env: AX_SWARM_SANDBOX_VERIFY)")
-	flag.StringVar(&swarmDefaultAgent, "swarm-default-agent", swarmservice.DefaultSwarmAgent, "Default SwarmService agent harness when a request omits agent (fast, agy, claude, or codex; env: AX_SWARM_DEFAULT_AGENT)")
+	flag.StringVar(&swarmDefaultAgent, "swarm-default-agent", swarmservice.DefaultSwarmAgent, "Default SwarmService agent harness when a request omits agent (agy, claude, or codex; env: AX_SWARM_DEFAULT_AGENT)")
 	flag.StringVar(&swarmDefaultModel, "swarm-default-model", swarmservice.DefaultSwarmModel, "Default SwarmService model when a request omits model (env: AX_SWARM_DEFAULT_MODEL)")
-	flag.StringVar(&swarmDefaultAuditorModel, "swarm-default-auditor-model", "", "Optional default SwarmService model for adversarial spec auditor w-review (env: AX_SWARM_DEFAULT_AUDITOR_MODEL)")
-	flag.StringVar(&swarmDefaultEscalationModel, "swarm-default-escalation-model", "", "Optional default SwarmService heavyweight escalation model (also accepts <agent>/<model>; env: AX_SWARM_DEFAULT_ESCALATION_MODEL)")
 	flag.StringVar(&swarmDefaultGateway, "swarm-default-gateway", "", "Optional default SwarmService AX egress gateway when a request omits gateway (env: AX_SWARM_DEFAULT_GATEWAY)")
 	flag.StringVar(&storeURL, "store", defaultStoreURL, "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
@@ -120,9 +114,7 @@ func main() {
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
-	flag.StringVar(&fastAgentImage, "fast-agent-image", "", "Optional digest-pinned slim worker image for AgentService sessions with agent=fast (defaults to --uniharness-image; env: AX_FAST_AGENT_IMAGE)")
-	flag.IntVar(&warmPoolSize, "warm-pool-size", 0, "Number of pre-booted warm standby fast-agent actor tasks to maintain (0 disables; env: AX_WARM_POOL_SIZE)")
-	flag.StringVar(&warmPoolGateway, "warm-pool-gateway", defaultagent.DefaultWarmPoolGateway, "Gateway name bound to pre-warmed standby fast-agent actor tasks (env: AX_WARM_POOL_GATEWAY)")
+	flag.StringVar(&verifierImage, "verifier-image", "", "Optional digest-pinned sandbox image for zero-egress verifier sessions (defaults to --uniharness-image; env: AX_VERIFIER_IMAGE)")
 	flag.DurationVar(&idleSuspendGrace, "idle-suspend-grace", 60*time.Second, "Grace period before suspending an idle AgentService session task (0 = immediate, negative = disabled)")
 	flag.BoolVar(&uniharnessAllowBypass, "uniharness-allow-bypass", true, "Pass -allow-bypass when launching uniharness inside session tasks")
 	flag.BoolVar(&uniharnessAllowExec, "uniharness-allow-exec", true, "Allow ExecSession RPC on debug-enabled AgentService sessions")
@@ -150,12 +142,6 @@ func main() {
 	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_MODEL")); v != "" {
 		swarmDefaultModel = v
 	}
-	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_AUDITOR_MODEL")); v != "" {
-		swarmDefaultAuditorModel = v
-	}
-	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_ESCALATION_MODEL")); v != "" {
-		swarmDefaultEscalationModel = v
-	}
 	if v := strings.TrimSpace(os.Getenv("AX_SWARM_DEFAULT_GATEWAY")); v != "" {
 		swarmDefaultGateway = v
 	}
@@ -171,19 +157,8 @@ func main() {
 	if envImage := os.Getenv("AX_UNIHARNESS_IMAGE"); envImage != "" {
 		uniharnessImage = envImage
 	}
-	if envImage := os.Getenv("AX_FAST_AGENT_IMAGE"); envImage != "" {
-		fastAgentImage = envImage
-	}
-	if envWarmSize := strings.TrimSpace(os.Getenv("AX_WARM_POOL_SIZE")); envWarmSize != "" {
-		parsedSize, err := strconv.Atoi(envWarmSize)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "invalid AX_WARM_POOL_SIZE %q: %v\n", envWarmSize, err)
-			os.Exit(1)
-		}
-		warmPoolSize = parsedSize
-	}
-	if envWarmGW := strings.TrimSpace(os.Getenv("AX_WARM_POOL_GATEWAY")); envWarmGW != "" {
-		warmPoolGateway = envWarmGW
+	if envImage := os.Getenv("AX_VERIFIER_IMAGE"); envImage != "" {
+		verifierImage = envImage
 	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -199,15 +174,11 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if fastAgentImage != "" {
-		if err := validateRunnerVolumeImage(fastAgentImage); err != nil {
-			slog.Error("invalid fast agent image", "error", err)
+	if verifierImage != "" {
+		if err := validateRunnerVolumeImage(verifierImage); err != nil {
+			slog.Error("invalid verifier image", "error", err)
 			os.Exit(1)
 		}
-	}
-	if warmPoolSize < 0 {
-		slog.Error("invalid warm pool size", "warmPoolSize", warmPoolSize)
-		os.Exit(1)
 	}
 	if err := validateRouterURL(routerURL); err != nil {
 		slog.Error("invalid router URL", "error", err)
@@ -291,15 +262,13 @@ func main() {
 	agents := defaultagent.NewUniharnessServer(backend, srv, defaultagent.UniharnessOptions{
 		Locker:                  backend,
 		Image:                   uniharnessImage,
-		FastImage:               fastAgentImage,
+		VerifierImage:           verifierImage,
 		RouterURL:               routerURL,
 		RouterTLS:               controller.RouterTLSConfig(),
 		IdleSuspendGrace:        idleSuspendGrace,
 		AllowBypass:             uniharnessAllowBypass,
 		AllowExec:               uniharnessAllowExec,
 		DefaultSnapshotFidelity: parsedFidelity,
-		WarmPoolSize:            warmPoolSize,
-		WarmPoolGateway:         warmPoolGateway,
 	})
 	defer agents.Close()
 	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), agents)
@@ -328,19 +297,17 @@ func main() {
 		os.Exit(1)
 	}
 	swarmSvc := swarmservice.New(swarmservice.Options{
-		Store:                  swarmservice.NewPostgresSwarmStore(backend.Pool()),
-		InProc:                 inprocClients,
-		BoardRouter:            swarmBoardRouter,
-		LiveBoardPublicURL:     swarmBoardPublicURL,
-		DefaultImage:           uniharnessImage,
-		DefaultFastImage:       fastAgentImage,
-		DefaultAgent:           swarmDefaultAgent,
-		DefaultModel:           swarmDefaultModel,
-		DefaultAuditorModel:    swarmDefaultAuditorModel,
-		DefaultEscalationModel: swarmDefaultEscalationModel,
-		DefaultGateway:         swarmDefaultGateway,
-		DefaultFidelity:        parsedFidelity,
-		SandboxVerifyMode:      swarmSandboxVerify,
+		Store:                swarmservice.NewPostgresSwarmStore(backend.Pool()),
+		InProc:               inprocClients,
+		BoardRouter:          swarmBoardRouter,
+		LiveBoardPublicURL:   swarmBoardPublicURL,
+		DefaultImage:         uniharnessImage,
+		DefaultVerifierImage: verifierImage,
+		DefaultAgent:         swarmDefaultAgent,
+		DefaultModel:         swarmDefaultModel,
+		DefaultGateway:       swarmDefaultGateway,
+		DefaultFidelity:      parsedFidelity,
+		SandboxVerifyMode:    swarmSandboxVerify,
 	})
 	v1alpha1.RegisterSwarmServiceServer(srv.GRPCServer(), swarmSvc)
 	if swarmBoardRouter != nil {
@@ -439,10 +406,10 @@ func validateRouterURL(routerURL string) error {
 
 func validateSwarmDefaultAgent(v string) error {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "fast", "agy", "claude", "codex":
+	case "", "agy", "claude", "codex":
 		return nil
 	default:
-		return fmt.Errorf("%q must be fast, agy, claude, or codex", v)
+		return fmt.Errorf("%q must be agy, claude, or codex", v)
 	}
 }
 

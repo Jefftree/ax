@@ -45,16 +45,14 @@ type ServerConfig struct {
 	// (Dockerfile.uniharness) ax-server uses to run AgentService sessions in
 	// per-session Tasks.
 	UniharnessImage string
-	// FastAgentImage is the optional digest-pinned slim worker image for
-	// AgentService sessions with agent=fast.
-	FastAgentImage string
+	// VerifierImage is the optional digest-pinned sandbox image used for
+	// zero-egress verifier sessions (defaults to UniharnessImage when empty).
+	VerifierImage string
 	// Optional server-side SwarmService defaults. Empty values keep ax-server's
-	// compiled-in opinionated defaults (fast + gemini-3-flash-preview).
-	SwarmDefaultAgent           string
-	SwarmDefaultModel           string
-	SwarmDefaultAuditorModel    string
-	SwarmDefaultEscalationModel string
-	SwarmDefaultGateway         string
+	// defaults (agy).
+	SwarmDefaultAgent   string
+	SwarmDefaultModel   string
+	SwarmDefaultGateway string
 }
 
 // ValidateNamespace checks that ns is a valid Kubernetes namespace name.
@@ -107,10 +105,10 @@ func RenderServer(cfg ServerConfig) ([]byte, error) {
 			return nil, fmt.Errorf("uniharness image %q must be digest-pinned (@sha256:...): %w", cfg.UniharnessImage, err)
 		}
 	}
-	fastAgentImg := strings.TrimSpace(cfg.FastAgentImage)
-	if fastAgentImg != "" {
-		if _, err := name.NewDigest(fastAgentImg); err != nil {
-			return nil, fmt.Errorf("fast agent image %q must be digest-pinned (@sha256:...): %w", cfg.FastAgentImage, err)
+	verifierImg := strings.TrimSpace(cfg.VerifierImage)
+	if verifierImg != "" {
+		if _, err := name.NewDigest(verifierImg); err != nil {
+			return nil, fmt.Errorf("verifier image %q must be digest-pinned (@sha256:...): %w", cfg.VerifierImage, err)
 		}
 	}
 
@@ -118,11 +116,9 @@ func RenderServer(cfg ServerConfig) ([]byte, error) {
 	rendered = strings.ReplaceAll(rendered, "${AX_SERVER_IMAGE}", srvImg)
 	rendered = strings.ReplaceAll(rendered, "${AX_RUNNER_VOLUME_IMAGE}", runnerImg)
 	rendered = strings.ReplaceAll(rendered, "${AX_UNIHARNESS_IMAGE}", uniharnessImg)
-	rendered = strings.ReplaceAll(rendered, "${AX_FAST_AGENT_IMAGE}", fastAgentImg)
+	rendered = strings.ReplaceAll(rendered, "${AX_VERIFIER_IMAGE}", verifierImg)
 	rendered = strings.ReplaceAll(rendered, "${AX_SWARM_DEFAULT_AGENT}", strings.TrimSpace(cfg.SwarmDefaultAgent))
 	rendered = strings.ReplaceAll(rendered, "${AX_SWARM_DEFAULT_MODEL}", strings.TrimSpace(cfg.SwarmDefaultModel))
-	rendered = strings.ReplaceAll(rendered, "${AX_SWARM_DEFAULT_AUDITOR_MODEL}", strings.TrimSpace(cfg.SwarmDefaultAuditorModel))
-	rendered = strings.ReplaceAll(rendered, "${AX_SWARM_DEFAULT_ESCALATION_MODEL}", strings.TrimSpace(cfg.SwarmDefaultEscalationModel))
 	rendered = strings.ReplaceAll(rendered, "${AX_SWARM_DEFAULT_GATEWAY}", strings.TrimSpace(cfg.SwarmDefaultGateway))
 	rendered = rewriteNamespace(rendered, ns)
 

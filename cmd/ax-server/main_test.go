@@ -57,11 +57,10 @@ func TestValidateSwarmDefaultAgent(t *testing.T) {
 		wantErr bool
 	}{
 		{agent: ""},
-		{agent: "fast"},
-		{agent: "FAST"},
 		{agent: "agy"},
 		{agent: "claude"},
 		{agent: "codex"},
+		{agent: "fast", wantErr: true},
 		{agent: "bogus", wantErr: true},
 	} {
 		if err := validateSwarmDefaultAgent(tt.agent); (err != nil) != tt.wantErr {

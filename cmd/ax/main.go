@@ -128,15 +128,6 @@ func main() {
 			}
 			return
 		}
-		// `ax swarm plan` is strictly local static AST inspection with zero network calls;
-		// dispatch before tunnel.EnsureServerURL so it works offline without kubectl or a cluster.
-		if len(cleanArgs) > 0 && cleanArgs[0] == "plan" {
-			if err := runSwarmPlan(cleanArgs[1:], os.Stdout, os.Stderr); err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
-			return
-		}
 	}
 
 	activeTrace = startCommandTrace(cmd, opts.trace, os.Stderr)

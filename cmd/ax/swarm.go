@@ -34,7 +34,6 @@ import (
 	"time"
 
 	"github.com/google/ax/client"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"go.yaml.in/yaml/v4"
 	"google.golang.org/grpc"
@@ -49,8 +48,7 @@ const swarmUsage = `Usage:
 Manage and run server-side multi-agent swarms on ax-server.
 
 Subcommands:
-  plan [flags]            Preview AST-aware strategy routing, worker count, and cost estimate (zero network calls)
-  run [flags]             Submit a swarm from a directory or --repo, stream events, apply/output diff, and emit JSON summary
+  run [flags]             Submit a coordinator swarm from a directory or --repo, stream events, apply/output diff, and emit JSON summary
   continue <id> [flags]   Continue a completed, failed, or cancelled swarm from its diff and board findings
   get <id>                Show detailed status and metrics for a swarm
   list [--state <state>]  List swarms in the active atespace
@@ -69,7 +67,7 @@ func isSwarmHelpOrEmpty(args []string) (help bool, err error) {
 	switch args[0] {
 	case "-h", "--help", "help":
 		return true, nil
-	case "plan", "run", "continue", "get", "list", "watch", "diff", "board", "metrics", "cancel":
+	case "run", "continue", "get", "list", "watch", "diff", "board", "metrics", "cancel":
 		return false, nil
 	default:
 		return true, fmt.Errorf("unknown swarm subcommand %q", args[0])
@@ -95,10 +93,6 @@ func runSwarmCmd(serverURL, atespace string, args []string) error {
 		fmt.Println(swarmUsage)
 		return err
 	}
-	// `ax swarm plan` is strictly local static AST inspection with zero network calls.
-	if args[0] == "plan" {
-		return runSwarmPlan(args[1:], os.Stdout, os.Stderr)
-	}
 
 	sc, conn, err := getSwarmClient(serverURL)
 	if err != nil {
@@ -114,8 +108,6 @@ func runSwarmCmd(serverURL, atespace string, args []string) error {
 
 func executeSwarmSubcommand(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace, sub string, args []string, stdout, stderr io.Writer) error {
 	switch sub {
-	case "plan":
-		return runSwarmPlan(args, stdout, stderr)
 	case "run":
 		return runSwarmRun(ctx, sc, atespace, args, stdout, stderr)
 	case "continue":
@@ -159,155 +151,25 @@ type swarmRunJSON struct {
 	State              string  `json:"state,omitempty"`
 }
 
-func runSwarmPlan(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("ax swarm plan", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
-	var (
-		dir            = fs.String("dir", ".", "target repository or task directory to analyze locally")
-		promptText     = fs.String("prompt", "", "task prompt text (if empty, reads --prompt-file or <dir>/PROMPT.md when present)")
-		promptFile     = fs.String("prompt-file", "", "optional path to prompt file")
-		preferFast     = fs.Bool("prefer-fast", false, "route small single-package repos to single mode instead of lightweight tournament")
-		multiPkgCollab = fs.Bool("multipkg-collab", true, "route repos with 3+ decoupled sibling Go packages to package-scoped collab")
-		modelName      = fs.String("model", "", "optional model hint for USD cost estimation (defaults to Gemini Flash)")
-		asJSON         = fs.Bool("json", false, "emit structured JSON output")
-	)
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-
-	absDir, err := filepath.Abs(*dir)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(absDir)
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", absDir, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", absDir)
-	}
-
-	prompt := strings.TrimSpace(*promptText)
-	if prompt == "" {
-		if pp := strings.TrimSpace(*promptFile); pp != "" {
-			data, rerr := os.ReadFile(pp)
-			if rerr != nil {
-				return fmt.Errorf("read prompt file %s: %w", pp, rerr)
-			}
-			prompt = string(data)
-		} else if data, rerr := os.ReadFile(filepath.Join(absDir, "PROMPT.md")); rerr == nil {
-			prompt = string(data)
-		}
-	}
-
-	var multiPkgCollabPtr *bool
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "multipkg-collab" {
-			v := *multiPkgCollab
-			multiPkgCollabPtr = &v
-		}
-	})
-	plan := orchestrator.ClassifyRepoWithOptions(absDir, prompt, orchestrator.ClassifyOptions{
-		PreferFast:     *preferFast,
-		MultiPkgCollab: multiPkgCollabPtr,
-		Model:          strings.TrimSpace(*modelName),
-	})
-
-	if *asJSON {
-		raw, err := json.MarshalIndent(plan, "", "  ")
-		if err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintln(stdout, string(raw))
-		return nil
-	}
-
-	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintf(tw, "Directory:\t%s\n", absDir)
-	_, _ = fmt.Fprintf(tw, "Strategy:\t%s\n", plan.Strategy)
-	_, _ = fmt.Fprintf(tw, "Profile:\t%s\n", plan.Profile)
-	_, _ = fmt.Fprintf(tw, "Workers:\t%d (rounds=%d", plan.Workers, plan.Rounds)
-	if plan.PackageScoped {
-		_, _ = fmt.Fprint(tw, ", package-scoped")
-	}
-	_, _ = fmt.Fprintln(tw, ")")
-	if plan.ThinkingLevel != "" {
-		_, _ = fmt.Fprintf(tw, "Thinking Level:\t%s\n", plan.ThinkingLevel)
-	}
-	_, _ = fmt.Fprintf(tw, "Oracles / Audit:\ttest-writer=%v dual-oracle=%v live-stream=%v auditor=%v equiv-oracle=%v\n",
-		plan.WithTestWriter, plan.DualOracle, plan.LiveOracleStream, plan.WithSpecAuditor, plan.WithEquivOracle)
-	if plan.StragglerGraceSec > 0 {
-		_, _ = fmt.Fprintf(tw, "Straggler Grace:\t%ds\n", plan.StragglerGraceSec)
-	}
-	_, _ = fmt.Fprintf(tw, "Packages:\t%d (decoupled=%d", plan.PackageCount, plan.DecoupledPackages)
-	if len(plan.ContractPackageDirs) > 0 {
-		_, _ = fmt.Fprintf(tw, ", contract=%s", strings.Join(plan.ContractPackageDirs, ","))
-	}
-	_, _ = fmt.Fprintln(tw, ")")
-	_, _ = fmt.Fprintf(tw, "Starter Bytes:\t%d (%d files, stubs=%d / %.0f%%)\n",
-		plan.StarterBytes, plan.FileCount, plan.StubFiles, plan.StubRatio*100)
-	_, _ = fmt.Fprintf(tw, "Estimated USD:\t$%.2f (recommended --budget-usd=%.2f)\n",
-		plan.EstimatedUSD, plan.BudgetSuggestUSD)
-	_, _ = fmt.Fprintf(tw, "Reason:\t%s\n", plan.Reason)
-	if err := tw.Flush(); err != nil {
-		return err
-	}
-
-	if len(plan.PackageGraph) > 1 {
-		decoupledSet := make(map[string]bool, len(plan.DecoupledPackageDirs))
-		for _, d := range plan.DecoupledPackageDirs {
-			decoupledSet[d] = true
-		}
-		_, _ = fmt.Fprintln(stdout, "\nPackage Graph:")
-		ptw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(ptw, "  DIR\tPACKAGE\tFILES\tBYTES\tROLE\tINTERNAL_DEPS")
-		for _, node := range plan.PackageGraph {
-			role := "dependent"
-			switch {
-			case node.IsContract:
-				role = "contract"
-			case decoupledSet[node.Dir]:
-				role = "decoupled"
-			}
-			deps := "-"
-			if len(node.InternalDeps) > 0 {
-				deps = strings.Join(node.InternalDeps, ", ")
-			}
-			_, _ = fmt.Fprintf(ptw, "  %s\t%s\t%d\t%d\t%s\t%s\n",
-				node.Dir, node.Name, len(node.Files), node.Bytes, role, deps)
-		}
-		return ptw.Flush()
-	}
-	return nil
-}
-
 func runSwarmContinue(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace string, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ax swarm continue", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	var (
-		swarmID         = fs.String("id", "", "optional client-chosen ID for the new child swarm")
-		promptText      = fs.String("prompt", "", "optional follow-up guidance appended to parent context")
-		promptFile      = fs.String("prompt-file", "", "optional file containing follow-up guidance")
-		mode            = fs.String("mode", "", "optional execution mode override (auto, smart, collab, tournament, speculative, coordinator, or single)")
-		workers         = fs.Int("workers", 0, "optional parallel worker count override (0 inherits parent/mode default)")
-		rounds          = fs.Int("rounds", 0, "optional multi-round synthesis count override")
-		modelName       = fs.String("model", "", "optional default model override")
-		modelAuditor    = fs.String("model-auditor", "", "optional model override for adversarial spec auditor (w-review)")
-		escalationModel = fs.String("escalation-model", "", "optional heavyweight model override for failure-aware synth-escalate pass")
-		escalationAgent = fs.String("escalation-agent", "", "optional agent harness override for synth-escalate (fast, agy, claude, codex)")
-		budgetTokens    = fs.Int64("budget-tokens", 0, "optional hard cumulative token budget override")
-		budgetUSD       = fs.Float64("budget-usd", 0, "optional hard cumulative USD cost cap override")
-		wallBudget      = fs.Duration("wall-budget", 0, "optional wall-clock budget override (e.g. 460s)")
-		timeout         = fs.Duration("timeout", 0, "optional hard wall-clock timeout override (e.g. 15m)")
-		verifyCmd       = fs.String("verify", "", "optional verification shell command override")
-		watch           = fs.Bool("watch", true, "stream events live until completion and fetch/apply cumulative diff")
-		applyDir        = fs.String("dir", "", "optional directory to apply the cumulative verified diff to when --watch is true")
-		outDiff         = fs.String("out-diff", "", "optional file path to write the cumulative verified unified diff")
+		swarmID      = fs.String("id", "", "optional client-chosen ID for the new child swarm")
+		promptText   = fs.String("prompt", "", "optional follow-up guidance appended to parent context")
+		promptFile   = fs.String("prompt-file", "", "optional file containing follow-up guidance")
+		mode         = fs.String("mode", "", "optional execution mode override (coordinator)")
+		workers      = fs.Int("workers", 0, "optional worker budget multiplier override (0 inherits parent default)")
+		modelName    = fs.String("model", "", "optional default model override")
+		budgetTokens = fs.Int64("budget-tokens", 0, "optional hard cumulative token budget override")
+		budgetUSD    = fs.Float64("budget-usd", 0, "optional hard cumulative USD cost cap override")
+		wallBudget   = fs.Duration("wall-budget", 0, "optional wall-clock budget override (e.g. 460s)")
+		timeout      = fs.Duration("timeout", 0, "optional hard wall-clock timeout override (e.g. 15m)")
+		verifyCmd    = fs.String("verify", "", "optional verification shell command override")
+		watch        = fs.Bool("watch", true, "stream events live until completion and fetch/apply cumulative diff")
+		applyDir     = fs.String("dir", "", "optional directory to apply the cumulative verified diff to when --watch is true")
+		outDiff      = fs.String("out-diff", "", "optional file path to write the cumulative verified unified diff")
 	)
 
 	parentID, err := parseOnePositional(fs, args, "parent swarm id")
@@ -345,11 +207,7 @@ func runSwarmContinue(ctx context.Context, sc v1alpha1.SwarmServiceClient, atesp
 		Prompt:            followUp,
 		Mode:              strings.TrimSpace(*mode),
 		Workers:           int32(*workers),
-		Rounds:            int32(*rounds),
 		Model:             strings.TrimSpace(*modelName),
-		ModelAuditor:      strings.TrimSpace(*modelAuditor),
-		EscalationModel:   strings.TrimSpace(*escalationModel),
-		EscalationAgent:   strings.TrimSpace(*escalationAgent),
 		BudgetTokens:      *budgetTokens,
 		BudgetUsd:         *budgetUSD,
 		WallBudgetSeconds: int32(wallBudget.Seconds()),
@@ -470,60 +328,38 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 	fs.SetOutput(stderr)
 
 	var (
-		dir                  = fs.String("dir", ".", "target repository or task directory (optional when --repo is set)")
-		gitRepo              = fs.String("repo", "", "git repository URL (https:// or file://) cloned shallowly on ax-server")
-		gitRef               = fs.String("ref", "", "optional git branch, tag, or commit ref to checkout with --repo")
-		gitSubdir            = fs.String("subdir", "", "optional repository subdirectory to target with --repo")
-		outDiff              = fs.String("out-diff", "", "optional file path to write the final verified unified diff")
-		promptText           = fs.String("prompt", "", "task prompt text (if empty, reads --prompt-file or <dir>/PROMPT.md)")
-		promptFile           = fs.String("prompt-file", "", "path to prompt file (defaults to <dir>/PROMPT.md when --prompt is empty)")
-		swarmID              = fs.String("id", "", "optional client-chosen swarm ID")
-		mode                 = fs.String("mode", "auto", "execution mode: auto, smart, collab, tournament, speculative, coordinator, or single")
-		workers              = fs.Int("workers", 0, "number of parallel workers (0 uses mode default)")
-		rounds               = fs.Int("rounds", 0, "multi-round synthesis rounds")
-		gateway              = fs.String("gateway", "", "AX egress gateway name")
-		image                = fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image")
-		agentName            = fs.String("agent", "", "default agent harness (fast, agy, claude, codex)")
-		agentCoordinator     = fs.String("agent-coordinator", "", "agent harness override for coordinator/auditor")
-		agentWorker          = fs.String("agent-worker", "", "agent harness override for workers")
-		agentIntegrator      = fs.String("agent-integrator", "", "agent harness override for integrator/synthesizer")
-		escalationAgent      = fs.String("escalation-agent", "", "agent harness override for failure-aware synth-escalate pass (fast, agy, claude, codex)")
-		builderAgents        = fs.String("builder-agents", "", "comma-separated round-robin agent harnesses for parallel builders (e.g. fast,agy)")
-		modelName            = fs.String("model", "", "default model override")
-		modelCoordinator     = fs.String("model-coordinator", "", "model override for coordinator")
-		modelWorker          = fs.String("model-worker", "", "model override for workers")
-		modelIntegrator      = fs.String("model-integrator", "", "model override for integrator/synthesizer")
-		modelAuditor         = fs.String("model-auditor", "", "model override for adversarial spec auditor (w-review)")
-		escalationModel      = fs.String("escalation-model", "", "heavyweight model override for failure-aware synth-escalate pass (also accepts <agent>/<model>)")
-		builderModels        = fs.String("builder-models", "", "comma-separated round-robin models for parallel builders (e.g. gemini-3-flash-preview,gemini-4-neon)")
-		temp                 = fs.Float64("temp", -1, "optional sampling temperature (<0 leaves backend/agent default)")
-		thinkingBudget       = fs.Int("thinking-budget", -2, "optional Gemini thinking budget (0 disables, -1 dynamic, -2 unset)")
-		thinkingLevel        = fs.String("thinking-level", "", "Gemini thinking level (MINIMAL, LOW, MEDIUM, HIGH)")
-		thinkingLevelWorker  = fs.String("thinking-level-worker", "", "Gemini thinking level for parallel workers")
-		budgetTokens         = fs.Int64("budget-tokens", 0, "hard cumulative token budget (0 = unlimited)")
-		budgetUSD            = fs.Float64("budget-usd", 0, "hard cumulative USD cost cap (0 = unlimited)")
-		wallBudget           = fs.Duration("wall-budget", 0, "wall-clock budget for phase partitioning (e.g. 460s)")
-		stragglerGrace       = fs.Duration("straggler-grace", 30*time.Second, "grace period before cancelling straggler builders once quorum is reached in 3+ builder tournaments (0 disables)")
-		timeout              = fs.Duration("timeout", 0, "hard wall-clock timeout (e.g. 15m)")
-		withTestWriter       = fs.Bool("with-test-writer", true, "spawn parallel test-writer worker")
-		withDualTestOracle   = fs.Bool("dual-test-oracle", true, "run parallel functional (w-test-spec) and chaos/concurrency (w-test-chaos) test writers (defaults true in tournament)")
-		withLiveOracleStream = fs.Bool("live-oracle-stream", true, "stream finished contract oracle tests into active tournament builders and short-circuit Phase 1 on first clean 100% pass")
-		withSpecAuditor      = fs.Bool("with-spec-auditor", true, "run adversarial spec auditor in collab/tournament mode")
-		useFork              = fs.Bool("fork", true, "spawn workers via ForkSession from a warm base session")
-		stopOnFirstPass      = fs.Bool("stop-on-first-pass", true, "cancel remaining speculative workers on first passing SCORE >= 1.0")
-		preferTournament     = fs.Bool("prefer-tournament", false, "when --mode=auto, route non-single tasks to tournament")
-		preferFast           = fs.Bool("prefer-fast", false, "when --mode=smart, route small single-package tasks to single instead of lightweight tournament")
-		multiPkgCollab       = fs.Bool("multipkg-collab", true, "when --mode=smart, route repos with 3+ decoupled sibling Go packages to package-scoped collab")
-		autoSingleThreshold  = fs.Int("auto-single-threshold", 0, "auto-single byte threshold for small Go repos")
-		maxRetries           = fs.Int("max-retries", -1, "max retries per worker on gate rejection (<0 uses server default)")
-		maxTurns             = fs.Int("max-turns", 0, "max LLM turns per worker (0 uses role defaults: 32 tournament builders, 25 workers, 30 integrator/single)")
-		workspaceName        = fs.String("workspace", "", "optional pre-created AX Workspace name")
-		verifyCmd            = fs.String("verify", "", "verification shell command")
-		fastCheck            = fs.String("fast-check", "", "optional fast pre-check shell command")
-		liveBoardURL         = fs.String("live-board-url", "", "optional live board base URL override")
-		fidelity             = fs.String("fidelity", "", "snapshot fidelity: memory, rootfs, or volumes")
-		watch                = fs.Bool("watch", true, "stream events live until completion and fetch/apply diff")
-		apply                = fs.Bool("apply", true, "apply the verified diff back to --dir when --watch is true (ignored by default when --repo is set)")
+		dir                 = fs.String("dir", ".", "target repository or task directory (optional when --repo is set)")
+		gitRepo             = fs.String("repo", "", "git repository URL (https:// or file://) cloned shallowly on ax-server")
+		gitRef              = fs.String("ref", "", "optional git branch, tag, or commit ref to checkout with --repo")
+		gitSubdir           = fs.String("subdir", "", "optional repository subdirectory to target with --repo")
+		outDiff             = fs.String("out-diff", "", "optional file path to write the final verified unified diff")
+		promptText          = fs.String("prompt", "", "task prompt text (if empty, reads --prompt-file or <dir>/PROMPT.md)")
+		promptFile          = fs.String("prompt-file", "", "path to prompt file (defaults to <dir>/PROMPT.md when --prompt is empty)")
+		swarmID             = fs.String("id", "", "optional client-chosen swarm ID")
+		mode                = fs.String("mode", "coordinator", "execution mode (coordinator)")
+		workers             = fs.Int("workers", 0, "worker budget hint (0 uses server default)")
+		gateway             = fs.String("gateway", "", "AX egress gateway name")
+		image               = fs.String("image", os.Getenv("AX_UNIHARNESS_IMAGE"), "digest-pinned container image")
+		agentName           = fs.String("agent", "", "default agent harness (agy, claude, codex)")
+		agentCoordinator    = fs.String("agent-coordinator", "", "agent harness override for coordinator (agy, claude, codex)")
+		agentWorker         = fs.String("agent-worker", "", "agent harness override for workers (agy, claude, codex)")
+		modelName           = fs.String("model", "", "default model override")
+		modelCoordinator    = fs.String("model-coordinator", "", "model override for coordinator")
+		modelWorker         = fs.String("model-worker", "", "model override for workers")
+		thinkingLevel       = fs.String("thinking-level", "", "thinking level hint (MINIMAL, LOW, MEDIUM, HIGH)")
+		thinkingLevelWorker = fs.String("thinking-level-worker", "", "thinking level hint for workers")
+		budgetTokens        = fs.Int64("budget-tokens", 0, "hard cumulative token budget (0 = unlimited)")
+		budgetUSD           = fs.Float64("budget-usd", 0, "hard cumulative USD cost cap (0 = unlimited)")
+		wallBudget          = fs.Duration("wall-budget", 0, "wall-clock budget (e.g. 460s)")
+		timeout             = fs.Duration("timeout", 0, "hard wall-clock timeout (e.g. 15m)")
+		useFork             = fs.Bool("fork", true, "spawn workers via ForkSession from a warm base session")
+		maxTurns            = fs.Int("max-turns", 0, "max LLM turns per worker (0 uses default)")
+		workspaceName       = fs.String("workspace", "", "optional pre-created AX Workspace name")
+		verifyCmd           = fs.String("verify", "", "verification shell command")
+		liveBoardURL        = fs.String("live-board-url", "", "optional live board base URL override")
+		fidelity            = fs.String("fidelity", "", "snapshot fidelity: memory, rootfs, or volumes")
+		watch               = fs.Bool("watch", true, "stream events live until completion and fetch/apply diff")
+		apply               = fs.Bool("apply", true, "apply the verified diff back to --dir when --watch is true (ignored by default when --repo is set)")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -588,22 +424,14 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		Prompt:              prompt,
 		Mode:                strings.TrimSpace(*mode),
 		Workers:             int32(*workers),
-		Rounds:              int32(*rounds),
 		Gateway:             strings.TrimSpace(*gateway),
 		Image:               strings.TrimSpace(*image),
 		Agent:               strings.TrimSpace(*agentName),
 		AgentCoordinator:    strings.TrimSpace(*agentCoordinator),
 		AgentWorker:         strings.TrimSpace(*agentWorker),
-		AgentIntegrator:     strings.TrimSpace(*agentIntegrator),
-		EscalationAgent:     strings.TrimSpace(*escalationAgent),
-		BuilderAgents:       parseSwarmCSV(*builderAgents, true),
 		Model:               strings.TrimSpace(*modelName),
 		ModelCoordinator:    strings.TrimSpace(*modelCoordinator),
 		ModelWorker:         strings.TrimSpace(*modelWorker),
-		ModelIntegrator:     strings.TrimSpace(*modelIntegrator),
-		ModelAuditor:        strings.TrimSpace(*modelAuditor),
-		EscalationModel:     strings.TrimSpace(*escalationModel),
-		BuilderModels:       parseSwarmCSV(*builderModels, false),
 		ThinkingLevel:       strings.TrimSpace(*thinkingLevel),
 		ThinkingLevelWorker: strings.TrimSpace(*thinkingLevelWorker),
 		BudgetTokens:        *budgetTokens,
@@ -616,73 +444,13 @@ func runSwarmRun(ctx context.Context, sc v1alpha1.SwarmServiceClient, atespace s
 		GitRef:              refStr,
 		GitSubdir:           subdirStr,
 		VerifyCmd:           strings.TrimSpace(*verifyCmd),
-		FastCheck:           strings.TrimSpace(*fastCheck),
 		LiveBoardUrl:        strings.TrimSpace(*liveBoardURL),
-		PreferTournament:    *preferTournament,
-		PreferFast:          *preferFast,
-		AutoSingleThreshold: int32(*autoSingleThreshold),
 		MaxTurns:            int32(*maxTurns),
 		Fidelity:            strings.TrimSpace(*fidelity),
-	}
-	if visited["with-test-writer"] {
-		v := *withTestWriter
-		req.WithTestWriter = &v
-	}
-	if visited["dual-test-oracle"] {
-		v := *withDualTestOracle
-		req.WithDualTestOracle = &v
-	}
-	if visited["live-oracle-stream"] {
-		v := *withLiveOracleStream
-		req.WithLiveOracleStream = &v
-	}
-	if visited["with-spec-auditor"] {
-		v := *withSpecAuditor
-		req.WithSpecAuditor = &v
 	}
 	if visited["fork"] {
 		v := *useFork
 		req.Fork = &v
-	}
-	if visited["stop-on-first-pass"] {
-		v := *stopOnFirstPass
-		req.StopOnFirstPass = &v
-	}
-	if visited["multipkg-collab"] {
-		v := *multiPkgCollab
-		req.MultipkgCollab = &v
-	}
-	if visited["straggler-grace"] {
-		if *stragglerGrace < 0 {
-			return errors.New("--straggler-grace must be non-negative")
-		}
-		sec := int32(stragglerGrace.Seconds())
-		if *stragglerGrace > 0 && sec == 0 {
-			sec = 1
-		}
-		req.StragglerGraceSeconds = &sec
-	}
-	if visited["temp"] {
-		if math.IsNaN(*temp) || math.IsInf(*temp, 0) {
-			return errors.New("--temp must be a finite number")
-		}
-		if *temp >= 0 {
-			v := *temp
-			req.Temperature = &v
-		}
-	}
-	if visited["thinking-budget"] {
-		if *thinkingBudget < -2 {
-			return errors.New("--thinking-budget must be >= -1 (or -2 to leave unset)")
-		}
-		if *thinkingBudget != -2 {
-			v := int32(*thinkingBudget)
-			req.ThinkingBudget = &v
-		}
-	}
-	if *maxRetries >= 0 {
-		v := int32(*maxRetries)
-		req.MaxRetries = &v
 	}
 
 	runStart := time.Now()
@@ -1851,24 +1619,6 @@ func formatSwarmState(st v1alpha1.SwarmState) string {
 	default:
 		return "Unspecified"
 	}
-}
-
-func parseSwarmCSV(raw string, lower bool) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	var out []string
-	for _, part := range strings.Split(raw, ",") {
-		v := strings.TrimSpace(part)
-		if v == "" {
-			continue
-		}
-		if lower {
-			v = strings.ToLower(v)
-		}
-		out = append(out, v)
-	}
-	return out
 }
 
 func parseSwarmState(raw string) (v1alpha1.SwarmState, error) {

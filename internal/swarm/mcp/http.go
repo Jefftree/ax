@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/swarm/board"
-	"github.com/google/ax/internal/swarm/gate"
 )
 
 const defaultClaimTTL = 5 * time.Minute
@@ -55,10 +54,9 @@ func LoadToken(envVar, tokenFile string) (string, error) {
 	return "", fmt.Errorf("bearer token not configured")
 }
 
-// HTTPServer exposes the swarm board and gate over authenticated JSON HTTP.
+// HTTPServer exposes the swarm board and coordinator endpoints over authenticated JSON HTTP.
 type HTTPServer struct {
 	board      board.Store
-	gate       *gate.Gate
 	tokenHash  [32]byte
 	hasToken   bool
 	budgetFunc func() BudgetInfo
@@ -70,26 +68,25 @@ type HTTPServer struct {
 	coord          CoordinatorController
 }
 
-// NewHTTPServer creates an authenticated HTTP handler for board and gate.
-func NewHTTPServer(b board.Store, g *gate.Gate, token string, budgetFunc func() BudgetInfo) *HTTPServer {
+// NewHTTPServer creates an authenticated HTTP handler for the swarm board and coordinator.
+func NewHTTPServer(b board.Store, token string, budgetFunc func() BudgetInfo) *HTTPServer {
 	var hash [32]byte
 	hasToken := token != ""
 	if hasToken {
 		hash = sha256.Sum256([]byte(token))
 	}
-	return newHTTPServer(b, g, hash, hasToken, budgetFunc)
+	return newHTTPServer(b, hash, hasToken, budgetFunc)
 }
 
 // NewHTTPServerWithTokenHash creates an authenticated HTTP handler validating
 // bearer tokens against a precomputed SHA-256 digest.
-func NewHTTPServerWithTokenHash(b board.Store, g *gate.Gate, tokenHash [32]byte, budgetFunc func() BudgetInfo) *HTTPServer {
-	return newHTTPServer(b, g, tokenHash, true, budgetFunc)
+func NewHTTPServerWithTokenHash(b board.Store, tokenHash [32]byte, budgetFunc func() BudgetInfo) *HTTPServer {
+	return newHTTPServer(b, tokenHash, true, budgetFunc)
 }
 
-func newHTTPServer(b board.Store, g *gate.Gate, tokenHash [32]byte, hasToken bool, budgetFunc func() BudgetInfo) *HTTPServer {
+func newHTTPServer(b board.Store, tokenHash [32]byte, hasToken bool, budgetFunc func() BudgetInfo) *HTTPServer {
 	s := &HTTPServer{
 		board:      b,
-		gate:       g,
 		tokenHash:  tokenHash,
 		hasToken:   hasToken,
 		budgetFunc: budgetFunc,
@@ -102,10 +99,9 @@ func newHTTPServer(b board.Store, g *gate.Gate, tokenHash [32]byte, hasToken boo
 	s.mux.HandleFunc("GET /v1/read", s.auth(s.handleRead))
 	s.mux.HandleFunc("POST /v1/claim", s.auth(s.handleClaim))
 	s.mux.HandleFunc("POST /v1/release", s.auth(s.handleRelease))
-	s.mux.HandleFunc("POST /v1/submit", s.auth(s.handleSubmit))
 	s.mux.HandleFunc("GET /v1/status", s.auth(s.handleStatus))
 
-	// RESTful live board routes used by mid-turn fastagent integration.
+	// RESTful live board routes for sandboxed workers and coordinators.
 	s.mux.HandleFunc("POST /v1/board/entries", s.auth(s.handlePost))
 	s.mux.HandleFunc("GET /v1/board/entries", s.auth(s.handleRead))
 	s.mux.HandleFunc("POST /v1/board/claims", s.auth(s.handleClaim))
@@ -251,20 +247,6 @@ func (s *HTTPServer) handleListClaims(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, claims)
 }
 
-func (s *HTTPServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	if s.gate == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gate not configured"})
-		return
-	}
-	var sub gate.Submission
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&sub); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	res := s.gate.Submit(r.Context(), sub)
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (s *HTTPServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	all, err := s.board.Read(r.Context(), 0, board.Filter{})
 	if err != nil {
@@ -282,10 +264,6 @@ func (s *HTTPServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	resp := StatusResponse{
 		BoardTail: all,
 		Claims:    claims,
-	}
-	if s.gate != nil {
-		resp.BaseSHA = s.gate.BaseSHA()
-		resp.Leaderboard = s.gate.Leaderboard()
 	}
 	if s.budgetFunc != nil {
 		resp.Budget = s.budgetFunc()
@@ -416,16 +394,6 @@ func (c *Client) Release(ctx context.Context, paths []string) error {
 func (c *Client) ListClaims(ctx context.Context) ([]board.Claim, error) {
 	var out []board.Claim
 	err := c.doJSON(ctx, http.MethodGet, "/v1/board/claims", nil, &out)
-	return out, err
-}
-
-// Submit sends a git diff patch to the serialized gate.
-func (c *Client) Submit(ctx context.Context, sub gate.Submission) (gate.Result, error) {
-	if sub.Worker == "" {
-		sub.Worker = c.worker
-	}
-	var out gate.Result
-	err := c.doJSON(ctx, http.MethodPost, "/v1/submit", sub, &out)
 	return out, err
 }
 

@@ -20,8 +20,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/google/ax/internal/swarm/orchestrator"
 )
 
 func TestComputeSessionTTLSecondsAndDynamicBackendTTL(t *testing.T) {
@@ -48,14 +46,13 @@ func TestComputeSessionTTLSecondsAndDynamicBackendTTL(t *testing.T) {
 	}
 
 	mock, axClient, agentClient := startMockServer(t)
-	mock.fastAgentStdout = "{\"summary\":\"ok\",\"tokens\":10}\n"
 
 	// 1. Explicit MaxWallClock=15m sets TtlSeconds=1020 on created sessions.
 	b, err := New(Config{
 		AXClient:     axClient,
 		AgentClient:  agentClient,
-		Agent:        "fast",
-		Image:        "example.com/fast@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		Agent:        "agy",
+		Image:        "example.com/uniharness@sha256:1111111111111111111111111111111111111111111111111111111111111111",
 		MaxWallClock: 15 * time.Minute,
 	})
 	if err != nil {
@@ -63,7 +60,7 @@ func TestComputeSessionTTLSecondsAndDynamicBackendTTL(t *testing.T) {
 	}
 	defer func() { _ = b.Close(context.Background()) }()
 
-	if _, err := b.RunWorker(context.Background(), orchestrator.WorkerTask{
+	if _, err := b.RunWorker(context.Background(), WorkerTask{
 		WorkerID: "b1",
 		Role:     "builder",
 		Prompt:   "test",
@@ -85,13 +82,12 @@ func TestComputeSessionTTLSecondsAndDynamicBackendTTL(t *testing.T) {
 
 	// 2. Context deadline longer than default 600s also bumps TtlSeconds dynamically.
 	mock2, axClient2, agentClient2 := startMockServer(t)
-	mock2.fastAgentStdout = "{\"summary\":\"ok\",\"tokens\":10}\n"
 
 	b2, err := New(Config{
 		AXClient:    axClient2,
 		AgentClient: agentClient2,
-		Agent:       "fast",
-		Image:       "example.com/fast@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		Agent:       "agy",
+		Image:       "example.com/uniharness@sha256:1111111111111111111111111111111111111111111111111111111111111111",
 	})
 	if err != nil {
 		t.Fatalf("New b2: %v", err)
@@ -100,7 +96,7 @@ func TestComputeSessionTTLSecondsAndDynamicBackendTTL(t *testing.T) {
 
 	longCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
-	if _, err := b2.RunWorker(longCtx, orchestrator.WorkerTask{
+	if _, err := b2.RunWorker(longCtx, WorkerTask{
 		WorkerID: "b2",
 		Role:     "builder",
 		Prompt:   "test",

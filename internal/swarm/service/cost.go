@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package orchestrator
+package service
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/google/ax/internal/swarm/axbackend"
+)
 
 // ModelPricing defines per-million-token USD pricing for a model family.
 // PromptTokens reported by backends include CachedTokens, so uncached input
@@ -115,10 +119,6 @@ func CostModelHint(model, agent string) string {
 
 // EstimateCostUSD calculates the estimated USD cost for a single turn or
 // cumulative token breakdown using PricingForModel(model).
-//
-// promptTokens is the total input token count (which includes cachedTokens);
-// uncached input is billed as max(promptTokens - cachedTokens, 0).
-// outputTokens and thoughtTokens are billed together at OutputPerMillion.
 func EstimateCostUSD(model string, promptTokens, cachedTokens, outputTokens, thoughtTokens int64) float64 {
 	if promptTokens < 0 {
 		promptTokens = 0
@@ -146,7 +146,7 @@ func EstimateCostUSD(model string, promptTokens, cachedTokens, outputTokens, tho
 // EstimateWorkerResultCostUSD estimates USD cost for a WorkerResult. When only
 // aggregate Tokens are reported without a prompt/output breakdown, it applies a
 // conservative 80% uncached input / 20% output split.
-func EstimateWorkerResultCostUSD(model string, res WorkerResult) float64 {
+func EstimateWorkerResultCostUSD(model string, res axbackend.WorkerResult) float64 {
 	if res.PromptTokens > 0 || res.OutputTokens > 0 || res.CachedTokens > 0 || res.ThoughtTokens > 0 {
 		return EstimateCostUSD(model, res.PromptTokens, res.CachedTokens, res.OutputTokens, res.ThoughtTokens)
 	}

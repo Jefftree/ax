@@ -104,18 +104,14 @@ spec:
               value: "${AX_RUNNER_VOLUME_IMAGE}"
             - name: AX_UNIHARNESS_IMAGE
               value: "${AX_UNIHARNESS_IMAGE}"
-            - name: AX_FAST_AGENT_IMAGE
-              value: "${AX_FAST_AGENT_IMAGE}"
+            - name: AX_VERIFIER_IMAGE
+              value: "${AX_VERIFIER_IMAGE}"
             - name: AX_SWARM_BOARD_PUBLIC_URL
               value: "http://ax-swarm-board.$(POD_NAMESPACE).svc.cluster.local:8090"
             - name: AX_SWARM_DEFAULT_AGENT
               value: "${AX_SWARM_DEFAULT_AGENT}"
             - name: AX_SWARM_DEFAULT_MODEL
               value: "${AX_SWARM_DEFAULT_MODEL}"
-            - name: AX_SWARM_DEFAULT_AUDITOR_MODEL
-              value: "${AX_SWARM_DEFAULT_AUDITOR_MODEL}"
-            - name: AX_SWARM_DEFAULT_ESCALATION_MODEL
-              value: "${AX_SWARM_DEFAULT_ESCALATION_MODEL}"
             - name: AX_SWARM_DEFAULT_GATEWAY
               value: "${AX_SWARM_DEFAULT_GATEWAY}"
           ports:

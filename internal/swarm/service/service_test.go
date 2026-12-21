@@ -22,19 +22,21 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/mcp"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -44,11 +46,41 @@ import (
 )
 
 type funcWorkerBackend struct {
-	fn func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error)
+	fn func(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error)
 }
 
-func (f funcWorkerBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+func (f funcWorkerBackend) RunWorker(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 	return f.fn(ctx, task)
+}
+
+// runSingleWorkerCoord drives a minimal coordinator turn that spawns one worker,
+// waits for it to finish, and selects its patch via ax_finish_swarm.
+func runSingleWorkerCoord(t *testing.T, task axbackend.WorkerTask, workerID, prompt string) (axbackend.WorkerResult, error) {
+	t.Helper()
+	var sp mcp.SpawnWorkerResponse
+	if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
+		WorkerID: workerID,
+		Role:     "builder",
+		Prompt:   prompt,
+	}, &sp); code != http.StatusOK {
+		return axbackend.WorkerResult{}, errors.New("spawn_worker failed")
+	}
+	var wr mcp.WaitWorkersResponse
+	if code := coordPostJSON(t, task.CoordURL+"/wait_workers", task.CoordToken, mcp.WaitWorkersRequest{
+		WorkerIDs: []string{workerID},
+		WaitAll:   true,
+		TimeoutS:  30,
+	}, &wr); code != http.StatusOK || wr.TimedOut {
+		return axbackend.WorkerResult{}, errors.New("wait_workers failed")
+	}
+	var fin mcp.FinishSwarmResponse
+	if code := coordPostJSON(t, task.CoordURL+"/finish_swarm", task.CoordToken, mcp.FinishSwarmRequest{
+		WorkerID: workerID,
+		Summary:  "verified " + workerID,
+	}, &fin); code != http.StatusOK {
+		return axbackend.WorkerResult{}, errors.New("finish_swarm failed")
+	}
+	return axbackend.WorkerResult{Summary: "coordinator finished"}, nil
 }
 
 func startTestSwarmGRPCServer(t *testing.T, svc *Service) v1alpha1.SwarmServiceClient {
@@ -86,19 +118,24 @@ func TestSwarmServiceEndToEndGRPC(t *testing.T) {
 	tempBase := t.TempDir()
 	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
 	t.Cleanup(func() { _ = router.Close() })
+	boardSrv := httptest.NewServer(router)
+	t.Cleanup(boardSrv.Close)
 
 	var seenLiveBoardURL atomic.Value
 	backend := funcWorkerBackend{
-		fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		fn: func(_ context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+			if task.WorkerID == "coordinator" {
+				return runSingleWorkerCoord(t, task, "w1", "Fix Add in calc.go")
+			}
 			if task.LiveBoardURL != "" {
 				seenLiveBoardURL.Store(task.LiveBoardURL)
 			}
 			// Fix calc.go directly in the worker's isolated git worktree.
 			fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
-			return orchestrator.WorkerResult{
+			return axbackend.WorkerResult{
 				Summary:       "fixed Add implementation",
 				Tokens:        1000,
 				PromptTokens:  700,
@@ -112,9 +149,9 @@ func TestSwarmServiceEndToEndGRPC(t *testing.T) {
 	svc := New(Options{
 		Store:              NewMemorySwarmStore(),
 		BoardRouter:        router,
-		LiveBoardPublicURL: "http://ax-swarm-board.ax-system.svc.cluster.local:8090",
+		LiveBoardPublicURL: boardSrv.URL,
 		TempBaseDir:        tempBase,
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			return backend, nil, nil
 		},
 	})
@@ -123,16 +160,12 @@ func TestSwarmServiceEndToEndGRPC(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	withTW := false
-	withSA := false
 	created, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-e2e-1",
-		Prompt:          "Fix Add bug in calc.go so TestAdd passes",
-		Mode:            "speculative",
-		Workers:         2,
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:      "swarm-e2e-1",
+		Prompt:  "Fix Add bug in calc.go so TestAdd passes",
+		Mode:    "coordinator",
+		Workers: 2,
+		Files:   sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm: %v", err)
@@ -174,8 +207,9 @@ func TestSwarmServiceEndToEndGRPC(t *testing.T) {
 	}
 
 	// Verify in-process live board URL was wired to workers with our swarm ID.
-	if gotURL, _ := seenLiveBoardURL.Load().(string); gotURL != "http://ax-swarm-board.ax-system.svc.cluster.local:8090/swarms/swarm-e2e-1" {
-		t.Fatalf("worker LiveBoardURL = %q, want .../swarms/swarm-e2e-1", gotURL)
+	wantBoardURL := boardSrv.URL + "/swarms/swarm-e2e-1"
+	if gotURL, _ := seenLiveBoardURL.Load().(string); gotURL != wantBoardURL {
+		t.Fatalf("worker LiveBoardURL = %q, want %q", gotURL, wantBoardURL)
 	}
 
 	// Historical replay with since_seq skips earlier events and terminates immediately.
@@ -227,7 +261,7 @@ func TestSwarmServiceEndToEndGRPC(t *testing.T) {
 	if !strings.Contains(diffResp.GetDiff(), "+func Add(a, b int) int { return a + b }") {
 		t.Fatalf("unexpected diff:\n%s", diffResp.GetDiff())
 	}
-	if diffResp.GetMerged() < 1 || diffResp.GetStrategy() != "speculative" {
+	if diffResp.GetMerged() < 1 || diffResp.GetStrategy() != StrategyCoordinator {
 		t.Fatalf("unexpected diff metadata: merged=%d strategy=%q", diffResp.GetMerged(), diffResp.GetStrategy())
 	}
 
@@ -253,16 +287,11 @@ func TestSwarmServiceEndToEndGRPC(t *testing.T) {
 		t.Fatalf("expected staging dir to be cleaned up, stat err=%v", err)
 	}
 
-	// Verify ListSwarms filtering and pagination.
-	withTW2 := false
-	withSA2 := false
+	// Verify ListSwarms filtering and pagination (empty mode defaults to coordinator).
 	_, err = cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-e2e-2",
-		Prompt:          "Fix Add bug in calc.go",
-		Mode:            "single",
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW2,
-		WithSpecAuditor: &withSA2,
+		Id:     "swarm-e2e-2",
+		Prompt: "Fix Add bug in calc.go",
+		Files:  sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm 2: %v", err)
@@ -309,15 +338,15 @@ func TestSwarmServiceCancelActiveAndIdempotent(t *testing.T) {
 	svc := New(Options{
 		Store:       NewMemorySwarmStore(),
 		TempBaseDir: tempBase,
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			return funcWorkerBackend{
-				fn: func(ctx context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+				fn: func(ctx context.Context, _ axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 					select {
 					case started <- struct{}{}:
 					default:
 					}
 					<-ctx.Done()
-					return orchestrator.WorkerResult{Tokens: 42}, ctx.Err()
+					return axbackend.WorkerResult{Tokens: 42}, ctx.Err()
 				},
 			}, nil, nil
 		},
@@ -327,15 +356,11 @@ func TestSwarmServiceCancelActiveAndIdempotent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	withTW := false
-	withSA := false
 	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-cancel-1",
-		Prompt:          "Long running task",
-		Mode:            "single",
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:     "swarm-cancel-1",
+		Prompt: "Long running task",
+		Mode:   "coordinator",
+		Files:  sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm: %v", err)
@@ -401,15 +426,39 @@ func TestSwarmServiceCancelActiveAndIdempotent(t *testing.T) {
 }
 
 func TestSwarmServiceHardTokenBudgetEnforcement(t *testing.T) {
-	var calls atomic.Int32
+	var workerCalls atomic.Int32
 	svc := New(Options{
 		Store:       NewMemorySwarmStore(),
 		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			return funcWorkerBackend{
-				fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-					calls.Add(1)
-					return orchestrator.WorkerResult{
+				fn: func(_ context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+					if task.WorkerID == "coordinator" {
+						var sp1 mcp.SpawnWorkerResponse
+						if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
+							WorkerID: "w1",
+							Prompt:   "first attempt",
+						}, &sp1); code != http.StatusOK {
+							return axbackend.WorkerResult{}, errors.New("spawn w1 failed")
+						}
+						var wr mcp.WaitWorkersResponse
+						_ = coordPostJSON(t, task.CoordURL+"/wait_workers", task.CoordToken, mcp.WaitWorkersRequest{
+							WorkerIDs: []string{"w1"},
+							WaitAll:   true,
+							TimeoutS:  10,
+						}, &wr)
+						// Attempting a second spawn after budget is blown must be rejected.
+						var sp2 mcp.SpawnWorkerResponse
+						if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
+							WorkerID: "w2",
+							Prompt:   "second attempt",
+						}, &sp2); code == http.StatusOK {
+							t.Errorf("expected spawn w2 to be rejected after token budget exceeded")
+						}
+						return axbackend.WorkerResult{}, errors.New("budget hit")
+					}
+					workerCalls.Add(1)
+					return axbackend.WorkerResult{
 						Summary: "expensive turn",
 						Tokens:  600,
 					}, errors.New("retryable error")
@@ -422,18 +471,12 @@ func TestSwarmServiceHardTokenBudgetEnforcement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	withTW := false
-	withSA := false
-	retries := int32(3)
 	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-budget-1",
-		Prompt:          "Fix bug",
-		Mode:            "single",
-		BudgetTokens:    500,
-		MaxRetries:      &retries,
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:           "swarm-budget-1",
+		Prompt:       "Fix bug",
+		Mode:         "coordinator",
+		BudgetTokens: 500,
+		Files:        sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm: %v", err)
@@ -469,17 +512,17 @@ func TestSwarmServiceHardTokenBudgetEnforcement(t *testing.T) {
 	if !strings.Contains(got.GetError(), "token budget exceeded") {
 		t.Fatalf("error = %q, want token budget exceeded", got.GetError())
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("worker calls = %d, want 1 (hard budget must block retries)", calls.Load())
+	if workerCalls.Load() != 1 {
+		t.Fatalf("worker calls = %d, want 1 (hard budget must block further spawns)", workerCalls.Load())
 	}
 }
 
 func TestSwarmServiceValidationAndErrors(t *testing.T) {
 	svc := New(Options{
 		Store: NewMemorySwarmStore(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				return orchestrator.WorkerResult{}, nil
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, _ axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+				return axbackend.WorkerResult{}, nil
 			}}, nil, nil
 		},
 	})
@@ -492,7 +535,10 @@ func TestSwarmServiceValidationAndErrors(t *testing.T) {
 	}{
 		{"empty prompt", &v1alpha1.CreateSwarmRequest{}},
 		{"bad mode", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Mode: "bogus"}},
+		{"removed legacy mode single", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Mode: "single"}},
+		{"removed legacy mode smart", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Mode: "smart"}},
 		{"bad agent", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Agent: "unknown"}},
+		{"removed fast agent", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Agent: "fast"}},
 		{"negative budget", &v1alpha1.CreateSwarmRequest{Prompt: "hi", BudgetTokens: -1}},
 		{"path traversal", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Files: []*v1alpha1.File{{Path: "../escape.go", Content: "x"}}}},
 		{"git path", &v1alpha1.CreateSwarmRequest{Prompt: "hi", Files: []*v1alpha1.File{{Path: ".git/config", Content: "x"}}}},
@@ -516,11 +562,11 @@ func TestSwarmServiceValidationAndErrors(t *testing.T) {
 	}
 
 	// Duplicate ID returns AlreadyExists.
-	_, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{Id: "dup-id", Prompt: "p", Mode: "single"})
+	_, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{Id: "dup-id", Prompt: "p", Mode: "coordinator"})
 	if err != nil {
 		t.Fatalf("first create: %v", err)
 	}
-	if _, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{Id: "dup-id", Prompt: "p", Mode: "single"}); status.Code(err) != codes.AlreadyExists {
+	if _, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{Id: "dup-id", Prompt: "p", Mode: "coordinator"}); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate create: got %v, want AlreadyExists", status.Code(err))
 	}
 }
@@ -692,8 +738,11 @@ func TestInProcClientsAndSandboxVerifyRunner(t *testing.T) {
 			t.Fatalf("exec[%d] used session %q, want pooled session %q", i, sid, fakeAgent.createdIDs[0])
 		}
 	}
-	if fakeAgent.createdReqs[0].GetAgent() != "fast" {
-		t.Fatalf("verifier session agent = %q, want fast", fakeAgent.createdReqs[0].GetAgent())
+	if fakeAgent.createdReqs[0].GetAgent() != "agy" {
+		t.Fatalf("verifier session agent = %q, want agy", fakeAgent.createdReqs[0].GetAgent())
+	}
+	if !slices.Equal(fakeAgent.createdReqs[0].GetCommands(), []string{"sleep", "infinity"}) {
+		t.Fatalf("verifier session commands = %v, want [sleep infinity]", fakeAgent.createdReqs[0].GetCommands())
 	}
 	// Verify script cleans /tmp/verify-* between calls without exec bypassing trap EXIT.
 	joinedCmd := strings.Join(fakeAgent.lastExecReq.GetCommand(), " ")
@@ -736,102 +785,6 @@ func TestSwarmServiceRecover(t *testing.T) {
 	}
 }
 
-func TestSwarmServiceHeterogeneousRoutingValidationAndImageSelection(t *testing.T) {
-	// Verify allSwarmAgentsFast disables FastImage whenever any builder/role agent is non-fast.
-	if !allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", BuilderAgents: []string{"fast", "fast"}}, "fast") {
-		t.Fatal("expected all-fast swarm to qualify for FastImage")
-	}
-	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", BuilderAgents: []string{"fast", "agy"}}, "fast") {
-		t.Fatal("expected mixed fast+agy BuilderAgents to require full uniharness Image")
-	}
-	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", AgentIntegrator: "claude"}, "fast") {
-		t.Fatal("expected claude AgentIntegrator to require full uniharness Image")
-	}
-
-	var (
-		mu    sync.Mutex
-		tasks = make(map[string]orchestrator.WorkerTask)
-	)
-	svc := New(Options{
-		Store:       NewMemorySwarmStore(),
-		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				mu.Lock()
-				tasks[task.WorkerID] = task
-				mu.Unlock()
-				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
-				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
-					return orchestrator.WorkerResult{}, err
-				}
-				return orchestrator.WorkerResult{Summary: "ok", Tokens: 100}, nil
-			}}, nil, nil
-		},
-	})
-	cl := startTestSwarmGRPCServer(t, svc)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Invalid builder_agents must be rejected with InvalidArgument.
-	if _, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Prompt:        "fix",
-		BuilderAgents: []string{"fast", "bogus"},
-	}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("invalid builder_agents code = %v (%v), want InvalidArgument", status.Code(err), err)
-	}
-
-	stopFirst := false
-	withTW := false
-	withSA := false
-	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-het-1",
-		Prompt:          "Fix Add bug",
-		Mode:            "speculative",
-		Workers:         2,
-		StopOnFirstPass: &stopFirst,
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
-		Agent:           "fast",
-		BuilderModels:   []string{"gemini-3-flash-preview", "gemini-4-neon"},
-		BuilderAgents:   []string{"fast", "agy"},
-		ModelIntegrator: "gemini-4-carbon",
-		ModelAuditor:    "gemini-4-neon",
-		Files:           sampleGoFiles(),
-	})
-	if err != nil {
-		t.Fatalf("CreateSwarm: %v", err)
-	}
-	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
-	if err != nil {
-		t.Fatalf("StreamSwarmEvents: %v", err)
-	}
-	var sawModelInEvents bool
-	for {
-		ev, err := st.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Recv: %v", err)
-		}
-		if strings.Contains(ev.GetMessage(), "model=gemini-4-neon") {
-			sawModelInEvents = true
-		}
-	}
-	if !sawModelInEvents {
-		t.Fatal("expected streamed worker events to include heterogeneous model=gemini-4-neon")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if tasks["spec-1"].Model != "gemini-3-flash-preview" || tasks["spec-1"].Agent != "fast" {
-		t.Fatalf("spec-1 = (%q, %q), want (gemini-3-flash-preview, fast)", tasks["spec-1"].Model, tasks["spec-1"].Agent)
-	}
-	if tasks["spec-2"].Model != "gemini-4-neon" || tasks["spec-2"].Agent != "agy" {
-		t.Fatalf("spec-2 = (%q, %q), want (gemini-4-neon, agy)", tasks["spec-2"].Model, tasks["spec-2"].Agent)
-	}
-}
-
 func TestSwarmServiceGetSwarmBoardPostMortemAndFiltering(t *testing.T) {
 	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
 	t.Cleanup(func() { _ = router.Close() })
@@ -844,8 +797,11 @@ func TestSwarmServiceGetSwarmBoardPostMortemAndFiltering(t *testing.T) {
 		BoardRouter:        router,
 		LiveBoardPublicURL: httpSrv.URL,
 		TempBaseDir:        t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+				if task.WorkerID == "coordinator" {
+					return runSingleWorkerCoord(t, task, "w1", "Fix Add in calc.go")
+				}
 				if task.LiveBoardURL != "" && task.Token != "" {
 					workerToken.Store(task.Token)
 					cl := mcp.NewClient(task.LiveBoardURL, task.Token, task.WorkerID)
@@ -854,9 +810,9 @@ func TestSwarmServiceGetSwarmBoardPostMortemAndFiltering(t *testing.T) {
 				}
 				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
 				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
-					return orchestrator.WorkerResult{}, err
+					return axbackend.WorkerResult{}, err
 				}
-				return orchestrator.WorkerResult{Summary: "fixed Add", Tokens: 200}, nil
+				return axbackend.WorkerResult{Summary: "fixed Add", Tokens: 200}, nil
 			}}, nil, nil
 		},
 	})
@@ -872,16 +828,12 @@ func TestSwarmServiceGetSwarmBoardPostMortemAndFiltering(t *testing.T) {
 		t.Fatalf("invalid kind code = %v, want InvalidArgument", status.Code(err))
 	}
 
-	withTW := false
-	withSA := false
 	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-board-1",
-		Prompt:          "Fix Add bug in calc.go",
-		Mode:            "speculative",
-		Workers:         2,
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:      "swarm-board-1",
+		Prompt:  "Fix Add bug in calc.go",
+		Mode:    "coordinator",
+		Workers: 2,
+		Files:   sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm: %v", err)
@@ -960,90 +912,14 @@ func TestSwarmServiceGetSwarmBoardPostMortemAndFiltering(t *testing.T) {
 	}
 }
 
-func TestSwarmServiceGetSwarmBoardSingleModeStoreFallback(t *testing.T) {
-	svc := New(Options{
-		Store:       NewMemorySwarmStore(),
-		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
-				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
-					return orchestrator.WorkerResult{}, err
-				}
-				return orchestrator.WorkerResult{Summary: "fixed in single mode", Tokens: 150}, nil
-			}}, nil, nil
-		},
-	})
-	cl := startTestSwarmGRPCServer(t, svc)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	withTW := false
-	withSA := false
-	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-single-board",
-		Prompt:          "Fix Add",
-		Mode:            "single",
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
-	})
-	if err != nil {
-		t.Fatalf("CreateSwarm: %v", err)
-	}
-	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
-	if err != nil {
-		t.Fatalf("StreamSwarmEvents: %v", err)
-	}
-	for {
-		if _, err := st.Recv(); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatalf("Recv: %v", err)
-		}
-	}
-
-	boardResp, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: sw.GetId()})
-	if err != nil {
-		t.Fatalf("GetSwarmBoard single: %v", err)
-	}
-	if len(boardResp.GetEntries()) == 0 {
-		t.Fatal("expected single-mode gate artifact entry to be retained in SwarmStore board")
-	}
-	if boardResp.GetEntries()[0].GetKind() != "artifact" {
-		t.Fatalf("expected artifact entry, got %+v", boardResp.GetEntries()[0])
-	}
-}
-
-func TestSwarmServiceValidationStragglerGraceNegative(t *testing.T) {
-	neg := int32(-1)
-	err := validateCreateSwarmRequest(&v1alpha1.CreateSwarmRequest{
-		Prompt:                "fix bug",
-		StragglerGraceSeconds: &neg,
-	})
-	if err == nil || !strings.Contains(err.Error(), "straggler_grace_seconds") {
-		t.Fatalf("expected straggler_grace_seconds validation error, got %v", err)
-	}
-}
-
-func TestSwarmServiceH20ValidationAndImageSelection(t *testing.T) {
-	// Verify allSwarmAgentsFast requires full uniharness image when escalation uses non-fast harness.
-	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", EscalationAgent: "agy"}, "fast") {
-		t.Fatal("expected EscalationAgent=agy to require full uniharness Image")
-	}
-	if allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", EscalationModel: "agy/gemini-3.1-pro-low"}, "fast") {
-		t.Fatal("expected EscalationModel=agy/... to require full uniharness Image")
-	}
-	if !allSwarmAgentsFast(&v1alpha1.CreateSwarmRequest{Agent: "fast", EscalationModel: "gemini-pro-latest"}, "fast") {
-		t.Fatal("expected EscalationModel on fast harness to keep FastImage")
-	}
-
+func TestSwarmServiceGitAndBudgetValidation(t *testing.T) {
 	cases := []struct {
 		name string
 		req  *v1alpha1.CreateSwarmRequest
 	}{
 		{"negative budget_usd", &v1alpha1.CreateSwarmRequest{Prompt: "p", BudgetUsd: -0.01}},
-		{"bad escalation_agent", &v1alpha1.CreateSwarmRequest{Prompt: "p", EscalationAgent: "bogus"}},
+		{"unsupported agent_worker fast", &v1alpha1.CreateSwarmRequest{Prompt: "p", AgentWorker: "fast"}},
+		{"unsupported agent_coordinator fast", &v1alpha1.CreateSwarmRequest{Prompt: "p", AgentCoordinator: "fast"}},
 		{"http scheme rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "http://example.com/repo.git"}},
 		{"ssh scheme rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "ssh://git@github.com/a/b.git"}},
 		{"ext scheme rejected", &v1alpha1.CreateSwarmRequest{Prompt: "p", GitRepo: "ext::sh -c id"}},
@@ -1129,14 +1005,17 @@ func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
 	svc := New(Options{
 		Store:       NewMemorySwarmStore(),
 		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+				if task.WorkerID == "coordinator" {
+					return runSingleWorkerCoord(t, task, "w1", "Fix cloned workspace")
+				}
 				if data, err := os.ReadFile(filepath.Join(task.WorkDir, "calc.go")); err == nil && strings.Contains(string(data), "feature-mul marker") {
 					fixed := "package gitcalc\n\nfunc Calc(a, b int) int { return a * b } // feature-mul marker\n"
 					if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
-						return orchestrator.WorkerResult{}, err
+						return axbackend.WorkerResult{}, err
 					}
-					return orchestrator.WorkerResult{
+					return axbackend.WorkerResult{
 						Summary:      "fixed feature-mul Calc",
 						Tokens:       100_000,
 						PromptTokens: 80_000,
@@ -1146,16 +1025,16 @@ func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(task.WorkDir, "sub.go")); err == nil {
 					fixed := "package subpkg\n\nfunc Double(n int) int { return n * 2 }\n"
 					if err := os.WriteFile(filepath.Join(task.WorkDir, "sub.go"), []byte(fixed), 0o644); err != nil {
-						return orchestrator.WorkerResult{}, err
+						return axbackend.WorkerResult{}, err
 					}
-					return orchestrator.WorkerResult{
+					return axbackend.WorkerResult{
 						Summary:      "fixed subpkg Double",
 						Tokens:       50_000,
 						PromptTokens: 40_000,
 						OutputTokens: 10_000,
 					}, nil
 				}
-				return orchestrator.WorkerResult{}, errors.New("unexpected cloned workspace contents")
+				return axbackend.WorkerResult{}, errors.New("unexpected cloned workspace contents")
 			}}, nil, nil
 		},
 	})
@@ -1180,17 +1059,13 @@ func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
 	}
 
 	// 1. Clone specific branch via file:// URL (no inline Files, no WorkspaceName).
-	withTW := false
-	withSA := false
 	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-git-branch",
-		Prompt:          "Fix Calc in feature-mul branch",
-		Mode:            "single",
-		Model:           "gemini-3-flash-preview",
-		GitRepo:         bareURL,
-		GitRef:          branchName,
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:      "swarm-git-branch",
+		Prompt:  "Fix Calc in feature-mul branch",
+		Mode:    "coordinator",
+		Model:   "gemini-3-flash-preview",
+		GitRepo: bareURL,
+		GitRef:  branchName,
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm git branch: %v", err)
@@ -1223,14 +1098,12 @@ func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
 
 	// 2. Clone by explicit commit SHA.
 	swSHA, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-git-sha",
-		Prompt:          "Fix Calc at explicit SHA",
-		Mode:            "single",
-		Model:           "gemini-3-flash-preview",
-		GitRepo:         bareURL,
-		GitRef:          branchSHA,
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:      "swarm-git-sha",
+		Prompt:  "Fix Calc at explicit SHA",
+		Mode:    "coordinator",
+		Model:   "gemini-3-flash-preview",
+		GitRepo: bareURL,
+		GitRef:  branchSHA,
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm git sha: %v", err)
@@ -1243,15 +1116,13 @@ func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
 
 	// 3. Clone with git_subdir targeting subpkg/.
 	swSub, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-git-subdir",
-		Prompt:          "Fix Double in subpkg",
-		Mode:            "single",
-		Model:           "gemini-3-flash-preview",
-		GitRepo:         bareURL,
-		GitRef:          "main",
-		GitSubdir:       "subpkg",
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:        "swarm-git-subdir",
+		Prompt:    "Fix Double in subpkg",
+		Mode:      "coordinator",
+		Model:     "gemini-3-flash-preview",
+		GitRepo:   bareURL,
+		GitRef:    "main",
+		GitSubdir: "subpkg",
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm git subdir: %v", err)
@@ -1267,15 +1138,38 @@ func TestSwarmServiceGitRepoCloneRefAndSubdir(t *testing.T) {
 }
 
 func TestSwarmServiceBudgetUSDHardCapBlocksRetries(t *testing.T) {
-	var calls atomic.Int32
+	var workerCalls atomic.Int32
 	svc := New(Options{
 		Store:       NewMemorySwarmStore(),
 		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				calls.Add(1)
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(_ context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+				if task.WorkerID == "coordinator" {
+					var sp1 mcp.SpawnWorkerResponse
+					if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
+						WorkerID: "w1",
+						Prompt:   "first attempt",
+					}, &sp1); code != http.StatusOK {
+						return axbackend.WorkerResult{}, errors.New("spawn w1 failed")
+					}
+					var wr mcp.WaitWorkersResponse
+					_ = coordPostJSON(t, task.CoordURL+"/wait_workers", task.CoordToken, mcp.WaitWorkersRequest{
+						WorkerIDs: []string{"w1"},
+						WaitAll:   true,
+						TimeoutS:  10,
+					}, &wr)
+					var sp2 mcp.SpawnWorkerResponse
+					if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
+						WorkerID: "w2",
+						Prompt:   "second attempt",
+					}, &sp2); code == http.StatusOK {
+						t.Errorf("expected spawn w2 to be rejected after USD cap exceeded")
+					}
+					return axbackend.WorkerResult{}, errors.New("usd cap hit")
+				}
+				workerCalls.Add(1)
 				// On gemini-pro-latest: 100k output tokens = $1.00 (> $0.50 cap).
-				return orchestrator.WorkerResult{
+				return axbackend.WorkerResult{
 					Summary:      "expensive attempt",
 					Tokens:       100_000,
 					OutputTokens: 100_000,
@@ -1287,19 +1181,13 @@ func TestSwarmServiceBudgetUSDHardCapBlocksRetries(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	withTW := false
-	withSA := false
-	retries := int32(3)
 	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-budget-usd-1",
-		Prompt:          "Fix bug",
-		Mode:            "single",
-		Model:           "gemini-pro-latest",
-		BudgetUsd:       0.50,
-		MaxRetries:      &retries,
-		Files:           sampleGoFiles(),
-		WithTestWriter:  &withTW,
-		WithSpecAuditor: &withSA,
+		Id:        "swarm-budget-usd-1",
+		Prompt:    "Fix bug",
+		Mode:      "coordinator",
+		Model:     "gemini-pro-latest",
+		BudgetUsd: 0.50,
+		Files:     sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm: %v", err)
@@ -1335,127 +1223,8 @@ func TestSwarmServiceBudgetUSDHardCapBlocksRetries(t *testing.T) {
 	if got.GetEstimatedCostUsd() < 0.99 {
 		t.Fatalf("EstimatedCostUsd = %.4f, want >= 1.00", got.GetEstimatedCostUsd())
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("worker calls = %d, want 1 (USD cap must stop retries)", calls.Load())
-	}
-}
-
-func TestSwarmServiceLiveOracleCompactEventAndToggle(t *testing.T) {
-	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
-	defer router.Close()
-
-	specSrc := "package demo\nimport \"testing\"\n// HUGE_ORACLE_BODY_SHOULD_NOT_FLOOD_EVENTS\nfunc TestSpec_Add(t *testing.T) { if Add(2, 3) != 5 { t.Fatal(\"bad\") } }\n"
-	chaosSrc := "package demo\nimport \"testing\"\nfunc TestChaos_Add(t *testing.T) { if Add(0, 0) != 0 { t.Fatal(\"bad\") } }\n"
-
-	svc := New(Options{
-		Store:       NewMemorySwarmStore(),
-		TempBaseDir: t.TempDir(),
-		BoardRouter: router,
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				switch task.WorkerID {
-				case "w-test-spec":
-					return orchestrator.WorkerResult{Summary: "spec", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte(specSrc), 0o644)
-				case "w-test-chaos":
-					return orchestrator.WorkerResult{Summary: "chaos", Tokens: 10}, os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_chaos_test.go"), []byte(chaosSrc), 0o644)
-				case "b1", "b2":
-					fixed := "package demo\n\nfunc Add(a, b int) int { return a + b }\n"
-					return orchestrator.WorkerResult{Summary: "fixed", Tokens: 20}, os.WriteFile(filepath.Join(task.WorkDir, "math.go"), []byte(fixed), 0o644)
-				default:
-					return orchestrator.WorkerResult{}, nil
-				}
-			}}, nil, nil
-		},
-	})
-	cl := startTestSwarmGRPCServer(t, svc)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	withSA := false
-	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-live-oracle-1",
-		Prompt:          "Fix Add(a, b) to return a + b.",
-		Mode:            "tournament",
-		Workers:         2,
-		Files:           sampleGoFiles(),
-		WithSpecAuditor: &withSA,
-	})
-	if err != nil {
-		t.Fatalf("CreateSwarm: %v", err)
-	}
-
-	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
-	if err != nil {
-		t.Fatalf("StreamSwarmEvents: %v", err)
-	}
-	sawCompactOracleEvent := false
-	for {
-		ev, err := st.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("Recv: %v", err)
-		}
-		if strings.Contains(ev.GetMessage(), "HUGE_ORACLE_BODY_SHOULD_NOT_FLOOD_EVENTS") {
-			t.Fatalf("SwarmEvent must summarize live oracle artifact compactly, got raw source: %s", ev.GetMessage())
-		}
-		if strings.Contains(ev.GetMessage(), "published live oracle swarm_contract_spec_test.go") {
-			sawCompactOracleEvent = true
-		}
-	}
-	if !sawCompactOracleEvent {
-		t.Fatal("expected compact published live oracle event in SwarmEvent stream")
-	}
-
-	// Verify full KindArtifact with metadata is still stored on the board for live workers / post-mortem inspection.
-	boardResp, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: sw.GetId(), Kind: "artifact"})
-	if err != nil {
-		t.Fatalf("GetSwarmBoard: %v", err)
-	}
-	foundSpec := false
-	for _, e := range boardResp.GetEntries() {
-		if e.GetMetadata()["oracle_file"] == "swarm_contract_spec_test.go" && strings.Contains(e.GetBody(), "HUGE_ORACLE_BODY_SHOULD_NOT_FLOOD_EVENTS") {
-			foundSpec = true
-		}
-	}
-	if !foundSpec {
-		t.Fatalf("expected full oracle KindArtifact on GetSwarmBoard, got %+v", boardResp.GetEntries())
-	}
-
-	// Verify WithLiveOracleStream=false suppresses oracle artifact publication.
-	liveOff := false
-	swOff, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:                   "swarm-live-oracle-off",
-		Prompt:               "Fix Add(a, b) to return a + b.",
-		Mode:                 "tournament",
-		Workers:              2,
-		Files:                sampleGoFiles(),
-		WithSpecAuditor:      &withSA,
-		WithLiveOracleStream: &liveOff,
-	})
-	if err != nil {
-		t.Fatalf("CreateSwarm off: %v", err)
-	}
-	stOff, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: swOff.GetId()})
-	if err != nil {
-		t.Fatalf("StreamSwarmEvents off: %v", err)
-	}
-	for {
-		if _, err := stOff.Recv(); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatalf("Recv off: %v", err)
-		}
-	}
-	boardOff, err := cl.GetSwarmBoard(ctx, &v1alpha1.GetSwarmBoardRequest{Id: swOff.GetId(), Kind: "artifact"})
-	if err != nil {
-		t.Fatalf("GetSwarmBoard off: %v", err)
-	}
-	for _, e := range boardOff.GetEntries() {
-		if e.GetMetadata()["oracle_file"] != "" {
-			t.Fatalf("unexpected oracle artifact when WithLiveOracleStream=false: %+v", e)
-		}
+	if workerCalls.Load() != 1 {
+		t.Fatalf("worker calls = %d, want 1 (USD cap must stop further spawns)", workerCalls.Load())
 	}
 }
 
@@ -1463,6 +1232,8 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 	tempBase := t.TempDir()
 	router := mcp.NewSwarmBoardRouter(mcp.SwarmBoardRouterOptions{})
 	t.Cleanup(func() { _ = router.Close() })
+	boardSrv := httptest.NewServer(router)
+	t.Cleanup(boardSrv.Close)
 
 	starterFiles := []*v1alpha1.File{
 		{Path: "go.mod", Content: "module example.com/twocalc\n\ngo 1.22\n"},
@@ -1480,62 +1251,62 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 	)
 
 	svc := New(Options{
-		Store:       NewMemorySwarmStore(),
-		BoardRouter: router,
-		TempBaseDir: tempBase,
-		BackendFactory: func(_ context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		Store:              NewMemorySwarmStore(),
+		BoardRouter:        router,
+		LiveBoardPublicURL: boardSrv.URL,
+		TempBaseDir:        tempBase,
+		BackendFactory: func(_ context.Context, swarmID string, req *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			mu.Lock()
 			capturedReqs[swarmID] = req
 			mu.Unlock()
-			return funcWorkerBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+			return funcWorkerBackend{fn: func(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+				if task.WorkerID == "coordinator" {
+					if swarmID == "swarm-child-1" {
+						mu.Lock()
+						childPrompt = task.Prompt
+						mu.Unlock()
+					}
+					return runSingleWorkerCoord(t, task, "w1", "execute step for "+swarmID)
+				}
 				switch swarmID {
 				case "swarm-parent-1":
-					switch task.WorkerID {
-					case "coordinator":
-						plan := `{"tasks":[{"id":"w1","files":["add.go"],"contract":"fix Add"},{"id":"w2","files":["mul.go"],"contract":"fix Mul"}]}`
-						return orchestrator.WorkerResult{Summary: plan, Tokens: 40}, nil
-					case "w1":
-						fixedAdd := "package twocalc\n\nfunc Add(a, b int) int { return a + b }\n"
-						if err := os.WriteFile(filepath.Join(task.WorkDir, "add.go"), []byte(fixedAdd), 0o644); err != nil {
-							return orchestrator.WorkerResult{}, err
-						}
-						if task.BoardURL != "" {
-							bc := mcp.NewClient(task.BoardURL, task.Token, task.WorkerID)
-							_, _ = bc.Post(ctx, board.KindFinding, "@all", "add.go fixed; mul.go still uses + instead of *")
-						}
-						return orchestrator.WorkerResult{Summary: "fixed add.go", Tokens: 200}, nil
-					default:
-						return orchestrator.WorkerResult{Error: "simulated w2 failure", Tokens: 100}, errors.New("simulated w2 failure")
+					fixedAdd := "package twocalc\n\nfunc Add(a, b int) int { return a + b }\n"
+					if err := os.WriteFile(filepath.Join(task.WorkDir, "add.go"), []byte(fixedAdd), 0o644); err != nil {
+						return axbackend.WorkerResult{}, err
 					}
+					if task.LiveBoardURL != "" {
+						bc := mcp.NewClient(task.LiveBoardURL, task.Token, task.WorkerID)
+						_, _ = bc.Post(ctx, board.KindFinding, "@all", "add.go fixed; mul.go still uses + instead of *")
+					}
+					return axbackend.WorkerResult{Summary: "fixed add.go", Tokens: 200}, nil
 				case "swarm-child-1":
 					addBytes, err := os.ReadFile(filepath.Join(task.WorkDir, "add.go"))
 					if err != nil {
-						return orchestrator.WorkerResult{}, err
+						return axbackend.WorkerResult{}, err
 					}
 					mu.Lock()
 					childSawAdd = string(addBytes)
-					childPrompt = task.Prompt
 					mu.Unlock()
 					fixedMul := "package twocalc\n\nfunc Mul(a, b int) int { return a * b }\n"
 					if err := os.WriteFile(filepath.Join(task.WorkDir, "mul.go"), []byte(fixedMul), 0o644); err != nil {
-						return orchestrator.WorkerResult{}, err
+						return axbackend.WorkerResult{}, err
 					}
-					return orchestrator.WorkerResult{Summary: "fixed mul.go", Tokens: 300}, nil
+					return axbackend.WorkerResult{Summary: "fixed mul.go", Tokens: 300}, nil
 				case "swarm-grandchild-1":
 					mulBytes, err := os.ReadFile(filepath.Join(task.WorkDir, "mul.go"))
 					if err != nil {
-						return orchestrator.WorkerResult{}, err
+						return axbackend.WorkerResult{}, err
 					}
 					mu.Lock()
 					grandSawMul = string(mulBytes)
 					mu.Unlock()
 					updatedMul := "package twocalc\n\n// Mul multiplies two integers.\nfunc Mul(a, b int) int { return a * b }\n"
 					if err := os.WriteFile(filepath.Join(task.WorkDir, "mul.go"), []byte(updatedMul), 0o644); err != nil {
-						return orchestrator.WorkerResult{}, err
+						return axbackend.WorkerResult{}, err
 					}
-					return orchestrator.WorkerResult{Summary: "documented Mul", Tokens: 150}, nil
+					return axbackend.WorkerResult{Summary: "documented Mul", Tokens: 150}, nil
 				default:
-					return orchestrator.WorkerResult{Summary: "noop", Tokens: 10}, nil
+					return axbackend.WorkerResult{Summary: "noop", Tokens: 10}, nil
 				}
 			}}, nil, nil
 		},
@@ -1562,19 +1333,13 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 		}
 	}
 
-	noTW := false
-	noSA := false
-	zeroRetries := int32(0)
 	parent, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-parent-1",
-		Prompt:          "Fix Add in add.go and Mul in mul.go.",
-		Mode:            "collab",
-		Workers:         2,
-		MaxRetries:      &zeroRetries,
-		WithTestWriter:  &noTW,
-		WithSpecAuditor: &noSA,
-		Files:           starterFiles,
-		VerifyCmd:       "go test ./...",
+		Id:        "swarm-parent-1",
+		Prompt:    "Fix Add in add.go and Mul in mul.go.",
+		Mode:      "coordinator",
+		Workers:   2,
+		Files:     starterFiles,
+		VerifyCmd: "go test ./...",
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm parent: %v", err)
@@ -1585,8 +1350,8 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSwarm parent: %v", err)
 	}
-	if parentFinal.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
-		t.Fatalf("expected parent FAILED with partial progress, got %v", parentFinal.GetState())
+	if parentFinal.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
+		t.Fatalf("expected parent SUCCEEDED, got %v (err=%q)", parentFinal.GetState(), parentFinal.GetError())
 	}
 	parentDiffResp, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: parent.GetId()})
 	if err != nil {
@@ -1596,15 +1361,13 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 		t.Fatalf("expected parent diff to contain only add.go fix, got:\n%s", parentDiffResp.GetDiff())
 	}
 
-	// Continue from the failed parent with follow-up prompt and overrides.
+	// Continue from parent with follow-up prompt and budget overrides.
 	child, err := cl.ContinueSwarm(ctx, &v1alpha1.ContinueSwarmRequest{
 		ParentSwarmId:     parent.GetId(),
 		Id:                "swarm-child-1",
 		Prompt:            "Fix Mul in mul.go so all tests pass.",
-		Mode:              "single",
-		ModelAuditor:      "gemini-4-neon",
-		EscalationModel:   "agy/gemini-3.1-pro-low",
-		EscalationAgent:   "agy",
+		Mode:              "coordinator",
+		Model:             "gemini-pro-latest",
 		BudgetUsd:         1.50,
 		WallBudgetSeconds: 180,
 	})
@@ -1648,8 +1411,8 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 			t.Fatalf("child prompt missing %q:\n%s", wantSub, gotChildPrompt)
 		}
 	}
-	if gotChildReq.GetModelAuditor() != "gemini-4-neon" || gotChildReq.GetEscalationModel() != "agy/gemini-3.1-pro-low" || gotChildReq.GetEscalationAgent() != "agy" {
-		t.Fatalf("child overrides not propagated: %+v", gotChildReq)
+	if gotChildReq.GetModel() != "gemini-pro-latest" {
+		t.Fatalf("child model override not propagated: %+v", gotChildReq)
 	}
 
 	// Verify child diff is cumulative (orig -> child) covering BOTH add.go and mul.go.
@@ -1681,7 +1444,7 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 
 	// Verify parent audit trail remained completely untouched.
 	parentCheck, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: parent.GetId()})
-	if err != nil || parentCheck.GetState() != v1alpha1.SwarmState_SWARM_STATE_FAILED {
+	if err != nil || parentCheck.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
 		t.Fatalf("parent state mutated: %v %v", parentCheck, err)
 	}
 	parentDiffAfter, err := cl.GetSwarmDiff(ctx, &v1alpha1.GetSwarmDiffRequest{Id: parent.GetId()})
@@ -1694,7 +1457,7 @@ func TestContinueSwarmEndToEndGRPC(t *testing.T) {
 		ParentSwarmId: child.GetId(),
 		Id:            "swarm-grandchild-1",
 		Prompt:        "Add doc comment on Mul.",
-		Mode:          "single",
+		Mode:          "coordinator",
 	})
 	if err != nil {
 		t.Fatalf("ContinueSwarm grandchild: %v", err)
@@ -1725,8 +1488,8 @@ func TestContinueSwarmRejectsRunningAndMissingParent(t *testing.T) {
 	svc := New(Options{
 		Store:       NewMemorySwarmStore(),
 		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, swarmID string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		BackendFactory: func(_ context.Context, swarmID string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
+			return funcWorkerBackend{fn: func(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 				if swarmID == "swarm-running-parent" {
 					select {
 					case <-started:
@@ -1735,13 +1498,16 @@ func TestContinueSwarmRejectsRunningAndMissingParent(t *testing.T) {
 					}
 					select {
 					case <-ctx.Done():
-						return orchestrator.WorkerResult{Error: ctx.Err().Error()}, ctx.Err()
+						return axbackend.WorkerResult{Error: ctx.Err().Error()}, ctx.Err()
 					case <-release:
 					}
 				}
+				if task.WorkerID == "coordinator" {
+					return runSingleWorkerCoord(t, task, "w1", "Resume and fix Add")
+				}
 				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
 				_ = os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644)
-				return orchestrator.WorkerResult{Summary: "fixed", Tokens: 100}, nil
+				return axbackend.WorkerResult{Summary: "fixed", Tokens: 100}, nil
 			}}, nil, nil
 		},
 	})
@@ -1757,15 +1523,11 @@ func TestContinueSwarmRejectsRunningAndMissingParent(t *testing.T) {
 		t.Fatalf("missing parent code = %v (%v), want NotFound", status.Code(err), err)
 	}
 
-	noTW := false
-	noSA := false
 	_, err = cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:              "swarm-running-parent",
-		Prompt:          "Fix Add",
-		Mode:            "single",
-		WithTestWriter:  &noTW,
-		WithSpecAuditor: &noSA,
-		Files:           sampleGoFiles(),
+		Id:     "swarm-running-parent",
+		Prompt: "Fix Add",
+		Mode:   "coordinator",
+		Files:  sampleGoFiles(),
 	})
 	if err != nil {
 		t.Fatalf("CreateSwarm: %v", err)
@@ -1817,56 +1579,5 @@ func TestContinueSwarmRejectsRunningAndMissingParent(t *testing.T) {
 	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: cont.GetId()})
 	if err != nil || got.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
 		t.Fatalf("expected SUCCEEDED continuation from cancelled parent, got %+v err=%v", got, err)
-	}
-}
-
-func TestSwarmServiceSmartMode(t *testing.T) {
-	svc := New(Options{
-		Store:       NewMemorySwarmStore(),
-		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
-			return funcWorkerBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				fixed := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
-				if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte(fixed), 0o644); err != nil {
-					return orchestrator.WorkerResult{}, err
-				}
-				return orchestrator.WorkerResult{Summary: "fixed Add", Tokens: 120}, nil
-			}}, nil, nil
-		},
-	})
-	cl := startTestSwarmGRPCServer(t, svc)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	sw, err := cl.CreateSwarm(ctx, &v1alpha1.CreateSwarmRequest{
-		Id:         "swarm-smart-fast",
-		Prompt:     "Fix Add in calc.go.",
-		Mode:       "smart",
-		PreferFast: true,
-		Files:      sampleGoFiles(),
-	})
-	if err != nil {
-		t.Fatalf("CreateSwarm smart: %v", err)
-	}
-	st, err := cl.StreamSwarmEvents(ctx, &v1alpha1.StreamSwarmEventsRequest{Id: sw.GetId()})
-	if err != nil {
-		t.Fatalf("StreamSwarmEvents: %v", err)
-	}
-	for {
-		if _, err := st.Recv(); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatalf("Recv: %v", err)
-		}
-	}
-	got, err := cl.GetSwarm(ctx, &v1alpha1.GetSwarmRequest{Id: sw.GetId()})
-	if err != nil {
-		t.Fatalf("GetSwarm: %v", err)
-	}
-	if got.GetState() != v1alpha1.SwarmState_SWARM_STATE_SUCCEEDED {
-		t.Fatalf("smart swarm failed: %+v", got)
-	}
-	if got.GetResolvedStrategy() != "single" {
-		t.Fatalf("ResolvedStrategy = %q, want single", got.GetResolvedStrategy())
 	}
 }

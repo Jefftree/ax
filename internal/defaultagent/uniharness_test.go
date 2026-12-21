@@ -1023,41 +1023,23 @@ func TestSessionTTLReaper(t *testing.T) {
 	t.Fatalf("expired session %s was not reaped", sess.Id)
 }
 
-func TestCreateSessionFastAgent(t *testing.T) {
+func TestCreateSessionRejectsUnsupportedFastAgent(t *testing.T) {
 	ctx := t.Context()
 	st := memory.NewStore()
 	tasks := newFakeTaskLifecycle()
-	const fastImg = "gcr.io/example/fast-worker@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
-		Image:     "gcr.io/example/uniharness@sha256:2222222222222222222222222222222222222222222222222222222222222222",
-		FastImage: fastImg,
+		Image: "gcr.io/example/uniharness@sha256:2222222222222222222222222222222222222222222222222222222222222222",
 		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
 			return nil, func() {}, nil
 		},
 	})
 	defer srv.Close()
 
-	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+	if _, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
 		Agent:   "fast",
 		Gateway: &v1alpha1.GatewayRef{Name: "gemini-gw"},
-	})
-	if err != nil {
-		t.Fatalf("CreateSession(fast): %v", err)
-	}
-	tasks.mu.Lock()
-	tk := tasks.tasks["default/"+SessionTaskName(sess.Id)]
-	tasks.mu.Unlock()
-	if tk == nil {
-		t.Fatalf("backing task not created")
-	}
-	if tk.GetSpec().GetProfile().GetImage() != fastImg {
-		t.Errorf("image = %q, want %q", tk.GetSpec().GetProfile().GetImage(), fastImg)
-	}
-	if !tk.GetSpec().GetDebug() {
-		t.Errorf("expected debug=true for fast agent")
-	}
-	if got := tk.GetSpec().GetCommands(); len(got) != 2 || got[0] != "sleep" || got[1] != "infinity" {
-		t.Errorf("commands = %v, want [sleep infinity]", got)
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("CreateSession(fast) err = %v, want InvalidArgument", err)
 	}
 }
 
@@ -1065,23 +1047,20 @@ func TestCreateSessionZeroEgressVerifier(t *testing.T) {
 	ctx := t.Context()
 	st := memory.NewStore()
 	tasks := newFakeTaskLifecycle()
-	const fastImg = "gcr.io/example/fast-worker@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const verifierImg = "gcr.io/example/verifier@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
-		Image:           "gcr.io/example/uniharness@sha256:2222222222222222222222222222222222222222222222222222222222222222",
-		FastImage:       fastImg,
-		WarmPoolSize:    1,
-		WarmPoolGateway: "gemini-gw",
+		Image:         "gcr.io/example/uniharness@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+		VerifierImage: verifierImg,
 		DialActor: func(context.Context, string, string) (v1alpha1.AgentServiceClient, func(), error) {
 			return nil, func() {}, nil
 		},
 	})
 	defer srv.Close()
 
-	// Wait briefly if warm pool creates a standby actor, then create a zero-egress
-	// verifier session (no Gateway, ax.io/egress=none + ax-swarm/role=verifier).
 	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
-		Agent: "fast",
-		Debug: true,
+		Agent:    "agy",
+		Commands: []string{"sleep", "infinity"},
+		Debug:    true,
 		Labels: map[string]string{
 			"ax-swarm/role": "verifier",
 			"ax.io/egress":  "none",
@@ -1096,7 +1075,16 @@ func TestCreateSessionZeroEgressVerifier(t *testing.T) {
 	gwCount := len(tasks.gateways)
 	tasks.mu.Unlock()
 	if tk == nil {
-		t.Fatalf("expected dedicated backing task (must not claim gateway-bound warm pool actor)")
+		t.Fatalf("expected dedicated backing task")
+	}
+	if tk.GetSpec().GetProfile().GetImage() != verifierImg {
+		t.Fatalf("verifier task image = %q, want %q", tk.GetSpec().GetProfile().GetImage(), verifierImg)
+	}
+	if got := tk.GetSpec().GetCommands(); len(got) != 2 || got[0] != "sleep" || got[1] != "infinity" {
+		t.Fatalf("verifier commands = %v, want [sleep infinity]", got)
+	}
+	if !tk.GetSpec().GetDebug() {
+		t.Fatalf("expected debug=true on verifier task")
 	}
 	if tk.GetSpec().GetGateway() != nil {
 		t.Fatalf("verifier task Gateway = %+v, want nil (zero egress)", tk.GetSpec().GetGateway())

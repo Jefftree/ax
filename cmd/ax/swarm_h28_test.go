@@ -20,16 +20,14 @@ import (
 	"encoding/json"
 	"math"
 	"net"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/board"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	swarmservice "github.com/google/ax/internal/swarm/service"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
@@ -39,42 +37,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestH28OfflineSwarmPlanMainDispatchWithoutClusterOrKubectl(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "ax")
-	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("go build ax: %v\n%s", err, string(out))
-	}
-
-	repoDir := writeSampleTaskDir(t)
-	emptyHome := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	// Strip PATH, KUBECONFIG, AX_SERVER, and HOME so tunnel.EnsureServerURL / kubectl would fail if reached.
-	cmd := exec.CommandContext(ctx, binary, "swarm", "plan", "--dir", repoDir, "--json")
-	cmd.Env = []string{
-		"HOME=" + emptyHome,
-		"KUBECONFIG=" + filepath.Join(emptyHome, "nonexistent-kubeconfig"),
-		"AX_SERVER=",
-		"PATH=/nonexistent",
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("offline ax swarm plan failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
-	}
-
-	var plan orchestrator.RepoPlan
-	if err := json.Unmarshal(stdout.Bytes(), &plan); err != nil {
-		t.Fatalf("invalid plan JSON: %v\nstdout:\n%s", err, stdout.String())
-	}
-	if plan.Strategy == "" || plan.Workers <= 0 {
-		t.Fatalf("unexpected offline plan: %+v", plan)
-	}
-}
-
-func TestH28CLITempThinkingBudgetAndFlagHelpStderr(t *testing.T) {
+func TestH28CLIFlagsAndHelpStderr(t *testing.T) {
 	var (
 		mu       sync.Mutex
 		captured *v1alpha1.CreateSwarmRequest
@@ -82,12 +45,12 @@ func TestH28CLITempThinkingBudgetAndFlagHelpStderr(t *testing.T) {
 	svc := swarmservice.New(swarmservice.Options{
 		Store:       swarmservice.NewMemorySwarmStore(),
 		TempBaseDir: t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, req *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		BackendFactory: func(_ context.Context, _ string, req *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			mu.Lock()
 			captured = req
 			mu.Unlock()
-			return cliMockBackend{fn: func(_ context.Context, _ orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
-				return orchestrator.WorkerResult{Summary: "ok", Tokens: 10}, nil
+			return cliMockBackend{fn: func(_ context.Context, _ axbackend.WorkerTask) (axbackend.WorkerResult, error) {
+				return axbackend.WorkerResult{Summary: "ok", Tokens: 10}, nil
 			}}, nil, nil
 		},
 	})
@@ -117,14 +80,13 @@ func TestH28CLITempThinkingBudgetAndFlagHelpStderr(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, "run", []string{
 		"--dir", dir,
-		"--mode", "single",
-		"--temp", "0.35",
-		"--thinking-budget", "2048",
-		"--with-test-writer=false",
-		"--with-spec-auditor=false",
+		"--agent", "agy",
+		"--thinking-level", "HIGH",
+		"--max-turns", "25",
+		"--fork=false",
 		"--watch=false",
 	}, &stdout, &stderr); err != nil {
-		t.Fatalf("run with --temp and --thinking-budget: %v", err)
+		t.Fatalf("run with coordinator flags: %v", err)
 	}
 
 	var gotReq *v1alpha1.CreateSwarmRequest
@@ -138,15 +100,15 @@ func TestH28CLITempThinkingBudgetAndFlagHelpStderr(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if gotReq == nil || gotReq.Temperature == nil || gotReq.GetTemperature() != 0.35 {
-		t.Fatalf("Temperature = %v, want 0.35", gotReq.GetTemperature())
+	if gotReq == nil || gotReq.GetMode() != swarmservice.StrategyCoordinator || gotReq.GetAgent() != "agy" {
+		t.Fatalf("unexpected CreateSwarmRequest: %+v", gotReq)
 	}
-	if gotReq.ThinkingBudget == nil || gotReq.GetThinkingBudget() != 2048 {
-		t.Fatalf("ThinkingBudget = %v, want 2048", gotReq.GetThinkingBudget())
+	if gotReq.GetThinkingLevel() != "HIGH" || gotReq.GetMaxTurns() != 25 || gotReq.Fork == nil || gotReq.GetFork() {
+		t.Fatalf("flags not propagated: thinking=%q maxTurns=%d fork=%v", gotReq.GetThinkingLevel(), gotReq.GetMaxTurns(), gotReq.Fork)
 	}
 
 	// Verify --help prints to stderr (not discarded) and exits cleanly on all subcommands.
-	for _, sub := range []string{"get", "list", "watch", "diff", "cancel", "board", "metrics"} {
+	for _, sub := range []string{"run", "continue", "get", "list", "watch", "diff", "cancel", "board", "metrics"} {
 		stdout.Reset()
 		stderr.Reset()
 		if err := executeSwarmSubcommand(ctx, sc, v1alpha1.DefaultAtespace, sub, []string{"--help"}, &stdout, &stderr); err != nil {

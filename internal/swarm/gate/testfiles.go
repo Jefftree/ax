@@ -15,7 +15,6 @@
 package gate
 
 import (
-	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -57,26 +56,6 @@ func SnapshotTestFiles(dir string) map[string]struct{} {
 		return nil
 	})
 	return out
-}
-
-func snapshotTestFilesAtCommit(ctx context.Context, repoDir, sha string) map[string]struct{} {
-	out, err := gitOutput(ctx, repoDir, nil, "ls-tree", "-r", "--name-only", sha)
-	if err != nil {
-		return SnapshotTestFiles(repoDir)
-	}
-	res := make(map[string]struct{})
-	for _, line := range strings.Split(out, "\n") {
-		p := strings.TrimSpace(line)
-		if p == "" {
-			continue
-		}
-		p = filepath.ToSlash(filepath.Clean(p))
-		if isIgnoredTestPath(p) || !strings.HasSuffix(p, "_test.go") {
-			continue
-		}
-		res[p] = struct{}{}
-	}
-	return res
 }
 
 // StripNewTestFilesFromDir deletes every *_test.go file under dir whose
@@ -140,104 +119,6 @@ func StripNewTestFilesFromDir(dir string, origTestFiles map[string]struct{}, kee
 	return removed, nil
 }
 
-// OrigTestFiles returns a copy of the *_test.go file set recorded at OrigBaseSHA.
-func (g *Gate) OrigTestFiles() map[string]struct{} {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	out := make(map[string]struct{}, len(g.origTestFiles))
-	for k := range g.origTestFiles {
-		out[k] = struct{}{}
-	}
-	return out
-}
-
-// StripNewTestFiles removes all newly-created *_test.go files (not present at
-// OrigBaseSHA) from both the staging branch and working tree of RepoDir while
-// preserving all starter *_test.go files.
-func (g *Gate) StripNewTestFiles(ctx context.Context) ([]string, error) {
-	return g.StripNewTestFilesKeeping(ctx)
-}
-
-// StripNewTestFilesKeeping removes all newly-created *_test.go files (not
-// present at OrigBaseSHA and not listed in keepExtra) from both the staging
-// branch and working tree of RepoDir while preserving starter *_test.go files
-// and any explicitly kept paths.
-func (g *Gate) StripNewTestFilesKeeping(ctx context.Context, keepExtra ...string) ([]string, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	keep := make(map[string]struct{}, len(g.origTestFiles)+len(keepExtra))
-	for p := range g.origTestFiles {
-		keep[p] = struct{}{}
-	}
-	for _, p := range keepExtra {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			keep[filepath.ToSlash(filepath.Clean(trimmed))] = struct{}{}
-		}
-	}
-
-	removedSet := make(map[string]struct{})
-	var trackedToRemove []string
-
-	if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, "ls-files"); err == nil {
-		for _, line := range strings.Split(out, "\n") {
-			p := strings.TrimSpace(line)
-			if p == "" {
-				continue
-			}
-			norm := filepath.ToSlash(filepath.Clean(p))
-			if isIgnoredTestPath(norm) || !strings.HasSuffix(norm, "_test.go") {
-				continue
-			}
-			if _, ok := keep[norm]; ok {
-				continue
-			}
-			trackedToRemove = append(trackedToRemove, norm)
-		}
-	}
-	sort.Strings(trackedToRemove)
-
-	if len(trackedToRemove) > 0 {
-		rmArgs := append([]string{"rm", "-f", "--"}, trackedToRemove...)
-		if out, err := gitOutput(ctx, g.cfg.RepoDir, nil, rmArgs...); err != nil {
-			return nil, fmt.Errorf("git rm new test files: %v (%s)", err, out)
-		}
-		if out, err := gitOutput(ctx, g.cfg.RepoDir, g.gitAuthorEnv(), "commit", "-m", "swarm: strip newly-added test files"); err != nil {
-			return nil, fmt.Errorf("git commit strip new test files: %v (%s)", err, out)
-		}
-		sha, err := gitOutput(ctx, g.cfg.RepoDir, nil, "rev-parse", "HEAD")
-		if err != nil {
-			return nil, err
-		}
-		g.baseSHA = strings.TrimSpace(sha)
-		for _, p := range trackedToRemove {
-			removedSet[p] = struct{}{}
-		}
-	}
-
-	untrackedRemoved, err := StripNewTestFilesFromDir(g.cfg.RepoDir, g.origTestFiles, keepExtra...)
-	if err != nil {
-		return sortedKeys(removedSet), err
-	}
-	for _, p := range untrackedRemoved {
-		removedSet[p] = struct{}{}
-	}
-	return sortedKeys(removedSet), nil
-}
-
 func isSkippedTestWalkDir(name string) bool {
 	return name == ".git" || name == ".ax" || name == ".uniharness" || name == "verify" || name == "vendor" || strings.HasPrefix(name, ".")
-}
-
-func isIgnoredTestPath(norm string) bool {
-	parts := strings.Split(norm, "/")
-	for i, part := range parts {
-		if i < len(parts)-1 && isSkippedTestWalkDir(part) {
-			return true
-		}
-		if i == len(parts)-1 && strings.HasPrefix(part, ".") {
-			return true
-		}
-	}
-	return false
 }

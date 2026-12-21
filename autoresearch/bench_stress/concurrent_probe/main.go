@@ -140,7 +140,7 @@ func main() {
 	flag.StringVar(&cfg.boardAdminToken, "board-admin-token", os.Getenv("AX_SWARM_BOARD_ADMIN_TOKEN"), "optional bearer token for /v1/swarms and /v1/ui/*")
 	flag.StringVar(&cfg.atespace, "atespace", "default", "AX atespace")
 	flag.StringVar(&cfg.gateway, "gateway", "gemini-gw", "AX egress gateway name")
-	flag.StringVar(&cfg.agent, "agent", "fast", "agent harness (fast, agy, claude, codex)")
+	flag.StringVar(&cfg.agent, "agent", "agy", "agent harness (agy, claude, codex)")
 	flag.StringVar(&cfg.model, "model", "gemini-3-flash-preview", "LLM model override for probe swarms")
 	flag.StringVar(&cfg.image, "image", os.Getenv("AX_UNIHARNESS_IMAGE"), "optional digest-pinned worker image override")
 	flag.Float64Var(&cfg.budgetUSD, "budget-usd", 0.0001, "tiny USD cap for the budget-enforcement swarm")
@@ -569,66 +569,50 @@ type probeSwarmSpec struct {
 }
 
 func buildProbeSwarmSpecs(cfg probeConfig) []probeSwarmSpec {
-	falseVal := false
-	trueVal := true
-	maxRetries2 := int32(2)
-	maxRetries0 := int32(0)
-
-	baseReq := func(id, mode, prompt string, workers int32, files []*v1alpha1.File) *v1alpha1.CreateSwarmRequest {
+	baseReq := func(id, prompt string, workers int32, files []*v1alpha1.File) *v1alpha1.CreateSwarmRequest {
 		return &v1alpha1.CreateSwarmRequest{
-			Atespace:        cfg.atespace,
-			Id:              id,
-			Prompt:          prompt,
-			Mode:            mode,
-			Workers:         workers,
-			Gateway:         cfg.gateway,
-			Image:           cfg.image,
-			Agent:           cfg.agent,
-			Model:           cfg.model,
-			WithTestWriter:  &falseVal,
-			WithSpecAuditor: &falseVal,
-			StopOnFirstPass: &trueVal,
-			TimeoutSeconds:  int32(max(int(cfg.timeout.Seconds()), 60)),
-			Files:           files,
+			Atespace:       cfg.atespace,
+			Id:             id,
+			Prompt:         prompt,
+			Mode:           "coordinator",
+			Workers:        workers,
+			Gateway:        cfg.gateway,
+			Image:          cfg.image,
+			Agent:          cfg.agent,
+			Model:          cfg.model,
+			TimeoutSeconds: int32(max(int(cfg.timeout.Seconds()), 60)),
+			Files:          files,
 		}
 	}
 
 	ok1 := baseReq(
 		cfg.runID+"-ok1",
-		"single",
 		"Implement Add(a, b int) int and Mul(a, b int) int in mathutil.go so all tests pass.",
 		1,
 		fixtureMathUtil(),
 	)
-	ok1.MaxRetries = &maxRetries2
 
 	ok2 := baseReq(
 		cfg.runID+"-ok2",
-		"speculative",
 		"Implement Reverse(s string) string and IsPalindrome(s string) bool (ASCII case-insensitive) in strutil.go so all tests pass.",
 		2,
 		fixtureStrUtil(),
 	)
-	ok2.MaxRetries = &maxRetries2
 
 	cancelReq := baseReq(
 		cfg.runID+"-cancel",
-		"speculative",
 		"Implement a thread-safe generic RingBuffer[T] with Push, Pop, Peek, Len, Cap, Reset, and Snapshot in ringbuf.go with full unit tests passing.",
 		2,
 		fixtureRingBuf(),
 	)
-	cancelReq.MaxRetries = &maxRetries0
 
 	budgetReq := baseReq(
 		cfg.runID+"-budget",
-		"single",
 		"Implement Clamp(v, lo, hi int) int in calc.go so it returns lo if v < lo, hi if v > hi, otherwise v.",
 		1,
 		fixtureCalc(),
 	)
 	budgetReq.BudgetUsd = cfg.budgetUSD
-	budgetReq.MaxRetries = &maxRetries2
 	budgetReq.VerifyCmd = "false"
 
 	return []probeSwarmSpec{

@@ -278,7 +278,7 @@ func CoordinatorMCPTools() []Tool {
 					"worker_id":      map[string]any{"type": "string", "description": "Optional unique worker identifier (auto-generated if omitted)."},
 					"role":           map[string]any{"type": "string", "description": "Optional role label (builder, test-writer, auditor, integrator; default builder)."},
 					"prompt":         map[string]any{"type": "string", "description": "Full instructions for the worker."},
-					"agent":          map[string]any{"type": "string", "description": "Optional agent harness override (fast, agy, claude, codex)."},
+					"agent":          map[string]any{"type": "string", "description": "Optional agent harness override (agy, claude, codex)."},
 					"model":          map[string]any{"type": "string", "description": "Optional model override."},
 					"thinking_level": map[string]any{"type": "string", "description": "Optional thinking level (MINIMAL, LOW, MEDIUM, HIGH)."},
 					"base_patch":     map[string]any{"type": "string", "description": "Optional unified git diff applied onto the baseline workspace before the worker starts."},

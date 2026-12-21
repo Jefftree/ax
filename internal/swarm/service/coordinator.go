@@ -38,15 +38,17 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/board"
-	"github.com/google/ax/internal/swarm/fastagent"
 	"github.com/google/ax/internal/swarm/gate"
 	"github.com/google/ax/internal/swarm/mcp"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
 const (
+	// StrategyCoordinator is the resolved strategy label for coordinator-mode swarms.
+	StrategyCoordinator = "coordinator"
+
 	defaultCoordMaxConcurrent    = 6
 	minCoordMaxTotalSpawns       = 8
 	defaultCoordWaitTimeoutS     = 60
@@ -108,8 +110,8 @@ type swarmCoordinatorConfig struct {
 	headSHA              string
 	origStarterFiles     map[string]struct{}
 	origTestFiles        map[string]struct{}
-	backend              orchestrator.WorkerBackend
-	rawBackend           orchestrator.WorkerBackend
+	backend              axbackend.WorkerBackend
+	rawBackend           axbackend.WorkerBackend
 	verifyRunner         gate.VerifyRunner
 	board                board.Store
 	tracker              *liveTokenTracker
@@ -237,9 +239,9 @@ func (c *swarmCoordinator) SpawnWorker(_ context.Context, req mcp.SpawnWorkerReq
 		agent = c.cfg.defaultAgent
 	}
 	switch agent {
-	case "fast", "agy", "claude", "codex":
+	case "agy", "claude", "codex":
 	default:
-		return mcp.SpawnWorkerResponse{}, fmt.Errorf("%w: unsupported agent %q (want fast, agy, claude, or codex)", mcp.ErrCoordInvalidArgument, req.Agent)
+		return mcp.SpawnWorkerResponse{}, fmt.Errorf("%w: unsupported agent %q (want agy, claude, or codex)", mcp.ErrCoordInvalidArgument, req.Agent)
 	}
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
@@ -351,7 +353,7 @@ func (c *swarmCoordinator) runWorker(
 	defer wcancel()
 
 	var (
-		wres          orchestrator.WorkerResult
+		wres          axbackend.WorkerResult
 		werr          error
 		cleanPatch    string
 		strippedFiles []string
@@ -368,7 +370,7 @@ func (c *swarmCoordinator) runWorker(
 			}
 		}
 		if werr == nil {
-			task := orchestrator.WorkerTask{
+			task := axbackend.WorkerTask{
 				WorkerID:      cw.id,
 				Role:          cw.role,
 				Agent:         cw.agent,
@@ -410,7 +412,7 @@ func (c *swarmCoordinator) runWorker(
 		}
 	}
 
-	costUSD := orchestrator.EstimateWorkerResultCostUSD(orchestrator.CostModelHint(cw.model, cw.agent), wres)
+	costUSD := EstimateWorkerResultCostUSD(CostModelHint(cw.model, cw.agent), wres)
 
 	c.mu.Lock()
 	cw.finishedAt = time.Now()
@@ -758,12 +760,8 @@ func (c *swarmCoordinator) VerifyPatch(ctx context.Context, req mcp.VerifyPatchR
 	timedOut := errors.Is(vctx.Err(), context.DeadlineExceeded) ||
 		(isGoCmd && runErr != nil && (strings.Contains(rawOut, "test timed out") || strings.Contains(rawOut, "panic: test timed out")))
 
-	out := rawOut
-	if isGoCmd && (timedOut || runErr != nil) {
-		out = fastagent.DistillGoroutineDump(out)
-	}
 	passed, compiles, passCount, failCount, hasRace := parseCoordVerifyOutput(isGoCmd, rawOut, runErr, timedOut)
-	out = truncateCoordOutput(out, maxCoordVerifyOutputBytes)
+	out := truncateCoordOutput(rawOut, maxCoordVerifyOutputBytes)
 
 	resp := mcp.VerifyPatchResponse{
 		Passed:    passed,
@@ -1147,12 +1145,12 @@ type coordExecParams struct {
 	workerModel     string
 	liveBoardURL    string
 	maxWall         time.Duration
-	rawBackend      orchestrator.WorkerBackend
-	trackedBackend  orchestrator.WorkerBackend
+	rawBackend      axbackend.WorkerBackend
+	trackedBackend  axbackend.WorkerBackend
 	verifyRunner    gate.VerifyRunner
 	mirroredBoard   board.Store
 	tracker         *liveTokenTracker
-	res             *orchestrator.RunResult
+	res             *swarmRunResult
 	finalDiff       *string
 	budgetHit       *atomic.Bool
 	budgetMsg       *atomic.Value
@@ -1215,17 +1213,23 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 	)
 
 	liveBase := strings.TrimRight(strings.TrimSpace(p.liveBoardURL), "/")
+	boardArchived := false
+	archiveBoard := func() {
+		if boardArchived || s.opts.BoardRouter == nil {
+			return
+		}
+		boardArchived = true
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.opts.BoardRouter.ArchiveSwarm(cleanCtx, p.key.id)
+	}
 	if s.opts.BoardRouter != nil {
 		if err := s.opts.BoardRouter.RegisterSwarmWithCoordinator(swarmCtx, p.key.id, workerToken, coordToken, coord); err != nil {
 			p.persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("register coordinator board: %v", err))
 			return
 		}
 		p.res.BoardPersisted = true
-		defer func() {
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.opts.BoardRouter.ArchiveSwarm(cleanCtx, p.key.id)
-		}()
+		defer archiveBoard()
 		if routerStore, ok := s.opts.BoardRouter.Store(p.key.id); ok {
 			coord.setBoard(&dualBoardStore{local: p.mirroredBoard, router: routerStore})
 		}
@@ -1243,7 +1247,7 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 		coordMCPURL = liveBase + "/swarms/" + p.key.id + "/mcp"
 		coordRESTURL = liveBase + "/v1/swarms/" + p.key.id + "/coord"
 	} else {
-		httpSrv := mcp.NewHTTPServer(p.mirroredBoard, nil, workerToken, nil)
+		httpSrv := mcp.NewHTTPServer(p.mirroredBoard, workerToken, nil)
 		if err := httpSrv.SetCoordinator(coordToken, coord); err != nil {
 			p.persistFinal(v1alpha1.SwarmState_SWARM_STATE_FAILED, fmt.Sprintf("configure coordinator server: %v", err))
 			return
@@ -1269,7 +1273,7 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 	}
 	coord.setLiveWorkerBoardURL(liveWorkerBoardURL)
 
-	p.sw.ResolvedStrategy = string(orchestrator.StrategyCoordinator)
+	p.sw.ResolvedStrategy = StrategyCoordinator
 	if err := s.store.UpdateSwarm(swarmCtx, p.sw, nil); err != nil {
 		slog.Warn("persisting coordinator strategy", "swarm_id", p.key.id, "error", err)
 	}
@@ -1316,7 +1320,7 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 		}
 	}()
 
-	_, coordErr := p.trackedBackend.RunWorker(coordCtx, orchestrator.WorkerTask{
+	_, coordErr := p.trackedBackend.RunWorker(coordCtx, axbackend.WorkerTask{
 		WorkerID:      "coordinator",
 		Role:          "agent-coordinator",
 		Agent:         p.coordAgent,
@@ -1339,8 +1343,10 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 	})
 	close(coordDone)
 
-	// Ensure all spawned worker goroutines and sessions have fully unwound.
+	// Ensure all spawned worker goroutines and sessions have fully unwound,
+	// and archive the live board before publishing the terminal SwarmEvent.
 	coord.Shutdown(context.Background())
+	archiveBoard()
 	p.flushLocalBoard()
 
 	finished, winningPatch, winningWorker, _, cancelledSiblings, totalSpawns := coord.resultSnapshot()
@@ -1370,7 +1376,7 @@ func (s *Service) executeCoordinatorSwarm(p coordExecParams) {
 	}
 
 	tTotal, tPrompt, tOut, tCached, tThought, tCost := p.tracker.snapshot()
-	p.res.Strategy = orchestrator.StrategyCoordinator
+	p.res.Strategy = StrategyCoordinator
 	p.res.Workers = max(totalSpawns, 1)
 	p.res.BaseSHA = finalSHA
 	p.res.TokensUsed = tTotal

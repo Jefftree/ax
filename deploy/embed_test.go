@@ -111,17 +111,15 @@ func TestRenderServer(t *testing.T) {
 	})
 
 	t.Run("renders swarm-board service, env defaults, and scoped atenet-egress NetworkPolicy", func(t *testing.T) {
-		const fastImg = "localhost:5001/ax-fast@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+		const verifierImg = "localhost:5001/ax-verifier@sha256:4444444444444444444444444444444444444444444444444444444444444444"
 		out, err := RenderServer(ServerConfig{
-			Namespace:                   "ax-system",
-			ServerImage:                 srvImg,
-			RunnerVolumeImage:           runnerImg,
-			FastAgentImage:              fastImg,
-			SwarmDefaultAgent:           "fast",
-			SwarmDefaultModel:           "gemini-3-flash-preview",
-			SwarmDefaultAuditorModel:    "gemini-pro-latest",
-			SwarmDefaultEscalationModel: "gemini-4-carbon",
-			SwarmDefaultGateway:         "gemini-gw",
+			Namespace:           "ax-system",
+			ServerImage:         srvImg,
+			RunnerVolumeImage:   runnerImg,
+			VerifierImage:       verifierImg,
+			SwarmDefaultAgent:   "agy",
+			SwarmDefaultModel:   "gemini-3.1-pro-low",
+			SwarmDefaultGateway: "gemini-gw",
 		})
 		if err != nil {
 			t.Fatalf("RenderServer: %v", err)
@@ -132,11 +130,9 @@ func TestRenderServer(t *testing.T) {
 			"name: swarm-board",
 			"name: ax-swarm-board",
 			"http://ax-swarm-board.$(POD_NAMESPACE).svc.cluster.local:8090",
-			"name: AX_FAST_AGENT_IMAGE\n              value: \"" + fastImg + "\"",
-			"name: AX_SWARM_DEFAULT_AGENT\n              value: \"fast\"",
-			"name: AX_SWARM_DEFAULT_MODEL\n              value: \"gemini-3-flash-preview\"",
-			"name: AX_SWARM_DEFAULT_AUDITOR_MODEL\n              value: \"gemini-pro-latest\"",
-			"name: AX_SWARM_DEFAULT_ESCALATION_MODEL\n              value: \"gemini-4-carbon\"",
+			"name: AX_VERIFIER_IMAGE\n              value: \"" + verifierImg + "\"",
+			"name: AX_SWARM_DEFAULT_AGENT\n              value: \"agy\"",
+			"name: AX_SWARM_DEFAULT_MODEL\n              value: \"gemini-3.1-pro-low\"",
 			"name: AX_SWARM_DEFAULT_GATEWAY\n              value: \"gemini-gw\"",
 			"kubernetes.io/metadata.name: ate-system",
 			"app: atenet-egress",
@@ -146,7 +142,7 @@ func TestRenderServer(t *testing.T) {
 				t.Fatalf("missing %q in rendered server manifest:\n%s", want, s)
 			}
 		}
-		for _, bad := range []string{"${AX_FAST_AGENT_IMAGE}", "${AX_SWARM_DEFAULT_AGENT}", "${AX_SWARM_DEFAULT_MODEL}"} {
+		for _, bad := range []string{"${AX_VERIFIER_IMAGE}", "${AX_SWARM_DEFAULT_AGENT}", "${AX_SWARM_DEFAULT_MODEL}"} {
 			if strings.Contains(s, bad) {
 				t.Fatalf("unexpanded placeholder %q in rendered server manifest:\n%s", bad, s)
 			}
@@ -187,14 +183,14 @@ func TestRenderServer(t *testing.T) {
 			t.Fatal("NetworkPolicy document not found in rendered manifest")
 		}
 
-		// Reject non-digest FastAgentImage.
+		// Reject non-digest VerifierImage.
 		if _, err := RenderServer(ServerConfig{
 			Namespace:         "ax-system",
 			ServerImage:       srvImg,
 			RunnerVolumeImage: runnerImg,
-			FastAgentImage:    "localhost:5001/ax-fast:latest",
+			VerifierImage:     "localhost:5001/ax-verifier:latest",
 		}); err == nil {
-			t.Fatal("expected error for non-digest FastAgentImage")
+			t.Fatal("expected error for non-digest VerifierImage")
 		}
 	})
 }

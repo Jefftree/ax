@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package axbackend implements orchestrator.WorkerBackend against a live AX
+// Package axbackend implements WorkerBackend against a live AX
 // control plane (AXClient + AgentServiceClient), using content-addressed
 // Workspace caching, optional ForkSession copy-on-write spawning, streaming
 // reconnects via since_seq, and zero-token diff/patch sync via ExecSession.
@@ -22,7 +22,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,13 +29,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/ax/internal/swarm/fastagent"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -45,21 +41,15 @@ import (
 )
 
 const (
-	defaultReconnectBaseDelay     = 200 * time.Millisecond
-	maxReconnectDelay             = 5 * time.Second
-	defaultSessionTTLSeconds      = 600
-	sessionTTLBufferSeconds       = 120
-	maxWorkerStderrBytes          = 16 * 1024
-	defaultWorkerFastMaxTurns     = 25
-	defaultBuilderFastMaxTurns    = 32
-	coordinatorFastMaxTurns       = 3
-	agentCoordinatorFastMaxTurns  = 40
-	auditorFastMaxTurns           = 4
-	defaultIntegratorFastMaxTurns = 30
-	partialDiffSalvageTimeout     = 10 * time.Second
-	crashSessionDeleteTimeout     = 10 * time.Second
-	crashRetryGoMemLimit          = "3GiB"
-	crashRetryGoMaxProcs          = "2"
+	defaultReconnectBaseDelay = 200 * time.Millisecond
+	maxReconnectDelay         = 5 * time.Second
+	defaultSessionTTLSeconds  = 600
+	sessionTTLBufferSeconds   = 120
+	maxWorkerStderrBytes      = 16 * 1024
+	partialDiffSalvageTimeout = 10 * time.Second
+	crashSessionDeleteTimeout = 10 * time.Second
+	crashRetryGoMemLimit      = "3GiB"
+	crashRetryGoMaxProcs      = "2"
 
 	gitInitScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git init -b main && git config user.email ax@local && git config user.name ax && mkdir -p .git/info && printf '.ax/\n.uniharness/\n' >> .git/info/exclude && git add -A && git commit -q -m base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
 
@@ -70,42 +60,29 @@ const (
 	gitResetScript = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness`
 
 	gitSyncPatchScript = `set -e; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; git reset -q --hard $(git rev-list --max-parents=0 HEAD) && git clean -q -fd -e .ax -e .uniharness && git apply --whitespace=nowarn - && git add -A && git commit -q -m sync-base --allow-empty && { [ "$(id -u)" -ne 0 ] || chown -R "$(stat -c '%u:%g' .)" .; }`
-
-	fastAgentExecScript = `if [ -x /ax/ax-swarm-agent ]; then BIN=/ax/ax-swarm-agent; elif [ -x /usr/local/bin/ax-swarm-agent ]; then BIN=/usr/local/bin/ax-swarm-agent; else BIN=ax-swarm-agent; fi; exec "$BIN" "$@"`
 )
 
 // Config configures an AXBackend.
 type Config struct {
-	AXClient            v1alpha1.AXClient
-	AgentClient         v1alpha1.AgentServiceClient
-	Atespace            string
-	Gateway             string
-	Agent               string
-	Model               string
-	ModelCoordinator    string
-	ModelWorker         string
-	ModelIntegrator     string
-	ModelAuditor        string
-	Temperature         *float64
-	ThinkingBudget      *int
-	ThinkingLevel       string
-	ThinkingLevelWorker string
-	RequestTimeout      time.Duration
-	FirstByteTimeout    time.Duration
-	ChunkTimeout        time.Duration
-	MaxTurns            int
-	FastAgentBin        string
-	FastPreflight       string
-	Log                 io.Writer
-	Image               string
-	WorkspaceName       string
-	UseFork             bool
-	SnapshotFidelity    ateapipb.SnapshotFidelity
-	IdleGraceSeconds    int32
-	TTLSeconds          int32
-	MaxWallClock        time.Duration
-	Env                 map[string]string
-	ReconnectBaseDelay  time.Duration
+	AXClient           v1alpha1.AXClient
+	AgentClient        v1alpha1.AgentServiceClient
+	Atespace           string
+	Gateway            string
+	Agent              string
+	Model              string
+	ModelCoordinator   string
+	ModelWorker        string
+	MaxTurns           int
+	Log                io.Writer
+	Image              string
+	WorkspaceName      string
+	UseFork            bool
+	SnapshotFidelity   ateapipb.SnapshotFidelity
+	IdleGraceSeconds   int32
+	TTLSeconds         int32
+	MaxWallClock       time.Duration
+	Env                map[string]string
+	ReconnectBaseDelay time.Duration
 }
 
 type workerSession struct {
@@ -232,22 +209,27 @@ func ParseSnapshotFidelity(v string) (ateapipb.SnapshotFidelity, error) {
 // RunWorker executes one worker turn on a remote AX session, syncing any
 // updated base patch on retry and extracting the resulting git diff via
 // ExecSession without spending LLM tokens.
-func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+func (b *AXBackend) RunWorker(ctx context.Context, task WorkerTask) (WorkerResult, error) {
 	if task.WorkerID == "" {
-		return orchestrator.WorkerResult{}, errors.New("axbackend: worker ID is required")
+		return WorkerResult{}, errors.New("axbackend: worker ID is required")
+	}
+	agentName := b.resolveAgent(task)
+	switch agentName {
+	case "agy", "claude", "codex":
+	default:
+		return WorkerResult{}, fmt.Errorf("axbackend: unsupported agent %q (want agy, claude, or codex)", agentName)
 	}
 	wsName, wsHasBase, err := b.resolveWorkspace(ctx, task)
 	if err != nil {
-		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring workspace for %s: %w", task.WorkerID, err)
+		return WorkerResult{}, fmt.Errorf("ensuring workspace for %s: %w", task.WorkerID, err)
 	}
 
-	agentName := b.resolveAgent(task)
 	modelName := sanitizeModelForAgent(agentName, b.resolveModel(task))
-	sessionEnv := buildSessionEnvForTask(agentName, task)
+	sessionEnv := buildSessionEnvForTask(task)
 	disableFork := task.DisableFork || strings.TrimSpace(task.CoordToken) != ""
 	ws, err := b.ensureWorkerSessionWithOptions(ctx, task.WorkerID, wsName, agentName, modelName, wsHasBase, disableFork, sessionEnv)
 	if err != nil {
-		return orchestrator.WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
+		return WorkerResult{}, fmt.Errorf("ensuring session for %s: %w", task.WorkerID, err)
 	}
 
 	var (
@@ -268,25 +250,16 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 					b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] sandbox crashed (%s); retrying worker %s with GOMAXPROCS=2\n", syncErr.Error(), task.WorkerID)))
 					nextWS, rerr := b.replaceCrashedSession(ctx, task.WorkerID, ws.id, wsName, agentName, modelName, wsHasBase, mergeStringMaps(sessionEnv, extraEnv))
 					if rerr != nil {
-						return orchestrator.WorkerResult{}, fmt.Errorf("recreating crashed session for %s: %w", task.WorkerID, rerr)
+						return WorkerResult{}, fmt.Errorf("recreating crashed session for %s: %w", task.WorkerID, rerr)
 					}
 					ws = nextWS
 					continue
 				}
-				return orchestrator.WorkerResult{}, fmt.Errorf("syncing base patch for %s: %w", task.WorkerID, syncErr)
+				return WorkerResult{}, fmt.Errorf("syncing base patch for %s: %w", task.WorkerID, syncErr)
 			}
 		}
 
-		var (
-			summary string
-			usage   tokenUsage
-			turnErr error
-		)
-		if agentName == "fast" {
-			summary, usage, turnErr = b.runFastWorker(ctx, ws.id, task, extraEnv)
-		} else {
-			summary, usage, turnErr = b.runSessionWorker(ctx, ws, task, crashAttempt)
-		}
+		summary, usage, turnErr := b.runSessionWorker(ctx, ws, task, crashAttempt)
 		totalUsage.add(usage)
 
 		if turnErr != nil {
@@ -295,7 +268,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 				b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] sandbox crashed (%s); retrying worker %s with GOMAXPROCS=2\n", turnErr.Error(), task.WorkerID)))
 				nextWS, rerr := b.replaceCrashedSession(ctx, task.WorkerID, ws.id, wsName, agentName, modelName, wsHasBase, mergeStringMaps(sessionEnv, extraEnv))
 				if rerr != nil {
-					return orchestrator.WorkerResult{
+					return WorkerResult{
 						Summary:       summary,
 						Tokens:        totalUsage.total,
 						PromptTokens:  totalUsage.prompt,
@@ -309,7 +282,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 				continue
 			}
 
-			res := orchestrator.WorkerResult{
+			res := WorkerResult{
 				Summary:       summary,
 				Tokens:        totalUsage.total,
 				PromptTokens:  totalUsage.prompt,
@@ -339,7 +312,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 				b.forwardWorkerStderr(task.WorkerID, []byte(fmt.Sprintf("[axbackend] sandbox crashed (%s); retrying worker %s with GOMAXPROCS=2\n", err.Error(), task.WorkerID)))
 				nextWS, rerr := b.replaceCrashedSession(ctx, task.WorkerID, ws.id, wsName, agentName, modelName, wsHasBase, mergeStringMaps(sessionEnv, extraEnv))
 				if rerr != nil {
-					return orchestrator.WorkerResult{
+					return WorkerResult{
 						Summary:       summary,
 						Tokens:        totalUsage.total,
 						PromptTokens:  totalUsage.prompt,
@@ -352,7 +325,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 				ws = nextWS
 				continue
 			}
-			return orchestrator.WorkerResult{
+			return WorkerResult{
 				Summary:       summary,
 				Tokens:        totalUsage.total,
 				PromptTokens:  totalUsage.prompt,
@@ -363,7 +336,7 @@ func (b *AXBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask)
 			}, fmt.Errorf("capturing diff for %s: %w", task.WorkerID, err)
 		}
 
-		return orchestrator.WorkerResult{
+		return WorkerResult{
 			Summary:       summary,
 			Tokens:        totalUsage.total,
 			PromptTokens:  totalUsage.prompt,
@@ -429,7 +402,7 @@ func (b *AXBackend) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (b *AXBackend) resolveWorkspace(ctx context.Context, task orchestrator.WorkerTask) (wsName string, hasBase bool, err error) {
+func (b *AXBackend) resolveWorkspace(ctx context.Context, task WorkerTask) (wsName string, hasBase bool, err error) {
 	if b.cfg.WorkspaceName != "" {
 		return b.cfg.WorkspaceName, false, nil
 	}
@@ -628,9 +601,6 @@ func (b *AXBackend) waitWorkspaceReady(ctx context.Context, wsName string, waitF
 }
 
 func baseSessionKey(wsName, agentName, modelName string) string {
-	if agentName == "fast" {
-		return wsName + "\x00" + agentName
-	}
 	return wsName + "\x00" + agentName + "\x00" + strings.TrimSpace(modelName)
 }
 
@@ -677,7 +647,7 @@ func (b *AXBackend) ensureWorkerSession(ctx context.Context, workerID, wsName st
 func (b *AXBackend) ensureWorkerSessionWithOptions(ctx context.Context, workerID, wsName, agentName, modelName string, wsHasBase, disableFork bool, sessionEnv map[string]string) (*workerSession, error) {
 	normModel := strings.TrimSpace(modelName)
 	b.mu.Lock()
-	if ws, ok := b.sessions[workerID]; ok && ws.agent == agentName && (agentName == "fast" || ws.model == normModel) {
+	if ws, ok := b.sessions[workerID]; ok && ws.agent == agentName && ws.model == normModel {
 		b.mu.Unlock()
 		return ws, nil
 	}
@@ -693,11 +663,7 @@ func (b *AXBackend) ensureWorkerSessionWithOptions(ctx context.Context, workerID
 	var sess *v1alpha1.Session
 	var err error
 	if b.cfg.UseFork && !disableFork {
-		var baseEnv map[string]string
-		if agentName != "fast" {
-			baseEnv = sessionEnv
-		}
-		baseID, berr := b.ensureBaseSession(ctx, wsName, agentName, modelName, baseEnv)
+		baseID, berr := b.ensureBaseSession(ctx, wsName, agentName, modelName, sessionEnv)
 		if berr != nil {
 			return nil, berr
 		}
@@ -772,14 +738,14 @@ func (b *AXBackend) replaceCrashedSession(
 	return ws, nil
 }
 
-func (b *AXBackend) resolveAgent(task orchestrator.WorkerTask) string {
+func (b *AXBackend) resolveAgent(task WorkerTask) string {
 	if a := strings.ToLower(strings.TrimSpace(task.Agent)); a != "" {
 		return a
 	}
 	return strings.ToLower(strings.TrimSpace(b.cfg.Agent))
 }
 
-func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, task orchestrator.WorkerTask, crashAttempt int) (string, tokenUsage, error) {
+func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, task WorkerTask, crashAttempt int) (string, tokenUsage, error) {
 	idemKey := fmt.Sprintf("%s-%s-a%d", b.runID, task.WorkerID, task.Attempt)
 	if crashAttempt > 0 {
 		idemKey = fmt.Sprintf("%s-r%d", idemKey, crashAttempt)
@@ -808,20 +774,14 @@ func (b *AXBackend) runSessionWorker(ctx context.Context, ws *workerSession, tas
 	return summary, usage, turnErr
 }
 
-func (b *AXBackend) resolveModel(task orchestrator.WorkerTask) string {
+func (b *AXBackend) resolveModel(task WorkerTask) string {
 	if task.Model != "" {
 		return task.Model
 	}
-	if task.Role == "auditor" && b.cfg.ModelAuditor != "" {
-		return b.cfg.ModelAuditor
-	}
-	if task.Role == "integrator" && b.cfg.ModelIntegrator != "" {
-		return b.cfg.ModelIntegrator
-	}
-	if (task.Role == "coordinator" || task.Role == "agent-coordinator" || task.Role == "auditor") && b.cfg.ModelCoordinator != "" {
+	if (task.Role == "coordinator" || task.Role == "agent-coordinator") && b.cfg.ModelCoordinator != "" {
 		return b.cfg.ModelCoordinator
 	}
-	if task.Role != "coordinator" && task.Role != "agent-coordinator" && task.Role != "auditor" && b.cfg.ModelWorker != "" {
+	if task.Role != "coordinator" && task.Role != "agent-coordinator" && b.cfg.ModelWorker != "" {
 		return b.cfg.ModelWorker
 	}
 	return b.cfg.Model
@@ -871,7 +831,7 @@ func isAgyACPModel(model string) bool {
 	return false
 }
 
-// sanitizeModelForAgent guards non-fast harnesses from receiving incompatible
+// sanitizeModelForAgent guards ACP/CLI harnesses from receiving incompatible
 // Gemini REST-only model IDs inherited from shared default --model flags.
 func sanitizeModelForAgent(agentName, model string) string {
 	m := strings.TrimSpace(model)
@@ -879,9 +839,7 @@ func sanitizeModelForAgent(agentName, model string) string {
 		return ""
 	}
 	switch strings.ToLower(strings.TrimSpace(agentName)) {
-	case "", "fast":
-		return m
-	case "agy":
+	case "", "agy":
 		if isAgyACPModel(m) {
 			return m
 		}
@@ -909,215 +867,6 @@ func (u *tokenUsage) add(other tokenUsage) {
 	u.output += other.output
 	u.cached += other.cached
 	u.thought += other.thought
-}
-
-func (b *AXBackend) resolveThinkingLevel(task orchestrator.WorkerTask) string {
-	if tl := strings.TrimSpace(task.ThinkingLevel); tl != "" {
-		return tl
-	}
-	switch task.Role {
-	case "coordinator", "agent-coordinator", "auditor", "integrator", "single":
-		return strings.TrimSpace(b.cfg.ThinkingLevel)
-	default:
-		if tl := strings.TrimSpace(b.cfg.ThinkingLevelWorker); tl != "" {
-			return tl
-		}
-		return strings.TrimSpace(b.cfg.ThinkingLevel)
-	}
-}
-
-func (b *AXBackend) runFastWorker(ctx context.Context, sessionID string, task orchestrator.WorkerTask, extraEnv map[string]string) (string, tokenUsage, error) {
-	args := []string{
-		"--workdir", v1alpha1.DefaultWorkspacePath,
-		"--prompt-file", "-",
-	}
-	resolvedModel := b.resolveModel(task)
-	if resolvedModel != "" {
-		args = append(args, "--model", resolvedModel)
-	}
-	if len(task.FallbackModels) > 0 {
-		seen := make(map[string]struct{}, len(task.FallbackModels)+1)
-		if resolvedModel != "" {
-			seen[strings.ToLower(strings.TrimSpace(resolvedModel))] = struct{}{}
-		}
-		var fallbacks []string
-		for _, fm := range task.FallbackModels {
-			fm = strings.TrimSpace(fm)
-			if fm == "" {
-				continue
-			}
-			key := strings.ToLower(fm)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			fallbacks = append(fallbacks, fm)
-		}
-		if len(fallbacks) > 0 {
-			args = append(args, "--fallback-models", strings.Join(fallbacks, ","))
-		}
-	}
-	if task.Role == "test-writer" {
-		args = append(args, "--allow-oracle-write")
-		if task.WorkerID != "w-equiv" {
-			args = append(args, "--system-prompt", fastagent.TestWriterSystemPrompt)
-		}
-	}
-	temp := task.Temperature
-	if temp == nil {
-		temp = b.cfg.Temperature
-	}
-	if temp != nil {
-		args = append(args, "--temp", strconv.FormatFloat(*temp, 'f', -1, 64))
-	}
-	if tl := b.resolveThinkingLevel(task); tl != "" {
-		args = append(args, "--thinking-level", tl)
-	} else {
-		tb := task.ThinkingBudget
-		if tb == nil {
-			tb = b.cfg.ThinkingBudget
-		}
-		if tb != nil {
-			args = append(args, "--thinking-budget", strconv.Itoa(*tb))
-		}
-	}
-	if b.cfg.RequestTimeout > 0 {
-		args = append(args, "--req-timeout", b.cfg.RequestTimeout.String())
-	}
-	if b.cfg.FirstByteTimeout > 0 {
-		args = append(args, "--first-byte-timeout", b.cfg.FirstByteTimeout.String())
-	}
-	if b.cfg.ChunkTimeout > 0 {
-		args = append(args, "--chunk-timeout", b.cfg.ChunkTimeout.String())
-	}
-	maxTurns := task.MaxTurns
-	if maxTurns <= 0 {
-		switch task.Role {
-		case "coordinator":
-			maxTurns = coordinatorFastMaxTurns
-		case "agent-coordinator":
-			if b.cfg.MaxTurns > 0 {
-				maxTurns = b.cfg.MaxTurns
-			} else {
-				maxTurns = agentCoordinatorFastMaxTurns
-			}
-		case "auditor":
-			maxTurns = auditorFastMaxTurns
-		case "builder":
-			if b.cfg.MaxTurns > 0 {
-				maxTurns = b.cfg.MaxTurns
-			} else {
-				maxTurns = defaultBuilderFastMaxTurns
-			}
-		case "integrator", "single":
-			if b.cfg.MaxTurns > 0 {
-				maxTurns = b.cfg.MaxTurns
-			} else {
-				maxTurns = defaultIntegratorFastMaxTurns
-			}
-		default:
-			if b.cfg.MaxTurns > 0 {
-				maxTurns = b.cfg.MaxTurns
-			} else {
-				maxTurns = defaultWorkerFastMaxTurns
-			}
-		}
-	}
-	args = append(args, "--max-turns", strconv.Itoa(maxTurns))
-	if task.AllowTextOnly || task.Role == "coordinator" || task.Role == "auditor" {
-		args = append(args, "--allow-text-only")
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		rem := time.Until(deadline) - 15*time.Second
-		if rem < 5*time.Second {
-			rem = 5 * time.Second
-		}
-		if rem > 10*time.Minute {
-			rem = 10 * time.Minute
-		}
-		args = append(args, "--timeout", rem.Truncate(time.Second).String())
-	}
-	if b.cfg.FastPreflight != "" && !task.AllowTextOnly && task.Role != "coordinator" && task.Role != "agent-coordinator" && task.Role != "test-writer" && task.Role != "auditor" {
-		args = append(args, "--preflight", b.cfg.FastPreflight)
-	}
-
-	var cmd []string
-	if bin := strings.TrimSpace(b.cfg.FastAgentBin); bin != "" {
-		cmd = append([]string{bin}, args...)
-	} else {
-		cmd = append([]string{"sh", "-c", fastAgentExecScript, "_"}, args...)
-	}
-
-	var execEnv map[string]string
-	if task.LiveBoardURL != "" || task.CoordURL != "" || len(task.ExtraEnv) > 0 || len(extraEnv) > 0 {
-		execEnv = make(map[string]string, len(task.ExtraEnv)+len(extraEnv)+6)
-		for k, v := range task.ExtraEnv {
-			execEnv[k] = v
-		}
-		for k, v := range extraEnv {
-			execEnv[k] = v
-		}
-		if task.LiveBoardURL != "" {
-			execEnv["AX_SWARM_BOARD_URL"] = task.LiveBoardURL
-			execEnv["AX_SWARM_BOARD_TOKEN"] = task.Token
-			execEnv["AX_SWARM_WORKER_ID"] = task.WorkerID
-			if task.Role == "integrator" || task.Role == "agent-coordinator" {
-				execEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] = "1"
-			}
-		}
-		if task.CoordURL != "" && task.CoordToken != "" {
-			execEnv["AX_SWARM_COORD_URL"] = task.CoordURL
-			execEnv["AX_SWARM_COORD_TOKEN"] = task.CoordToken
-			execEnv["AX_SWARM_DISABLE_LIVE_ORACLE"] = "1"
-		}
-	}
-
-	resp, err := b.cfg.AgentClient.ExecSession(ctx, &v1alpha1.ExecSessionRequest{
-		Atespace:  b.cfg.Atespace,
-		SessionId: sessionID,
-		Command:   cmd,
-		Cwd:       v1alpha1.DefaultWorkspacePath,
-		Stdin:     []byte(task.Prompt),
-		Env:       execEnv,
-	})
-	if err != nil {
-		return "", tokenUsage{}, err
-	}
-	b.forwardWorkerStderr(task.WorkerID, resp.GetStderr())
-
-	var parsed struct {
-		Summary       string `json:"summary"`
-		Tokens        int64  `json:"tokens"`
-		PromptTokens  int64  `json:"prompt_tokens"`
-		OutputTokens  int64  `json:"output_tokens"`
-		CachedTokens  int64  `json:"cached_tokens"`
-		ThoughtTokens int64  `json:"thought_tokens"`
-		Error         string `json:"error"`
-	}
-	if lines := strings.Split(strings.TrimSpace(string(resp.GetStdout())), "\n"); len(lines) > 0 {
-		_ = json.Unmarshal([]byte(lines[len(lines)-1]), &parsed)
-	}
-	usage := tokenUsage{
-		total:   parsed.Tokens,
-		prompt:  parsed.PromptTokens,
-		output:  parsed.OutputTokens,
-		cached:  parsed.CachedTokens,
-		thought: parsed.ThoughtTokens,
-	}
-	if resp.GetExitCode() != 0 {
-		msg := strings.TrimSpace(parsed.Error)
-		if msg == "" {
-			msg = strings.TrimSpace(string(resp.GetStderr()))
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("ax-swarm-agent exited %d", resp.GetExitCode())
-		}
-		return parsed.Summary, usage, errors.New(msg)
-	}
-	if parsed.Error != "" {
-		return parsed.Summary, usage, errors.New(parsed.Error)
-	}
-	return parsed.Summary, usage, nil
 }
 
 func (b *AXBackend) forwardWorkerStderr(workerID string, stderr []byte) {
@@ -1286,7 +1035,7 @@ func (b *AXBackend) streamTurn(ctx context.Context, sessionID string, sinceSeq i
 	}
 }
 
-func shouldSalvagePartialDiff(task orchestrator.WorkerTask) bool {
+func shouldSalvagePartialDiff(task WorkerTask) bool {
 	if task.AllowTextOnly {
 		return false
 	}
@@ -1298,10 +1047,7 @@ func shouldSalvagePartialDiff(task orchestrator.WorkerTask) bool {
 	}
 }
 
-func buildSessionEnvForTask(agentName string, task orchestrator.WorkerTask) map[string]string {
-	if agentName == "fast" {
-		return nil
-	}
+func buildSessionEnvForTask(task WorkerTask) map[string]string {
 	var env map[string]string
 	set := func(k, v string) {
 		if k == "" || v == "" {
@@ -1323,6 +1069,7 @@ func buildSessionEnvForTask(agentName string, task orchestrator.WorkerTask) map[
 	} else if strings.TrimSpace(task.LiveBoardURL) != "" && strings.TrimSpace(task.Token) != "" {
 		set("AX_SWARM_BOARD_URL", task.LiveBoardURL)
 		set("AX_SWARM_BOARD_TOKEN", task.Token)
+		set("AX_SWARM_WORKER_ID", task.WorkerID)
 	}
 	return env
 }

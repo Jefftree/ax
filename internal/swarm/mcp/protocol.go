@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package mcp provides an authenticated HTTP bridge for the swarm board/gate
-// and a minimal JSON-RPC 2.0 MCP tool server (stdio and HTTP) exposing the 6
-// swarm coordination tools to wrapped agent harnesses.
+// Package mcp provides an authenticated HTTP bridge for the swarm board and
+// coordinator endpoints plus a JSON-RPC 2.0 MCP tool server (stdio and HTTP).
 package mcp
 
 import (
 	"encoding/json"
 
 	"github.com/google/ax/internal/swarm/board"
-	"github.com/google/ax/internal/swarm/gate"
 )
 
 // RPCRequest is a JSON-RPC 2.0 request envelope.
@@ -105,9 +103,7 @@ type BudgetInfo struct {
 
 // StatusResponse is returned by GET /v1/status and swarm_status.
 type StatusResponse struct {
-	BaseSHA     string             `json:"base_sha"`
-	BoardTail   []board.Entry      `json:"board_tail"`
-	Claims      []board.Claim      `json:"claims"`
-	Leaderboard []gate.LeaderEntry `json:"leaderboard,omitempty"`
-	Budget      BudgetInfo         `json:"budget"`
+	BoardTail []board.Entry `json:"board_tail"`
+	Claims    []board.Claim `json:"claims"`
+	Budget    BudgetInfo    `json:"budget"`
 }

@@ -21,27 +21,23 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
 	"strings"
 
 	"github.com/google/ax/internal/swarm/board"
-	"github.com/google/ax/internal/swarm/gate"
 )
 
-// Server implements a minimal JSON-RPC 2.0 MCP server exposing the 6 swarm
-// coordination tools over stdio or HTTP POST.
+// Server implements a minimal JSON-RPC 2.0 MCP server exposing the swarm
+// board coordination tools over stdio or HTTP POST.
 type Server struct {
-	client  *Client
-	workDir string
+	client *Client
 }
 
-// NewServer creates an MCP Server backed by client and operating on workDir for
-// automatic git diff capture in swarm_submit.
-func NewServer(client *Client, workDir string) *Server {
-	return &Server{client: client, workDir: workDir}
+// NewServer creates an MCP Server backed by client.
+func NewServer(client *Client) *Server {
+	return &Server{client: client}
 }
 
-// Tools returns the 6 MCP tool definitions exposed by this server.
+// Tools returns the board MCP tool definitions exposed by this server.
 func Tools() []Tool {
 	return []Tool{
 		{
@@ -91,19 +87,8 @@ func Tools() []Tool {
 			},
 		},
 		{
-			Name:        "swarm_submit",
-			Description: "Capture the current git diff against HEAD and submit it to the serialized verifier gate.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"summary": map[string]any{"type": "string"},
-				},
-				"required": []string{"summary"},
-			},
-		},
-		{
 			Name:        "swarm_status",
-			Description: "Return current board tail, active claims, base SHA, budget remaining, and leaderboard.",
+			Description: "Return current board tail, active claims, and budget remaining.",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -254,22 +239,6 @@ func (s *Server) callTool(ctx context.Context, params ToolCallParams) ToolCallRe
 				out = map[string]bool{"ok": true}
 			}
 		}
-	case "swarm_submit":
-		var args struct {
-			Summary string `json:"summary"`
-		}
-		if err = unmarshalArgs(params.Arguments, &args); err == nil {
-			var patch string
-			patch, err = gate.CaptureDiff(ctx, s.workDir)
-			if err == nil {
-				baseSHA := currentHead(ctx, s.workDir)
-				out, err = s.client.Submit(ctx, gate.Submission{
-					BaseSHA: baseSHA,
-					Patch:   patch,
-					Summary: args.Summary,
-				})
-			}
-		}
 	case "swarm_status":
 		out, err = s.client.Status(ctx)
 	default:
@@ -294,14 +263,4 @@ func unmarshalArgs(raw json.RawMessage, dst any) error {
 		return nil
 	}
 	return json.Unmarshal([]byte(trimmed), dst)
-}
-
-func currentHead(ctx context.Context, dir string) string {
-	cmd := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
 }

@@ -18,17 +18,12 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/google/ax/internal/swarm/fastagent"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -36,62 +31,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
-
-func TestAXBackendH27TestWriterSystemPromptAndFallbackModels(t *testing.T) {
-	mock, axClient, agentClient := startMockServer(t)
-	mock.fastAgentStdout = "{\"summary\":\"ok\",\"tokens\":10}\n"
-
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	b, err := New(Config{
-		AXClient:    axClient,
-		AgentClient: agentClient,
-		Agent:       "fast",
-		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
-		WorkerID:       "w-test-spec",
-		Role:           "test-writer",
-		Prompt:         "write tests",
-		WorkDir:        dir,
-		Model:          "gemini-4-carbon",
-		FallbackModels: []string{"gemini-3-flash-preview", "gemini-4-carbon"},
-	}); err != nil {
-		t.Fatalf("RunWorker w-test-spec: %v", err)
-	}
-	if _, err := b.RunWorker(ctx, orchestrator.WorkerTask{
-		WorkerID: "w-equiv",
-		Role:     "test-writer",
-		Prompt:   "write equiv tests",
-		WorkDir:  dir,
-		Model:    "gemini-3-flash-preview",
-	}); err != nil {
-		t.Fatalf("RunWorker w-equiv: %v", err)
-	}
-
-	// Call 0 is fast-agent for w-test-spec; call 2 is fast-agent for w-equiv.
-	specCmd := mock.execCalls[0].command
-	sysIdx := slices.Index(specCmd, "--system-prompt")
-	if sysIdx < 0 || sysIdx+1 >= len(specCmd) || specCmd[sysIdx+1] != fastagent.TestWriterSystemPrompt {
-		t.Fatalf("w-test-spec missing exact --system-prompt argv, got %v", specCmd)
-	}
-	fbIdx := slices.Index(specCmd, "--fallback-models")
-	if fbIdx < 0 || fbIdx+1 >= len(specCmd) || specCmd[fbIdx+1] != "gemini-3-flash-preview" {
-		t.Fatalf("w-test-spec missing deduplicated --fallback-models argv, got %v", specCmd)
-	}
-
-	equivCmd := mock.execCalls[2].command
-	if slices.Contains(equivCmd, "--system-prompt") {
-		t.Fatalf("w-equiv must not receive stub-only --system-prompt, got %v", equivCmd)
-	}
-}
 
 type asyncWorkspaceAXServer struct {
 	v1alpha1.UnimplementedAXServer
@@ -189,7 +128,7 @@ func TestAXBackendEnsureWorkspaceWaitsUntilReady(t *testing.T) {
 	b, err := New(Config{
 		AXClient:    axClient,
 		AgentClient: agentClient,
-		Agent:       "fast",
+		Agent:       "agy",
 		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 	})
 	if err != nil {
@@ -268,7 +207,7 @@ func TestAXBackendEnsureWorkspaceWaitsUntilReady(t *testing.T) {
 	bPending, err := New(Config{
 		AXClient:    axPending,
 		AgentClient: agentPending,
-		Agent:       "fast",
+		Agent:       "agy",
 		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 	})
 	if err != nil {
@@ -299,7 +238,7 @@ func TestAXBackendEnsureWorkspaceFailedDoesNotCache(t *testing.T) {
 	b, err := New(Config{
 		AXClient:    axClient,
 		AgentClient: agentClient,
-		Agent:       "fast",
+		Agent:       "agy",
 		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 	})
 	if err != nil {
@@ -353,7 +292,7 @@ func TestAXBackendEnsureWorkspaceFailedDoesNotCache(t *testing.T) {
 	bSlow, err := New(Config{
 		AXClient:    axSlow,
 		AgentClient: agentSlow,
-		Agent:       "fast",
+		Agent:       "agy",
 		Image:       "example.com/img@sha256:0000000000000000000000000000000000000000000000000000000000000001",
 	})
 	if err != nil {

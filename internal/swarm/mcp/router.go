@@ -259,7 +259,7 @@ func (r *SwarmBoardRouter) RegisterSwarm(ctx context.Context, swarmID, token str
 
 	r.swarms[swarmID] = &swarmBoardEntry{
 		store:     store,
-		handler:   NewHTTPServerWithTokenHash(store, nil, hash, nil),
+		handler:   NewHTTPServerWithTokenHash(store, hash, nil),
 		tokenHash: hash,
 	}
 	return nil
@@ -525,7 +525,7 @@ func (r *SwarmBoardRouter) lookupSwarm(ctx context.Context, swarmID string) (*sw
 	}
 	created := &swarmBoardEntry{
 		store:     ps,
-		handler:   NewHTTPServerWithTokenHash(ps, nil, hash, nil),
+		handler:   NewHTTPServerWithTokenHash(ps, hash, nil),
 		tokenHash: hash,
 	}
 	r.swarms[swarmID] = created

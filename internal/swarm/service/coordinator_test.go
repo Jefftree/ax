@@ -33,20 +33,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/swarm/axbackend"
 	"github.com/google/ax/internal/swarm/board"
 	"github.com/google/ax/internal/swarm/gate"
 	"github.com/google/ax/internal/swarm/mcp"
-	"github.com/google/ax/internal/swarm/orchestrator"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
 type coordTestBackend struct {
-	fn        func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error)
+	fn        func(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error)
 	mu        sync.Mutex
 	cancelled []string
 }
 
-func (b *coordTestBackend) RunWorker(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+func (b *coordTestBackend) RunWorker(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 	return b.fn(ctx, task)
 }
 
@@ -112,14 +112,14 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 	slowCancelled := make(chan struct{})
 
 	backend := &coordTestBackend{}
-	backend.fn = func(ctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+	backend.fn = func(ctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 		switch task.WorkerID {
 		case "coordinator":
 			if task.CoordToken == "" || task.CoordURL == "" || task.CoordMCPURL == "" {
-				return orchestrator.WorkerResult{}, fmt.Errorf("missing coordinator creds: url=%q mcp=%q tok=%v", task.CoordURL, task.CoordMCPURL, task.CoordToken != "")
+				return axbackend.WorkerResult{}, fmt.Errorf("missing coordinator creds: url=%q mcp=%q tok=%v", task.CoordURL, task.CoordMCPURL, task.CoordToken != "")
 			}
 			if task.CoordToken == task.Token {
-				return orchestrator.WorkerResult{}, errors.New("coordinator token must differ from worker token")
+				return axbackend.WorkerResult{}, errors.New("coordinator token must differ from worker token")
 			}
 			capturedCoordTok.Store(task.CoordToken)
 			capturedWorkerTok.Store(task.Token)
@@ -131,7 +131,7 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 				Role:     "builder",
 				Prompt:   "Fix Add in calc.go",
 			}, &sp1); code != http.StatusOK || sp1.WorkerID != "w-fast" || sp1.Status != "running" {
-				return orchestrator.WorkerResult{}, fmt.Errorf("spawn w-fast failed: code=%d resp=%+v", code, sp1)
+				return axbackend.WorkerResult{}, fmt.Errorf("spawn w-fast failed: code=%d resp=%+v", code, sp1)
 			}
 			var sp2 mcp.SpawnWorkerResponse
 			if code := coordPostJSON(t, task.CoordURL+"/spawn_worker", task.CoordToken, mcp.SpawnWorkerRequest{
@@ -139,7 +139,7 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 				Role:     "builder",
 				Prompt:   "Alternative slower implementation",
 			}, &sp2); code != http.StatusOK || sp2.WorkerID != "w-slow" {
-				return orchestrator.WorkerResult{}, fmt.Errorf("spawn w-slow failed: code=%d resp=%+v", code, sp2)
+				return axbackend.WorkerResult{}, fmt.Errorf("spawn w-slow failed: code=%d resp=%+v", code, sp2)
 			}
 
 			// 2. Publish immutable read-only oracle test file onto the board.
@@ -148,7 +148,7 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 				Filename: "swarm_contract_spec_test.go",
 				Content:  "package calc\n\nimport \"testing\"\n\nfunc TestSpecAdd(t *testing.T) { if Add(10, 20) != 30 { t.Fatal(\"bad\") } }\n",
 			}, &pub); code != http.StatusOK || !pub.Published || pub.SHA256 == "" {
-				return orchestrator.WorkerResult{}, fmt.Errorf("publish_readonly failed: code=%d resp=%+v", code, pub)
+				return axbackend.WorkerResult{}, fmt.Errorf("publish_readonly failed: code=%d resp=%+v", code, pub)
 			}
 
 			// 3. Wait for ANY worker to finish (should wake on w-fast while w-slow is still running).
@@ -157,10 +157,10 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 				WaitAll:  false,
 				TimeoutS: 15,
 			}, &waitResp); code != http.StatusOK || waitResp.TimedOut {
-				return orchestrator.WorkerResult{}, fmt.Errorf("wait_workers failed: code=%d resp=%+v", code, waitResp)
+				return axbackend.WorkerResult{}, fmt.Errorf("wait_workers failed: code=%d resp=%+v", code, waitResp)
 			}
 			if waitResp.CompletedCount != 1 || waitResp.ActiveCount != 1 {
-				return orchestrator.WorkerResult{}, fmt.Errorf("expected 1 completed + 1 active, got %+v", waitResp)
+				return axbackend.WorkerResult{}, fmt.Errorf("expected 1 completed + 1 active, got %+v", waitResp)
 			}
 
 			// 4. Fetch w-fast diff: tampered swarm_contract_spec_test.go MUST be stripped!
@@ -168,13 +168,13 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 			if code := coordPostJSON(t, task.CoordURL+"/get_diff", task.CoordToken, mcp.GetDiffRequest{
 				WorkerID: "w-fast",
 			}, &diffResp); code != http.StatusOK {
-				return orchestrator.WorkerResult{}, fmt.Errorf("get_diff failed: code=%d", code)
+				return axbackend.WorkerResult{}, fmt.Errorf("get_diff failed: code=%d", code)
 			}
 			if strings.Contains(diffResp.Diff, "swarm_contract_spec_test.go") {
-				return orchestrator.WorkerResult{}, fmt.Errorf("tampered contract test leaked into ax_get_diff:\n%s", diffResp.Diff)
+				return axbackend.WorkerResult{}, fmt.Errorf("tampered contract test leaked into ax_get_diff:\n%s", diffResp.Diff)
 			}
 			if !strings.Contains(diffResp.Diff, "return a + b") {
-				return orchestrator.WorkerResult{}, fmt.Errorf("expected calc.go fix in diff:\n%s", diffResp.Diff)
+				return axbackend.WorkerResult{}, fmt.Errorf("expected calc.go fix in diff:\n%s", diffResp.Diff)
 			}
 
 			// 5. Verify w-fast with a hidden stress test via extra_files (read-only 0444).
@@ -186,20 +186,20 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 				Cmd:        "go test -v ./...",
 				TimeoutS:   30,
 			}, &verResp); code != http.StatusOK || !verResp.Passed || !verResp.Compiles || verResp.PassCount < 2 {
-				return orchestrator.WorkerResult{}, fmt.Errorf("verify_patch failed: code=%d resp=%+v", code, verResp)
+				return axbackend.WorkerResult{}, fmt.Errorf("verify_patch failed: code=%d resp=%+v", code, verResp)
 			}
 
 			// 6. Cancel w-slow immediately.
 			select {
 			case <-slowStarted:
 			case <-time.After(5 * time.Second):
-				return orchestrator.WorkerResult{}, errors.New("w-slow did not start in time")
+				return axbackend.WorkerResult{}, errors.New("w-slow did not start in time")
 			}
 			var cancelResp mcp.CancelWorkerResponse
 			if code := coordPostJSON(t, task.CoordURL+"/cancel_worker", task.CoordToken, mcp.CancelWorkerRequest{
 				WorkerID: "w-slow",
 			}, &cancelResp); code != http.StatusOK || !cancelResp.Cancelled {
-				return orchestrator.WorkerResult{}, fmt.Errorf("cancel_worker failed: code=%d resp=%+v", code, cancelResp)
+				return axbackend.WorkerResult{}, fmt.Errorf("cancel_worker failed: code=%d resp=%+v", code, cancelResp)
 			}
 
 			// 7. Finish swarm with w-fast; non-starter helper_test.go MUST be stripped!
@@ -208,10 +208,10 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 				WorkerID: "w-fast",
 				Summary:  "w-fast passed all unit + hidden stress tests",
 			}, &finResp); code != http.StatusOK || !finResp.Finished || finResp.DiffBytes == 0 {
-				return orchestrator.WorkerResult{}, fmt.Errorf("finish_swarm failed: code=%d resp=%+v", code, finResp)
+				return axbackend.WorkerResult{}, fmt.Errorf("finish_swarm failed: code=%d resp=%+v", code, finResp)
 			}
 
-			return orchestrator.WorkerResult{
+			return axbackend.WorkerResult{
 				Summary:      "orchestration complete",
 				Tokens:       500,
 				PromptTokens: 350,
@@ -221,10 +221,10 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 		case "w-fast":
 			// Worker token must be denied (403) on coordinator endpoints!
 			if task.CoordToken != "" {
-				return orchestrator.WorkerResult{}, errors.New("worker must never receive CoordToken")
+				return axbackend.WorkerResult{}, errors.New("worker must never receive CoordToken")
 			}
 			if task.ExtraEnv["GOMEMLIMIT"] != "3GiB" || task.ExtraEnv["GOMAXPROCS"] != "4" {
-				return orchestrator.WorkerResult{}, fmt.Errorf("unexpected worker ExtraEnv: %v", task.ExtraEnv)
+				return axbackend.WorkerResult{}, fmt.Errorf("unexpected worker ExtraEnv: %v", task.ExtraEnv)
 			}
 			coordAttemptURL := strings.Replace(task.LiveBoardURL, "/swarms/", "/v1/swarms/", 1) + "/coord/spawn_worker"
 			if code := coordPostJSON(t, coordAttemptURL, task.Token, mcp.SpawnWorkerRequest{Prompt: "fork bomb"}, nil); code == http.StatusForbidden {
@@ -233,15 +233,15 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 
 			// Fix calc.go, attempt to tamper with swarm_contract_spec_test.go, and add a non-starter helper_test.go.
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "swarm_contract_spec_test.go"), []byte("package calc\n// tampered!\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "helper_test.go"), []byte("package calc\n\nimport \"testing\"\n\nfunc TestHelper(t *testing.T) {}\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
-			return orchestrator.WorkerResult{
+			return axbackend.WorkerResult{
 				Summary:      "fixed Add",
 				Tokens:       1200,
 				PromptTokens: 900,
@@ -252,7 +252,7 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 			close(slowStarted)
 			<-ctx.Done()
 			close(slowCancelled)
-			return orchestrator.WorkerResult{
+			return axbackend.WorkerResult{
 				Tokens:       200,
 				PromptTokens: 150,
 				OutputTokens: 50,
@@ -260,7 +260,7 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 			}, ctx.Err()
 
 		default:
-			return orchestrator.WorkerResult{}, fmt.Errorf("unexpected worker %q", task.WorkerID)
+			return axbackend.WorkerResult{}, fmt.Errorf("unexpected worker %q", task.WorkerID)
 		}
 	}
 
@@ -269,7 +269,7 @@ func TestCoordinatorModeEndToEndLoop(t *testing.T) {
 		BoardRouter:        router,
 		LiveBoardPublicURL: boardSrv.URL,
 		TempBaseDir:        t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			return backend, nil, nil
 		},
 		VerifyRunnerFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (gate.VerifyRunner, func(context.Context) error, error) {
@@ -410,13 +410,13 @@ func TestCoordinatorBudgetAndConcurrencyCaps(t *testing.T) {
 	release := make(chan struct{})
 	var spawned atomic.Int32
 	rawBackend := &coordTestBackend{
-		fn: func(wctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+		fn: func(wctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 			spawned.Add(1)
 			select {
 			case <-release:
-				return orchestrator.WorkerResult{Summary: "ok", Tokens: 100}, nil
+				return axbackend.WorkerResult{Summary: "ok", Tokens: 100}, nil
 			case <-wctx.Done():
-				return orchestrator.WorkerResult{Error: wctx.Err().Error()}, wctx.Err()
+				return axbackend.WorkerResult{Error: wctx.Err().Error()}, wctx.Err()
 			}
 		},
 	}
@@ -448,7 +448,7 @@ func TestCoordinatorBudgetAndConcurrencyCaps(t *testing.T) {
 		board:          board.NewMemoryStore(),
 		tracker:        tracker,
 		workerToken:    "w-tok",
-		defaultAgent:   "fast",
+		defaultAgent:   "agy",
 		defaultModel:   "gemini-3-flash-preview",
 		maxTotalSpawns: 3,
 		maxConcurrent:  2,
@@ -485,7 +485,7 @@ func TestCoordinatorBudgetAndConcurrencyCaps(t *testing.T) {
 	}
 
 	// Exhaust USD budget on a fresh coordinator and verify spawn rejects before launching any worker!
-	tracker.record("gemini-3.1-pro", "fast", orchestrator.WorkerResult{PromptTokens: 50000, OutputTokens: 10000, Tokens: 60000})
+	tracker.record("gemini-3.1-pro", "agy", axbackend.WorkerResult{PromptTokens: 50000, OutputTokens: 10000, Tokens: 60000})
 	coordBudget := newSwarmCoordinator(swarmCoordinatorConfig{
 		service:        svc,
 		key:            swarmKey{atespace: v1alpha1.DefaultAtespace, id: "cap-test"},
@@ -498,7 +498,7 @@ func TestCoordinatorBudgetAndConcurrencyCaps(t *testing.T) {
 		board:          board.NewMemoryStore(),
 		tracker:        tracker,
 		workerToken:    "w-tok",
-		defaultAgent:   "fast",
+		defaultAgent:   "agy",
 		defaultModel:   "gemini-3-flash-preview",
 		maxTotalSpawns: 8,
 		maxConcurrent:  6,
@@ -536,7 +536,7 @@ func TestCoordinatorVerifyPatchTimeoutDistillAndCap(t *testing.T) {
 		repoDir:      repoDir,
 		headSHA:      headSHA,
 		board:        board.NewMemoryStore(),
-		defaultAgent: "fast",
+		defaultAgent: "agy",
 		verifyRunner: func(_ context.Context, _ string, _, _ []string) (string, error) {
 			return hugeOutput, errors.New("sandbox verify exited 2")
 		},
@@ -601,7 +601,7 @@ print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
 		repoDir:      repoDir,
 		headSHA:      headSHA,
 		board:        board.NewMemoryStore(),
-		defaultAgent: "fast",
+		defaultAgent: "agy",
 		verifyRunner: func(vctx context.Context, dir string, extraEnv, argv []string) (string, error) {
 			if info, statErr := os.Stat(filepath.Join(dir, "verify.py")); statErr == nil && info.Mode().Perm() == 0o444 {
 				extraPermOK.Store(true)
@@ -699,7 +699,7 @@ print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
 
 	var e2eExtraPermOK atomic.Bool
 	backend := &coordTestBackend{}
-	backend.fn = func(wctx context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+	backend.fn = func(wctx context.Context, task axbackend.WorkerTask) (axbackend.WorkerResult, error) {
 		switch task.WorkerID {
 		case "coordinator":
 			var sp mcp.SpawnWorkerResponse
@@ -707,21 +707,21 @@ print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
 				WorkerID: "w-py",
 				Prompt:   "Fix count_words in wordcount.py",
 			}, &sp); code != http.StatusOK {
-				return orchestrator.WorkerResult{}, fmt.Errorf("spawn w-py failed: %d", code)
+				return axbackend.WorkerResult{}, fmt.Errorf("spawn w-py failed: %d", code)
 			}
 			var pub mcp.PublishReadonlyResponse
 			if code := coordPostJSON(t, task.CoordURL+"/publish_readonly", task.CoordToken, mcp.PublishReadonlyRequest{
 				Filename: "spec_contract.txt",
 				Content:  "count_words splits on whitespace\n",
 			}, &pub); code != http.StatusOK || !pub.Published {
-				return orchestrator.WorkerResult{}, fmt.Errorf("publish_readonly failed: %d %+v", code, pub)
+				return axbackend.WorkerResult{}, fmt.Errorf("publish_readonly failed: %d %+v", code, pub)
 			}
 			var wr mcp.WaitWorkersResponse
 			if code := coordPostJSON(t, task.CoordURL+"/wait_workers", task.CoordToken, mcp.WaitWorkersRequest{
 				WaitAll:  true,
 				TimeoutS: 15,
 			}, &wr); code != http.StatusOK || wr.CompletedCount != 1 {
-				return orchestrator.WorkerResult{}, fmt.Errorf("wait_workers failed: %d %+v", code, wr)
+				return axbackend.WorkerResult{}, fmt.Errorf("wait_workers failed: %d %+v", code, wr)
 			}
 			var vr mcp.VerifyPatchResponse
 			if code := coordPostJSON(t, task.CoordURL+"/verify_patch", task.CoordToken, mcp.VerifyPatchRequest{
@@ -730,43 +730,43 @@ print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
 				Cmd:        "python3 verify.py",
 				TimeoutS:   15,
 			}, &vr); code != http.StatusOK || !vr.Passed || !vr.Compiles || vr.TimedOut {
-				return orchestrator.WorkerResult{}, fmt.Errorf("verify_patch python failed: %d %+v", code, vr)
+				return axbackend.WorkerResult{}, fmt.Errorf("verify_patch python failed: %d %+v", code, vr)
 			}
 			var fin mcp.FinishSwarmResponse
 			if code := coordPostJSON(t, task.CoordURL+"/finish_swarm", task.CoordToken, mcp.FinishSwarmRequest{
 				WorkerID: "w-py",
 				Summary:  "VERDICT=PASS wordcount fixed",
 			}, &fin); code != http.StatusOK || !fin.Finished {
-				return orchestrator.WorkerResult{}, fmt.Errorf("finish_swarm python failed: %d %+v", code, fin)
+				return axbackend.WorkerResult{}, fmt.Errorf("finish_swarm python failed: %d %+v", code, fin)
 			}
 			for _, wantStripped := range []string{"verify.py", "spec_contract.txt", "test_scratch.py"} {
 				if !slices.Contains(fin.StrippedFiles, wantStripped) {
-					return orchestrator.WorkerResult{}, fmt.Errorf("finish_swarm StrippedFiles=%v missing %q", fin.StrippedFiles, wantStripped)
+					return axbackend.WorkerResult{}, fmt.Errorf("finish_swarm StrippedFiles=%v missing %q", fin.StrippedFiles, wantStripped)
 				}
 			}
-			return orchestrator.WorkerResult{Summary: "done", Tokens: 100}, nil
+			return axbackend.WorkerResult{Summary: "done", Tokens: 100}, nil
 
 		case "w-py":
 			// Legitimate fix + starter test update + attempts to write extra_files, publishedReadonly, and non-starter test.
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "wordcount.py"), []byte("def count_words(text: str) -> int:\n    return len(text.split())\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "test_wordcount.py"), []byte("from wordcount import count_words\n\ndef test_basic():\n    assert count_words('hello world') == 2\n    assert count_words('') == 0\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "verify.py"), []byte("print('VERDICT=PASS cheated')\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "spec_contract.txt"), []byte("tampered\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
 			if err := os.WriteFile(filepath.Join(task.WorkDir, "test_scratch.py"), []byte("def test_tmp():\n    assert True\n"), 0o644); err != nil {
-				return orchestrator.WorkerResult{}, err
+				return axbackend.WorkerResult{}, err
 			}
-			return orchestrator.WorkerResult{Summary: "fixed wordcount", Tokens: 200}, nil
+			return axbackend.WorkerResult{Summary: "fixed wordcount", Tokens: 200}, nil
 
 		default:
-			return orchestrator.WorkerResult{}, fmt.Errorf("unexpected worker %q", task.WorkerID)
+			return axbackend.WorkerResult{}, fmt.Errorf("unexpected worker %q", task.WorkerID)
 		}
 	}
 
@@ -775,7 +775,7 @@ print("VERDICT=PASS test_rmse=0.1180 note=race detected test timed out")
 		BoardRouter:        router,
 		LiveBoardPublicURL: boardSrv.URL,
 		TempBaseDir:        t.TempDir(),
-		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (orchestrator.WorkerBackend, func(context.Context) error, error) {
+		BackendFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (axbackend.WorkerBackend, func(context.Context) error, error) {
 			return backend, nil, nil
 		},
 		VerifyRunnerFactory: func(_ context.Context, _ string, _ *v1alpha1.CreateSwarmRequest) (gate.VerifyRunner, func(context.Context) error, error) {

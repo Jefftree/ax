@@ -103,7 +103,7 @@ func NewSandboxVerifyRunner(cfg SandboxVerifyConfig) (*SandboxVerifyRunner, erro
 		cfg.Atespace = v1alpha1.DefaultAtespace
 	}
 	if cfg.Agent == "" {
-		cfg.Agent = "fast"
+		cfg.Agent = "agy"
 	}
 	if cfg.SnapshotFidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
 		cfg.SnapshotFidelity = ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
@@ -287,6 +287,7 @@ func (r *SandboxVerifyRunner) checkoutSession(ctx context.Context) (string, erro
 		Atespace:           r.cfg.Atespace,
 		Agent:              r.cfg.Agent,
 		SessionId:          uuid.NewString(),
+		Commands:           []string{"sleep", "infinity"},
 		Labels:             labels,
 		IdleSuspendSeconds: &idle,
 		SnapshotFidelity:   r.cfg.SnapshotFidelity,

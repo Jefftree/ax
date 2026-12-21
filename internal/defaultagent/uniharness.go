@@ -107,15 +107,6 @@ var supportedAgents = map[string]agentProfile{
 		secretName:  "openai-api-secret",
 		secretKey:   "OPENAI_API_KEY",
 	},
-	"fast": {
-		name:        "fast",
-		envVar:      "GEMINI_API_KEY",
-		gatewayName: "uniharness-gemini",
-		hostname:    "generativelanguage.googleapis.com",
-		header:      "x-goog-api-key",
-		secretName:  model.DefaultSecretName,
-		secretKey:   model.DefaultSecretKey,
-	},
 }
 
 // TaskLifecycle is the subset of ax-server's Task and Gateway RPCs that
@@ -150,9 +141,9 @@ type UniharnessOptions struct {
 	// Image is the digest-pinned container image containing uniharness
 	// (Dockerfile.uniharness).
 	Image string
-	// FastImage is the optional digest-pinned container image used when
-	// CreateSessionRequest.agent == "fast" (defaults to Image when empty).
-	FastImage string
+	// VerifierImage is the optional digest-pinned container image used for
+	// zero-egress verifier sessions (defaults to Image when empty).
+	VerifierImage string
 	// RouterURL is the atenet-router base URL (for example
 	// https://atenet-router.ate-system.svc.cluster.local:443). Ignored when
 	// DialActor is set.
@@ -187,15 +178,6 @@ type UniharnessOptions struct {
 	DefaultBudgetTokens int64
 	// ReapInterval overrides how often expired sessions are reaped (defaults to 30s).
 	ReapInterval time.Duration
-	// WarmPoolSize enables a background standby pool of up to N pre-booted,
-	// RUNNING fast-agent tasks when > 0 and FastImage != "". 0 disables pooling.
-	WarmPoolSize int
-	// WarmPoolGateway sets the Gateway name bound to standby warm pool tasks
-	// (defaults to DefaultWarmPoolGateway, "gemini-gw", when empty).
-	WarmPoolGateway string
-	// WarmPoolAtespace sets the atespace for standby warm pool tasks (defaults
-	// to v1alpha1.DefaultAtespace when empty).
-	WarmPoolAtespace string
 }
 
 type cachedForkTag struct {
@@ -229,7 +211,7 @@ type UniharnessServer struct {
 	locker                  lock.Locker
 	tasks                   TaskLifecycle
 	image                   string
-	fastImage               string
+	verifierImage           string
 	dial                    ActorDialer
 	closeDialer             func()
 	execActor               ActorExecer
@@ -239,7 +221,6 @@ type UniharnessServer struct {
 	allowBypass             bool
 	allowExec               bool
 	defaultSnapshotFidelity ateapipb.SnapshotFidelity
-	pool                    *SessionPool
 
 	mu          sync.Mutex
 	closed      bool
@@ -299,7 +280,7 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 		locker:                  opts.Locker,
 		tasks:                   tasks,
 		image:                   opts.Image,
-		fastImage:               opts.FastImage,
+		verifierImage:           opts.VerifierImage,
 		dial:                    dial,
 		closeDialer:             closeDialer,
 		execActor:               execActor,
@@ -325,44 +306,14 @@ func NewUniharnessServer(s store.Store, tasks TaskLifecycle, opts UniharnessOpti
 	if opts.DefaultBudgetTokens > 0 {
 		srv.SetBudget(v1alpha1.DefaultAtespace, opts.DefaultBudgetTokens)
 	}
-	if opts.WarmPoolSize > 0 && strings.TrimSpace(opts.FastImage) != "" {
-		warmGW := strings.TrimSpace(opts.WarmPoolGateway)
-		if warmGW == "" {
-			warmGW = DefaultWarmPoolGateway
-		}
-		// Pre-warm lazy validator initialization so the first hot-path warm
-		// claim does not pay one-time regex compilation overhead.
-		_ = apivalidation.ValidateCreateSessionRequest(context.Background(), &v1alpha1.CreateSessionRequest{
-			Agent:   "fast",
-			Gateway: &v1alpha1.GatewayRef{Name: warmGW},
-		})
-		srv.pool = newSessionPool(sessionPoolConfig{
-			size:     opts.WarmPoolSize,
-			atespace: atespaceOrDefault(opts.WarmPoolAtespace),
-			image:    opts.FastImage,
-			gateway:  warmGW,
-			fidelity: opts.DefaultSnapshotFidelity,
-			tasks:    tasks,
-		})
-	}
 	srv.wg.Add(1)
 	go srv.reapLoop(reapInterval)
 	return srv
 }
 
-// WarmPoolStats returns point-in-time counters for the standby actor pool
-// (all zeros when WarmPoolSize == 0).
-func (s *UniharnessServer) WarmPoolStats() SessionPoolStats {
-	return s.pool.Stats()
-}
-
 // Close cancels all background session watchers, stops idle-suspend timers,
-// cleans up any unused warm-pool standby actors, waits for in-flight goroutines
-// to exit, and closes pooled router connections.
+// waits for in-flight goroutines to exit, and closes pooled router connections.
 func (s *UniharnessServer) Close() {
-	if s.pool != nil {
-		s.pool.Close()
-	}
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
@@ -391,13 +342,8 @@ func (s *UniharnessServer) Recover(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing tasks for session recovery: %w", err)
 	}
-	var warmTasks []*v1alpha1.Task
 	for _, t := range tasks {
 		name := t.GetMetadata().GetName()
-		if strings.HasPrefix(name, warmPoolTaskPrefix) {
-			warmTasks = append(warmTasks, t)
-			continue
-		}
 		if !strings.HasPrefix(name, sessionTaskPrefix) {
 			continue
 		}
@@ -408,40 +354,6 @@ func (s *UniharnessServer) Recover(ctx context.Context) error {
 		atespace := atespaceOrDefault(t.GetMetadata().GetAtespace())
 		if err := s.recoverSession(ctx, atespace, sessionID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			slog.Warn("recovering session", "session", sessionID, "error", err)
-		}
-	}
-	if len(warmTasks) > 0 {
-		// Reconcile warm-fast-* tasks left over from a prior server process:
-		// recover any claimed session pointing to them and delete unclaimed orphans.
-		bySpace := make(map[string][]*v1alpha1.Task)
-		for _, t := range warmTasks {
-			space := atespaceOrDefault(t.GetMetadata().GetAtespace())
-			bySpace[space] = append(bySpace[space], t)
-		}
-		for space, spaceTasks := range bySpace {
-			claimedByTask := make(map[string]string)
-			if recs, lErr := s.store.ListSessions(ctx, space); lErr == nil {
-				for _, rec := range recs {
-					if st, sErr := s.loadState(ctx, rec); sErr == nil && st.TaskName != "" {
-						claimedByTask[st.TaskName] = rec.Session.GetId()
-					}
-				}
-			}
-			for _, t := range spaceTasks {
-				name := t.GetMetadata().GetName()
-				if s.pool != nil && s.pool.OwnsTask(name) {
-					continue
-				}
-				if sid, ok := claimedByTask[name]; ok {
-					if err := s.recoverSession(ctx, space, sid); err != nil && !errors.Is(err, store.ErrNotFound) {
-						slog.Warn("recovering pooled session", "session", sid, "task", name, "error", err)
-					}
-					continue
-				}
-				if _, err := s.tasks.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Atespace: space, Name: name}); err != nil && status.Code(err) != codes.NotFound {
-					slog.Warn("deleting orphaned warm pool task", "atespace", space, "task", name, "error", err)
-				}
-			}
 		}
 	}
 	return ctx.Err()
@@ -509,9 +421,10 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	if agentName == "" {
 		agentName = defaultAgentName
 	}
+	zeroEgress := isZeroEgressSession(req)
 	taskImage := s.image
-	if agentName == "fast" && s.fastImage != "" {
-		taskImage = s.fastImage
+	if zeroEgress && s.verifierImage != "" {
+		taskImage = s.verifierImage
 	}
 	if taskImage == "" {
 		return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
@@ -527,7 +440,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	}
 	profile, ok := supportedAgents[agentName]
 	if !ok {
-		return nil, status.Errorf(codes.InvalidArgument, "agent: unsupported agent %q (want agy, claude, codex, or fast)", agentName)
+		return nil, status.Errorf(codes.InvalidArgument, "agent: unsupported agent %q (want agy, claude, or codex)", agentName)
 	}
 	id := req.GetSessionId()
 	if id == "" {
@@ -545,28 +458,6 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	fidelity := req.GetSnapshotFidelity()
 	if fidelity == ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
 		fidelity = s.defaultSnapshotFidelity
-	}
-	zeroEgress := isZeroEgressSession(req)
-	reqGatewayName := profile.gatewayName
-	if req.GetGateway() != nil && req.GetGateway().GetName() != "" {
-		reqGatewayName = req.GetGateway().GetName()
-	}
-
-	// Fast path: claim a pre-booted RUNNING standby fast-agent actor from the
-	// warm pool when the request has matching image/gateway and no workspace,
-	// source_tag, custom command, custom env, or custom resources. Never claim
-	// a gateway-bound warm actor for a zero-egress session (e.g. verifiers).
-	var claimed warmActor
-	var claimedFromPool bool
-	if s.pool != nil &&
-		!zeroEgress &&
-		profile.name == "fast" &&
-		req.GetSourceTag() == "" &&
-		req.GetWorkspace().GetName() == "" &&
-		len(req.GetCommands()) == 0 &&
-		len(req.GetEnv()) == 0 &&
-		req.GetResources() == nil {
-		claimed, claimedFromPool = s.pool.Claim(atespace, taskImage, reqGatewayName, fidelity)
 	}
 
 	rec := &store.SessionRecord{Session: &v1alpha1.Session{
@@ -586,39 +477,21 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 		IdleSuspendSeconds: idleSec,
 		TTLSeconds:         req.GetTtlSeconds(),
 	}
-	if claimedFromPool {
-		hs.TaskName = claimed.TaskName
-	}
 	state, err := json.Marshal(hs)
 	if err != nil {
-		if claimedFromPool {
-			s.pool.Return(claimed)
-		}
 		return nil, err
 	}
 	if err := s.store.CreateSession(ctx, rec, nil, state); err != nil {
-		if claimedFromPool {
-			s.pool.Return(claimed)
-		}
 		if errors.Is(err, store.ErrConflict) {
 			return nil, status.Errorf(codes.AlreadyExists, "session %q already exists", id)
 		}
 		return nil, status.Errorf(codes.Internal, "creating session: %v", err)
 	}
 
-	if claimedFromPool {
-		if req.GetTtlSeconds() > 0 {
-			s.setSessionTTL(atespace, id, time.Duration(req.GetTtlSeconds())*time.Second)
-		}
-		return rec.Session, nil
-	}
-
 	taskName := SessionTaskName(id)
 	var cmd []string
 	if len(req.GetCommands()) > 0 {
 		cmd = slices.Clone(req.GetCommands())
-	} else if profile.name == "fast" {
-		cmd = []string{"sleep", "infinity"}
 	} else {
 		cmd = []string{
 			uniharnessBinary,
@@ -670,7 +543,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 			SourceTag: req.GetSourceTag(),
 			Env:       envVars,
 			SessionId: id,
-			Debug:     req.GetDebug() || profile.name == "fast",
+			Debug:     req.GetDebug(),
 		},
 	}
 	if _, err := s.tasks.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: task}); err != nil {
