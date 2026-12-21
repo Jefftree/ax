@@ -166,7 +166,65 @@ func TestRunSingleModeSalvagesCleanPartialDiff(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects broken or API-drifted partial patch on worker error", func(t *testing.T) {
+	t.Run("hands compiling API-drifted partial patch to single-api-repair and succeeds when repaired", func(t *testing.T) {
+		dir := setupRepo(t)
+		driftedPatch := `diff --git a/kv.go b/kv.go
+--- a/kv.go
++++ b/kv.go
+@@ -1,3 +1,3 @@
+ package kv
+ 
+-func Get(k string) (string, bool) { return "", false }
++func Get(k string, extra int) (string, bool) { return k, true }
+`
+		repairPatch := `diff --git a/kv.go b/kv.go
+--- a/kv.go
++++ b/kv.go
+@@ -1,3 +1,3 @@
+ package kv
+ 
+-func Get(k string, extra int) (string, bool) { return k, true }
++func Get(k string) (string, bool) { return k, true }
+`
+		var sawRepair bool
+		backend := fakeSingleBackend{fn: func(_ context.Context, task orchestrator.WorkerTask) (orchestrator.WorkerResult, error) {
+			switch task.WorkerID {
+			case "single-1":
+				return orchestrator.WorkerResult{
+					Patch:  driftedPatch,
+					Tokens: 150,
+					Error:  "max turns reached",
+				}, errors.New("max turns reached")
+			case "single-api-repair":
+				sawRepair = true
+				return orchestrator.WorkerResult{
+					Patch:  repairPatch,
+					Tokens: 50,
+				}, nil
+			default:
+				return orchestrator.WorkerResult{}, nil
+			}
+		}}
+		res, err := runSingleMode(context.Background(), singleModeConfig{
+			AbsDir:   dir,
+			Prompt:   "Implement Get.",
+			Backend:  backend,
+			Agent:    "fast",
+			MaxTurns: 25,
+		})
+		if err != nil {
+			t.Fatalf("expected salvaged compiling API-drifted patch + single-api-repair to succeed, got err=%v res=%+v", err, res)
+		}
+		if !sawRepair || res.Merged != 1 || res.Error != "" {
+			t.Fatalf("expected single-api-repair to run and succeed: sawRepair=%v res=%+v", sawRepair, res)
+		}
+		data, rerr := os.ReadFile(filepath.Join(dir, "kv.go"))
+		if rerr != nil || !strings.Contains(string(data), "func Get(k string) (string, bool) { return k, true }") {
+			t.Fatalf("expected repaired kv.go, got err=%v src=%q", rerr, string(data))
+		}
+	})
+
+	t.Run("rolls back compiling API-drifted partial patch when single-api-repair also fails", func(t *testing.T) {
 		dir := setupRepo(t)
 		driftedPatch := `diff --git a/kv.go b/kv.go
 --- a/kv.go
@@ -192,7 +250,10 @@ func TestRunSingleModeSalvagesCleanPartialDiff(t *testing.T) {
 			MaxTurns: 25,
 		})
 		if err == nil {
-			t.Fatalf("expected API-drifted partial patch to fail salvage, got res=%+v", res)
+			t.Fatalf("expected unrepairable API-drifted partial patch to fail salvage, got res=%+v", res)
+		}
+		if res.Merged != 0 {
+			t.Fatalf("expected merged=0 after rollback, got %+v", res)
 		}
 		data, rerr := os.ReadFile(filepath.Join(dir, "kv.go"))
 		if rerr != nil || !strings.Contains(string(data), `return "", false`) {

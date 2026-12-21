@@ -215,7 +215,7 @@ func TestH33AuditorDiffCapMediumThinkingAndNearPassGate(t *testing.T) {
 		}
 	}
 
-	// Verify near-pass (>=85%) triggers w-review at MEDIUM thinking, whereas 5/7 (71%) skips it.
+	// Verify near-pass (>=85%) triggers w-review at LOW thinking, whereas 5/7 (71%) skips it.
 	runNearPass := func(t *testing.T, passingCount int) (sawReview bool, reviewTL string) {
 		t.Helper()
 		repo := initGoRepo(t, map[string]string{
@@ -250,7 +250,7 @@ func TestChaos_7(t *testing.T) { if V() < 7 { t.Fatal("7") } }
 			Workers:              2,
 			Rounds:               2,
 			ModelWorker:          "gemini-3-flash-preview",
-			ThinkingLevel:        "LOW",
+			ThinkingLevel:        "MEDIUM",
 			ThinkingLevelWorker:  "LOW",
 			WallBudget:           300 * time.Second,
 			WithLiveOracleStream: &liveOff,
@@ -284,8 +284,8 @@ func TestChaos_7(t *testing.T) { if V() < 7 { t.Fatal("7") } }
 		return sawReview, reviewTL
 	}
 
-	if saw, tl := runNearPass(t, 6); !saw || tl != "MEDIUM" {
-		t.Fatalf("6/7 (85.7%%) near-pass: sawReview=%v reviewTL=%q, want true / MEDIUM", saw, tl)
+	if saw, tl := runNearPass(t, 6); !saw || tl != "LOW" {
+		t.Fatalf("6/7 (85.7%%) near-pass: sawReview=%v reviewTL=%q, want true / LOW", saw, tl)
 	}
 	if saw, _ := runNearPass(t, 5); saw {
 		t.Fatalf("5/7 (71.4%%) below 85%% threshold should NOT trigger w-review")

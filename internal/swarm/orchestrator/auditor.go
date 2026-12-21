@@ -516,35 +516,19 @@ func hasRaceOutput(out string) bool {
 	return strings.Contains(out, "WARNING: DATA RACE") || strings.Contains(out, "DATA RACE")
 }
 
-func isFlashAuditorModel(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	return m == "" || strings.Contains(m, "flash")
-}
-
 func (o *Orchestrator) auditorThinkingLevel(auditModel string) string {
-	// Explicit heavyweight non-Flash ModelAuditor (e.g. gemini-4-carbon,
-	// gemini-pro-latest): keep LOW thinking so frontier auditors complete well
-	// within auditorTimeout.
-	if strings.TrimSpace(o.cfg.ModelAuditor) != "" && !isFlashAuditorModel(auditModel) {
-		if tl := o.workerThinkingLevel(); tl != "" {
-			return tl
-		}
+	// Keep w-review at LOW thinking (matching pre-H33 workerThinkingLevel/LOW)
+	// so adversarial spec audits complete in ~2-5s without hitting auditorTimeout
+	// on large diffs or heavyweight models.
+	if tl := o.workerThinkingLevel(); tl != "" {
+		return tl
+	}
+	if strings.TrimSpace(o.cfg.ModelAuditor) != "" {
 		if fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
 			return "LOW"
 		}
-		return ""
 	}
-	// Default / Flash auditor: use MEDIUM (or HIGH if explicitly requested)
-	// so w-review traces cross-function bugs instead of burning slots on style
-	// nits at LOW (~8-15s, ~$0.01 on Flash).
-	tl := strings.ToUpper(strings.TrimSpace(o.cfg.ThinkingLevel))
-	if tl == "HIGH" || tl == "MEDIUM" {
-		return tl
-	}
-	if auditModel == "" || fastagent.SupportsThinkingLevel(auditModel) || o.cfg.ThinkingBudget == nil {
-		return "MEDIUM"
-	}
-	return o.workerThinkingLevel()
+	return ""
 }
 
 func countGoTestFuncs(filename, src string) int {

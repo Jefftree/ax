@@ -709,12 +709,6 @@ func TestAdd(t *testing.T) {
 		t.Fatalf("expected 2 lightweight builders [b1,b2], got %v (all=%v)", builders, workers)
 	}
 	for id, tl := range thinkingByWork {
-		if id == "w-review" {
-			if tl != "MEDIUM" {
-				t.Fatalf("w-review thinking level = %q, want MEDIUM", tl)
-			}
-			continue
-		}
 		if tl != "LOW" {
 			t.Fatalf("worker %s thinking level = %q, want LOW", id, tl)
 		}

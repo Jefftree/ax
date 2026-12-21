@@ -592,9 +592,15 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 		estimatedCostUSD float64
 		feedback         string
 		merged           int
+		salvagedBackup   string
 		errMsg           string
 		werr             error
 	)
+	defer func() {
+		if salvagedBackup != "" {
+			_ = os.RemoveAll(salvagedBackup)
+		}
+	}()
 	costModel := orchestrator.CostModelHint(cfg.Model, cfg.Agent)
 	addTokens := func(wres orchestrator.WorkerResult) {
 		totalTokens += wres.Tokens
@@ -636,10 +642,13 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 			if errMsg == "" {
 				errMsg = werr.Error()
 			}
-			if strings.TrimSpace(wres.Patch) != "" && trySalvageSinglePatch(ctx, cfg.AbsDir, origAPI, cfg.Prompt, wres.Patch) {
-				merged = 1
-				errMsg = ""
-				werr = nil
+			if strings.TrimSpace(wres.Patch) != "" {
+				if backupDir, ok := trySalvageSinglePatch(ctx, cfg.AbsDir, origAPI, cfg.Prompt, wres.Patch, true); ok {
+					salvagedBackup = backupDir
+					merged = 1
+					errMsg = ""
+					werr = nil
+				}
 			}
 			break
 		}
@@ -690,7 +699,13 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 			})
 			addTokens(rres)
 			if rerr != nil {
-				if strings.TrimSpace(rres.Patch) != "" && trySalvageSinglePatch(ctx, cfg.AbsDir, origAPI, cfg.Prompt, rres.Patch) {
+				salvagedRepair := false
+				if strings.TrimSpace(rres.Patch) != "" {
+					if _, ok := trySalvageSinglePatch(ctx, cfg.AbsDir, origAPI, cfg.Prompt, rres.Patch, false); ok {
+						salvagedRepair = true
+					}
+				}
+				if salvagedRepair {
 					errMsg = ""
 					werr = nil
 				} else {
@@ -714,6 +729,10 @@ func runSingleMode(ctx context.Context, cfg singleModeConfig) (runJSON, error) {
 					errMsg = gate.FormatAPIViolations(remaining)
 					werr = fmt.Errorf("exported API drift remains after repair: %s", errMsg)
 				}
+			}
+			if werr != nil && salvagedBackup != "" {
+				_ = restoreSingleDir(salvagedBackup, cfg.AbsDir)
+				merged = 0
 			}
 		}
 	}
@@ -766,37 +785,74 @@ func applyPatch(ctx context.Context, dir, patch string) error {
 
 // trySalvageSinglePatch validates and tests a non-empty salvaged partial patch
 // in an isolated copy of dir: if it applies cleanly, compiles under
-// `go build ./...`, and introduces zero exported API violations, it applies the
-// patch to dir and returns true.
-func trySalvageSinglePatch(ctx context.Context, dir string, origAPI gate.OrigAPISnapshot, prompt, patch string) bool {
+// `go build ./...`, and either introduces zero exported API violations or
+// allowAPIDrift is true (so the caller can hand it to single-api-repair), it
+// applies the patch to dir and returns true. When allowAPIDrift is true and
+// drift exists, it returns a temporary backup directory so the caller can
+// cleanly restore dir if repair fails.
+func trySalvageSinglePatch(ctx context.Context, dir string, origAPI gate.OrigAPISnapshot, prompt, patch string, allowAPIDrift bool) (string, bool) {
 	if strings.TrimSpace(patch) == "" {
-		return false
+		return "", false
 	}
 	if err := gate.ValidatePatchForRepo(patch, dir); err != nil {
-		return false
+		return "", false
 	}
 	salvageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 
 	tmpDir, err := os.MkdirTemp("", "ax-single-salvage-*")
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	if err := copySingleDir(dir, tmpDir); err != nil {
-		return false
+		return "", false
 	}
 	if err := applyPatch(salvageCtx, tmpDir, patch); err != nil {
-		return false
+		return "", false
 	}
 	if !checkSingleGoBuild(salvageCtx, tmpDir) {
-		return false
+		return "", false
 	}
-	if violations := gate.CheckExportedAPIWithPrompt(origAPI, tmpDir, prompt); len(violations) > 0 {
-		return false
+	hasDrift := len(gate.CheckExportedAPIWithPrompt(origAPI, tmpDir, prompt)) > 0
+	if hasDrift && !allowAPIDrift {
+		return "", false
 	}
-	return applyPatch(salvageCtx, dir, patch) == nil
+	var backupDir string
+	if hasDrift {
+		var berr error
+		backupDir, berr = os.MkdirTemp("", "ax-single-backup-*")
+		if berr != nil {
+			return "", false
+		}
+		if err := copySingleDir(dir, backupDir); err != nil {
+			_ = os.RemoveAll(backupDir)
+			return "", false
+		}
+	}
+	if err := applyPatch(salvageCtx, dir, patch); err != nil {
+		if backupDir != "" {
+			_ = os.RemoveAll(backupDir)
+		}
+		return "", false
+	}
+	return backupDir, true
+}
+
+func restoreSingleDir(backupDir, dst string) error {
+	entries, err := os.ReadDir(dst)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".git" || name == ".ax" || name == ".uniharness" || name == "verify" {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(dst, name))
+	}
+	return copySingleDir(backupDir, dst)
 }
 
 func checkSingleGoBuild(ctx context.Context, dir string) bool {

@@ -1816,7 +1816,7 @@ func TestCollabAdversarialSpecAuditor(t *testing.T) {
 		if ranAuditInteg {
 			t.Fatal("integrator-audit should not run when w-review returns PASS")
 		}
-		if rev.Role != "auditor" || !rev.AllowTextOnly || rev.MaxTurns != DefaultAuditorMaxTurns || rev.Model != "gemini-2.5-pro" || rev.ThinkingLevel != "MEDIUM" {
+		if rev.Role != "auditor" || !rev.AllowTextOnly || rev.MaxTurns != DefaultAuditorMaxTurns || rev.Model != "gemini-2.5-pro" || rev.ThinkingLevel != "LOW" {
 			t.Fatalf("unexpected w-review task config: %+v", rev)
 		}
 		if !strings.Contains(rev.Prompt, "return a + b") || !strings.Contains(rev.Prompt, "TestOps") {
