@@ -882,6 +882,9 @@ func (c *swarmCoordinator) CancelWorker(ctx context.Context, req mcp.CancelWorke
 func (c *swarmCoordinator) FinishSwarm(ctx context.Context, req mcp.FinishSwarmRequest) (mcp.FinishSwarmResponse, error) {
 	rawPatch := req.Patch
 	workerID := strings.TrimSpace(req.WorkerID)
+	if workerID == "" && strings.TrimSpace(rawPatch) == "" {
+		return mcp.FinishSwarmResponse{}, fmt.Errorf("%w: worker_id or non-empty patch is required", mcp.ErrCoordInvalidArgument)
+	}
 	var priorStripped []string
 	if strings.TrimSpace(rawPatch) == "" && workerID != "" {
 		c.mu.Lock()
