@@ -850,6 +850,9 @@ func atespaceOrDefault(atespace string) string {
 const (
 	defaultPageSize = 50
 	maxPageSize     = 1000
+	// maxListPageBytes caps the encoded wire size of a List page so responses
+	// stay within gRPC's 4 MiB default receive limit with ~1 MiB headroom.
+	maxListPageBytes = 3 << 20
 )
 
 type pageToken struct {
@@ -876,12 +879,26 @@ func pageStart(atespace string, pageSize int32, token string) (offset, size int6
 	return t.Offset, size, nil
 }
 
-// pageOf returns the first size of items, which start at offset, and the token
-// of the page after them if there is one.
-func pageOf[T any](items []T, atespace string, offset, size int64) ([]T, string) {
-	if int64(len(items)) <= size {
+// pageOf returns up to size of items, which start at offset, stopping early if
+// adding another item would exceed maxListPageBytes (always returning at least
+// one item when items is non-empty so pagination makes progress), along with
+// the token of the page after them if there is one.
+func pageOf[T proto.Message](items []T, atespace string, offset, size int64) ([]T, string) {
+	limit := min(int64(len(items)), size)
+	var n int64
+	var total int
+	for n < limit {
+		// Upper bound for the repeated embedded message's tag and varint length prefix.
+		itemSize := proto.Size(items[n]) + 11
+		if n > 0 && total+itemSize > maxListPageBytes {
+			break
+		}
+		total += itemSize
+		n++
+	}
+	if n >= int64(len(items)) {
 		return items, ""
 	}
-	data, _ := json.Marshal(pageToken{Atespace: atespace, Offset: offset + size})
-	return items[:size], base64.RawURLEncoding.EncodeToString(data)
+	data, _ := json.Marshal(pageToken{Atespace: atespace, Offset: offset + n})
+	return items[:n], base64.RawURLEncoding.EncodeToString(data)
 }

@@ -40,6 +40,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1854,4 +1856,144 @@ func TestDeleteWorkspaceAndGateway_UseIndexWithoutFullScan(t *testing.T) {
 	if !slices.Equal(spy.indexLimits, []int64{1, 1}) {
 		t.Fatalf("indexed lookup limits = %v, want [1 1]", spy.indexLimits)
 	}
+}
+
+func TestServer_ListTasks_ByteCappedPagination(t *testing.T) {
+	startClient := func(t *testing.T, st store.Store) v1alpha1.AXClient {
+		t.Helper()
+		srv := server.NewServer(st, newTestTaskManager(substratetest.NewServer(t)))
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		go func() { _ = srv.GRPCServer().Serve(ln) }()
+		t.Cleanup(func() {
+			srv.GRPCServer().Stop()
+			_ = ln.Close()
+		})
+		conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return v1alpha1.NewAXClient(conn)
+	}
+
+	t.Run("splits large tasks below gRPC default recv limit", func(t *testing.T) {
+		ctx := t.Context()
+		client := startClient(t, memory.NewStore())
+
+		// Six ~800 KiB tasks total ~4.8 MiB, exceeding gRPC's 4 MiB default
+		// client receive limit if returned in a single ListTasks page.
+		cfg, err := structpb.NewStruct(map[string]any{"blob": strings.Repeat("x", 800<<10)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		for i := range 6 {
+			name := fmt.Sprintf("task-%d", i)
+			want = append(want, name)
+			if _, err := client.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+				Task: &v1alpha1.Task{
+					Metadata: &v1alpha1.ObjectMeta{Name: name, Atespace: "default"},
+					Spec: &v1alpha1.TaskSpec{
+						Profile: &v1alpha1.Profile{Image: "alpine"},
+						Config:  cfg,
+					},
+				},
+			}); err != nil {
+				t.Fatalf("CreateTask(%s): %v", name, err)
+			}
+		}
+
+		var got []string
+		var pages int
+		for token := ""; ; {
+			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{
+				Atespace:  "default",
+				PageToken: token,
+			})
+			if err != nil {
+				t.Fatalf("ListTasks page %d: %v", pages, err)
+			}
+			if sz := proto.Size(resp); sz >= 4<<20 {
+				t.Errorf("page %d wire size = %d bytes, want < %d", pages, sz, 4<<20)
+			}
+			if len(resp.GetTasks()) == 0 {
+				t.Fatalf("page %d returned 0 tasks with token %q", pages, token)
+			}
+			got = append(got, resourceNames(resp.GetTasks())...)
+			pages++
+			token = resp.GetNextPageToken()
+			if token == "" {
+				break
+			}
+			if pages > len(want) {
+				t.Fatalf("pagination exceeded %d pages without terminating", len(want))
+			}
+		}
+		if pages < 2 {
+			t.Errorf("got %d page(s), want >= 2 pages", pages)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("listed tasks = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("single item exceeding page budget still makes progress", func(t *testing.T) {
+		ctx := t.Context()
+		st := memory.NewStore()
+		client := startClient(t, st)
+
+		// 3.4 MiB exceeds maxListPageBytes (3 MiB) but stays below gRPC's 4 MiB
+		// default receive limit so we can exercise pagination end-to-end.
+		oversized := strings.Repeat("x", 3400<<10)
+		items := []struct {
+			name string
+			text string
+		}{
+			{"a-oversized", oversized},
+			{"b-small", "small"},
+			{"c-oversized", oversized},
+		}
+		for _, item := range items {
+			if err := st.SaveTask(ctx, &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: item.name, Atespace: "default"},
+				Spec: &v1alpha1.TaskSpec{
+					Profile: &v1alpha1.Profile{Image: "alpine"},
+					Goal:    &v1alpha1.Goal{Text: item.text},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var gotPages [][]string
+		for token := ""; ; {
+			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{
+				Atespace:  "default",
+				PageToken: token,
+			})
+			if err != nil {
+				t.Fatalf("ListTasks page %d: %v", len(gotPages), err)
+			}
+			gotPages = append(gotPages, resourceNames(resp.GetTasks()))
+			token = resp.GetNextPageToken()
+			if token == "" {
+				break
+			}
+			if len(gotPages) > len(items) {
+				t.Fatalf("pagination stalled after %d pages: %v", len(gotPages), gotPages)
+			}
+		}
+		wantPages := [][]string{{"a-oversized"}, {"b-small"}, {"c-oversized"}}
+		if len(gotPages) != len(wantPages) {
+			t.Fatalf("pages = %v, want %v", gotPages, wantPages)
+		}
+		for i := range wantPages {
+			if !slices.Equal(gotPages[i], wantPages[i]) {
+				t.Errorf("page %d = %v, want %v", i, gotPages[i], wantPages[i])
+			}
+		}
+	})
 }

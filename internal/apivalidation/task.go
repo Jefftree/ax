@@ -57,9 +57,10 @@ func ValidateCustom_CreateTaskRequest_Task(_ context.Context, _ operation.Operat
 	if spec := value.GetSpec(); !ProfileNamesImage(spec.GetProfile()) && spec.GetWorkspace() == nil {
 		errs = append(errs, field.Required(fldPath.Child("spec", "profile"), "must set image or ate_template.name unless spec.workspace names a Workspace with a profile"))
 	}
-	// The task, encoded as the control plane encodes it for AX_TASK_YAML, must
-	// fit within MaxTaskYAMLSize. Larger tasks would be rejected by Substrate
-	// when their template is created.
+	// The whole task, encoded as YAML, must fit within MaxTaskYAMLSize so it
+	// stays well inside the runner's 4 MiB HTTP push limit (along with
+	// server-assigned fields and any bound Workspace) and gRPC's 4 MiB default
+	// message limit.
 	if data, err := yaml.Marshal(value); err != nil {
 		errs = append(errs, field.Invalid(fldPath, field.OmitValueType{}, fmt.Sprintf("encoding task: %v", err)))
 	} else if len(data) > MaxTaskYAMLSize {
@@ -68,36 +69,20 @@ func ValidateCustom_CreateTaskRequest_Task(_ context.Context, _ operation.Operat
 	return errs
 }
 
-// MaxEnvValueSize is the longest environment variable value Substrate accepts
-// (EnvVar.value in ateapi.proto caps it at 32,768 characters). It is applied
-// to the byte length, which is never less than the character count.
-const MaxEnvValueSize = 32 << 10
+// MaxTaskYAMLSize is the largest a task may be once encoded as YAML (1 MiB,
+// matching AgentService's input limit). The runner receives the task over HTTP
+// with a 4 MiB body limit that also carries server-assigned fields and any
+// bound Workspace, and gRPC defaults to a 4 MiB message limit. 1 MiB leaves
+// ample headroom for both.
+const MaxTaskYAMLSize = 1 << 20
 
-// MaxTaskYAMLSize is the largest a task's launch configuration may be once
-// encoded as YAML, the form in which it reaches the runner through the
-// AX_TASK_YAML environment variable. It keeps 1 KiB of MaxEnvValueSize in
-// reserve for the fields the control plane fills in after validation, such as
-// metadata.atespace, metadata.uid, metadata.createTime, and spec.sessionId.
-const MaxTaskYAMLSize = MaxEnvValueSize - 1<<10
-
-// MaxTaskConfigSize is the largest spec.config a task may have, measured as
-// its JSON encoding. The config travels inside AX_TASK_YAML, so it must fit
-// within MaxTaskYAMLSize together with the rest of the spec; this limit leaves
-// room for that and gives a more specific error than the limit on the whole
-// task. The config's YAML encoding can be somewhat larger than its JSON
-// encoding, so a config near this limit can still be rejected by that limit.
-const MaxTaskConfigSize = 16 << 10
-
-// ValidateCustom_TaskSpec_Config checks that spec.config fits within
-// MaxTaskConfigSize. The config is otherwise opaque: its schema belongs to the
-// runner, and AX does not interpret it.
+// ValidateCustom_TaskSpec_Config checks that spec.config is JSON-encodable.
+// The config is otherwise opaque: its schema belongs to the runner, and AX
+// does not interpret it. Its size is bounded as part of the whole task by
+// MaxTaskYAMLSize.
 func ValidateCustom_TaskSpec_Config(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *structpb.Struct) field.ErrorList {
-	data, err := protojson.Marshal(value)
-	if err != nil {
+	if _, err := protojson.Marshal(value); err != nil {
 		return field.ErrorList{field.Invalid(fldPath, field.OmitValueType{}, err.Error())}
-	}
-	if len(data) > MaxTaskConfigSize {
-		return field.ErrorList{field.TooLong(fldPath, nil, MaxTaskConfigSize)}
 	}
 	return nil
 }

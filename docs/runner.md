@@ -42,7 +42,7 @@ If the client connection drops or times out while setup is still running, the ru
 
 The default runner also accepts the task as `AX_TASK_YAML` and `AX_WORKSPACE_YAML` environment variables, or with `--task-file` and `--workspace-file`, which is handy when you run it outside AX. It waits for a push only when it is given no task.
 
-**Runner-specific settings** belong in `spec.config`, a free-form object that AX passes through unchanged inside the pushed task (and the task metadata endpoint). The runner owns its schema; the control plane only checks that it is an object of at most 16 KiB and that the whole encoded task fits in 31 KiB. Decode the task leniently (the Go package offers `v1alpha1.UnmarshalYAMLLenient`) so the runner keeps working when a newer control plane adds fields. See [Runner configuration](manifests.md#runner-configuration).
+**Runner-specific settings** belong in `spec.config`, a free-form object that AX passes through unchanged inside the pushed task (and the task metadata endpoint). The runner owns its schema; the control plane only checks that it is a JSON-encodable object and that the whole encoded task fits within 1 MiB. Decode the task leniently (the Go package offers `v1alpha1.UnmarshalYAMLLenient`) so the runner keeps working when a newer control plane adds fields. See [Runner configuration](manifests.md#runner-configuration).
 
 The `/workspace` volume is what survives suspend and resume. Agent Substrate snapshots it when a task is suspended and restores it into a fresh container when the task is resumed, so the runner will see the same files but a new process tree.
 

@@ -218,14 +218,15 @@ type TaskSpec struct {
 	// access) that back `ax ssh`. Off by default.
 	Debug bool `protobuf:"varint,5,opt,name=debug,proto3" json:"debug,omitempty"`
 	// config is free-form, runner-defined configuration. AX stores it and
-	// hands it to the runner as-is, as part of the Task in AX_TASK_YAML and
-	// the task metadata endpoint. The control plane only checks that it is an
-	// object within 16 KiB; it does not validate or interpret it.
+	// hands it to the runner as-is, as part of the Task pushed to the runner
+	// and served by the task metadata endpoint. The control plane only checks
+	// that it is a JSON-encodable object and that the whole encoded Task stays
+	// within 1 MiB; it does not validate or interpret it.
 	// It is stored in plain text and shown by `ax get task`, so it must not
 	// hold secrets.
 	//
 	// +k8s:optional
-	// +k8s:customValidation # at most 16 KiB as JSON
+	// +k8s:customValidation # JSON-encodable
 	Config *structpb.Struct `protobuf:"bytes,6,opt,name=config,proto3" json:"config,omitempty"`
 	// Optional natural-language task goal.
 	Goal *Goal `protobuf:"bytes,7,opt,name=goal,proto3" json:"goal,omitempty"`

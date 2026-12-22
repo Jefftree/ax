@@ -94,31 +94,33 @@ func TestValidateCreateTaskRequest(t *testing.T) {
 		},
 		{name: "goal and session_id", req: task(&v1alpha1.TaskSpec{Profile: img, Goal: &v1alpha1.Goal{Text: "Fix failing unit tests"}, SessionId: "session-42"})},
 		{name: "config", req: task(&v1alpha1.TaskSpec{Profile: img, Config: mustStruct(t, map[string]any{"suite": "swe", "shard": map[string]any{"index": 7}})})},
+		{name: "large config near the limit", req: task(&v1alpha1.TaskSpec{Profile: img, Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", apivalidation.MaxTaskYAMLSize-4096)})})},
+		{name: "large goal", req: task(&v1alpha1.TaskSpec{Profile: img, Goal: &v1alpha1.Goal{Text: strings.Repeat("g", 64<<10)}})},
 		{
 			name: "oversized config",
-			req:  task(&v1alpha1.TaskSpec{Profile: img, Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", apivalidation.MaxTaskConfigSize)})}),
-			want: field.ErrorList{field.TooLong(spec.Child("config"), nil, apivalidation.MaxTaskConfigSize)},
+			req:  task(&v1alpha1.TaskSpec{Profile: img, Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", apivalidation.MaxTaskYAMLSize)})}),
+			want: field.ErrorList{field.TooLong(field.NewPath("task"), nil, apivalidation.MaxTaskYAMLSize)},
 		},
 		{
 			name: "config that cannot be encoded",
 			req:  task(&v1alpha1.TaskSpec{Profile: img, Config: &structpb.Struct{Fields: map[string]*structpb.Value{"x": structpb.NewNumberValue(math.NaN())}}}),
 			want: field.ErrorList{field.Invalid(field.NewPath("task"), nil, ""), field.Invalid(spec.Child("config"), nil, "")},
 		},
-		{name: "config near the limit", req: task(&v1alpha1.TaskSpec{Profile: img, Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", apivalidation.MaxTaskConfigSize-100)})})},
 		{
-			// Each value fits on its own, but together they do not fit in one
-			// Substrate environment variable.
+			// Each field fits on its own, but together the encoded task exceeds
+			// MaxTaskYAMLSize.
 			name: "oversized task",
 			req: task(&v1alpha1.TaskSpec{
 				Profile: img,
-				Config:  mustStruct(t, map[string]any{"blob": strings.Repeat("x", apivalidation.MaxTaskConfigSize-100)}),
-				Env:     []*v1alpha1.EnvVar{{Name: "BIG", Value: strings.Repeat("y", 16<<10)}},
+				Config:  mustStruct(t, map[string]any{"blob": strings.Repeat("x", apivalidation.MaxTaskYAMLSize/2)}),
+				Goal:    &v1alpha1.Goal{Text: strings.Repeat("g", apivalidation.MaxTaskYAMLSize/2)},
+				Env:     []*v1alpha1.EnvVar{{Name: "BIG", Value: strings.Repeat("y", 4096)}},
 			}),
 			want: field.ErrorList{field.TooLong(field.NewPath("task"), nil, apivalidation.MaxTaskYAMLSize)},
 		},
 		{
 			name: "oversized commands",
-			req:  task(&v1alpha1.TaskSpec{Profile: img, Commands: []string{"sh", "-c", strings.Repeat("z", apivalidation.MaxEnvValueSize)}}),
+			req:  task(&v1alpha1.TaskSpec{Profile: img, Commands: []string{"sh", "-c", strings.Repeat("z", apivalidation.MaxTaskYAMLSize)}}),
 			want: field.ErrorList{field.TooLong(field.NewPath("task"), nil, apivalidation.MaxTaskYAMLSize)},
 		},
 	}
