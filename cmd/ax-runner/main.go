@@ -36,6 +36,10 @@ import (
 )
 
 func main() {
+	if err := runner.SupervisePID1(); err != nil {
+		fatal(err)
+	}
+
 	var (
 		cfg      runner.Config
 		taskFile string
