@@ -628,6 +628,18 @@ func (c *Client) GetActor(ctx context.Context, atespace, actorName string) (*ate
 	})
 }
 
+// GetActorOnce fetches an Actor by name without retrying transient errors.
+// Bulk read paths such as ListTasks use it so a Substrate outage cannot fan
+// out into per-task retry storms across a page.
+func (c *Client) GetActorOnce(ctx context.Context, atespace, actorName string) (*ateapipb.Actor, error) {
+	return c.control.GetActor(ctx, &ateapipb.GetActorRequest{
+		Actor: &ateapipb.ObjectRef{
+			Atespace: atespace,
+			Name:     actorName,
+		},
+	})
+}
+
 // ListActors returns every Actor in the given atespace, or in all atespaces
 // when atespace is empty.
 func (c *Client) ListActors(ctx context.Context, atespace string) ([]*ateapipb.Actor, error) {

@@ -1855,3 +1855,197 @@ func TestDeleteWorkspaceAndGateway_UseIndexWithoutFullScan(t *testing.T) {
 		t.Fatalf("indexed lookup limits = %v, want [1 1]", spy.indexLimits)
 	}
 }
+
+// ListTasks must bound Substrate actor lookups strictly to the tasks returned
+// on the requested page (never listing all actors in the atespace and never
+// hydrating the extra lookahead task fetched to compute next_page_token).
+func TestServer_ListTasksHydratesOnlyPage(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(st, newTestTaskManager(sub))
+
+	const (
+		totalTasks = 200
+		pageSize   = 10
+	)
+	for i := range totalTasks {
+		name := fmt.Sprintf("task-%03d", i)
+		if err := st.SaveTask(ctx, &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}); err != nil {
+			t.Fatalf("SaveTask(%s): %v", name, err)
+		}
+		// Leave task-003 without a Substrate actor to verify missing-actor status.
+		if i == 3 {
+			continue
+		}
+		state := ateapipb.ActorState_ACTOR_STATE_SUSPENDED
+		if i%2 == 0 {
+			state = ateapipb.ActorState_ACTOR_STATE_RUNNING
+		}
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: name, Uid: fmt.Sprintf("uid-%03d", i)},
+			Status:   &ateapipb.ActorStatus{State: state},
+		})
+	}
+	// Extra unowned actors in the same atespace should never be read.
+	for i := range 25 {
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: fmt.Sprintf("extra-%02d", i)},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		})
+	}
+
+	page1, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", PageSize: pageSize})
+	if err != nil {
+		t.Fatalf("ListTasks page 1: %v", err)
+	}
+	if len(page1.GetTasks()) != pageSize || page1.GetNextPageToken() == "" {
+		t.Fatalf("page 1 = (%d tasks, next=%q), want %d tasks and non-empty token", len(page1.GetTasks()), page1.GetNextPageToken(), pageSize)
+	}
+	if got := sub.ListActorsCalls(); got != 0 {
+		t.Fatalf("ListActorsCalls = %d, want 0", got)
+	}
+	if got := sub.GetActorCalls(); got != pageSize {
+		t.Fatalf("GetActorCalls after page 1 = %d, want %d", got, pageSize)
+	}
+
+	for _, task := range page1.GetTasks() {
+		name := task.GetMetadata().GetName()
+		if name == "task-003" {
+			if c := readyCondition(task); c.GetReason() != v1alpha1.ReasonActorNotFound {
+				t.Errorf("missing actor task-003 Ready = %v, want ReasonActorNotFound", c)
+			}
+			continue
+		}
+		if task.GetStatus().GetActor() != name || !strings.HasPrefix(task.GetStatus().GetActorUid(), "uid-") {
+			t.Errorf("task %s status = %+v, want hydrated actor name and UID", name, task.GetStatus())
+		}
+	}
+
+	// Second page hydrates only the next 10 tasks.
+	page2, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{
+		Atespace:  "default",
+		PageSize:  pageSize,
+		PageToken: page1.GetNextPageToken(),
+	})
+	if err != nil {
+		t.Fatalf("ListTasks page 2: %v", err)
+	}
+	if len(page2.GetTasks()) != pageSize {
+		t.Fatalf("page 2 len = %d, want %d", len(page2.GetTasks()), pageSize)
+	}
+	if got := sub.ListActorsCalls(); got != 0 {
+		t.Fatalf("ListActorsCalls after page 2 = %d, want 0", got)
+	}
+	if got := sub.GetActorCalls(); got != 2*pageSize {
+		t.Fatalf("GetActorCalls after page 2 = %d, want %d", got, 2*pageSize)
+	}
+
+	// A per-task GetActor failure leaves only that task unhydrated and does not
+	// fail or blank sibling tasks on the same page.
+	sub.SetOnGetActor(func(ref *ateapipb.ObjectRef) error {
+		if ref.GetName() == page1.GetTasks()[0].GetMetadata().GetName() {
+			return status.Error(codes.PermissionDenied, "denied")
+		}
+		return nil
+	})
+	defer sub.SetOnGetActor(nil)
+
+	isolated, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", PageSize: pageSize})
+	if err != nil {
+		t.Fatalf("ListTasks with single actor error: %v", err)
+	}
+	if got := isolated.GetTasks()[0].GetStatus().GetState(); got != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
+		t.Errorf("failed actor state = %v, want UNSPECIFIED", got)
+	}
+	if got := isolated.GetTasks()[1].GetStatus().GetActor(); got != isolated.GetTasks()[1].GetMetadata().GetName() {
+		t.Errorf("sibling task actor = %q, want %q", got, isolated.GetTasks()[1].GetMetadata().GetName())
+	}
+
+	// Listing across all atespaces also bounds lookups to the requested page.
+	sub.SetOnGetActor(nil)
+	for i := range 50 {
+		name := fmt.Sprintf("other-%03d", i)
+		if err := st.SaveTask(ctx, &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "team-b", Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}); err != nil {
+			t.Fatalf("SaveTask(%s): %v", name, err)
+		}
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "team-b", Name: name, Uid: fmt.Sprintf("b-uid-%03d", i)},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		})
+	}
+	beforeAll := sub.GetActorCalls()
+	allResp, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{PageSize: pageSize})
+	if err != nil {
+		t.Fatalf("ListTasks(all atespaces): %v", err)
+	}
+	if len(allResp.GetTasks()) != pageSize || allResp.GetNextPageToken() == "" {
+		t.Fatalf("all-atespace page = (%d tasks, next=%q), want %d tasks and token", len(allResp.GetTasks()), allResp.GetNextPageToken(), pageSize)
+	}
+	if got := sub.ListActorsCalls(); got != 0 {
+		t.Fatalf("ListActorsCalls after all-atespace page = %d, want 0", got)
+	}
+	if got := sub.GetActorCalls() - beforeAll; got != pageSize {
+		t.Fatalf("GetActorCalls for all-atespace page = %d, want %d", got, pageSize)
+	}
+}
+
+// During a Substrate Unavailable outage, ListTasks must short-circuit
+// remaining page lookups instead of fanning out into per-task retry storms.
+func TestServer_ListTasksShortCircuitsOnSubstrateUnavailable(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(st, newTestTaskManager(sub))
+
+	const pageSize = 50
+	for i := range pageSize {
+		meta := &v1alpha1.ObjectMeta{Atespace: "default", Name: fmt.Sprintf("task-%03d", i)}
+		if i == 0 {
+			meta.DeleteTime = timestamppb.Now()
+		}
+		if err := st.SaveTask(ctx, &v1alpha1.Task{
+			Metadata: meta,
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}); err != nil {
+			t.Fatalf("SaveTask: %v", err)
+		}
+	}
+
+	sub.SetOnGetActor(func(*ateapipb.ObjectRef) error {
+		return status.Error(codes.Unavailable, "substrate control plane unavailable")
+	})
+	defer sub.SetOnGetActor(nil)
+
+	resp, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", PageSize: pageSize})
+	if err != nil {
+		t.Fatalf("ListTasks during Substrate outage: %v", err)
+	}
+	if len(resp.GetTasks()) != pageSize {
+		t.Fatalf("len(tasks) = %d, want %d", len(resp.GetTasks()), pageSize)
+	}
+	if got := sub.ListActorsCalls(); got != 0 {
+		t.Fatalf("ListActorsCalls = %d, want 0", got)
+	}
+	// Bounded strictly by worker concurrency (<= 8) rather than 50 or 50*10.
+	if calls := sub.GetActorCalls(); calls < 1 || calls > 8 {
+		t.Fatalf("GetActorCalls during Unavailable outage = %d, want in [1, 8]", calls)
+	}
+	for _, task := range resp.GetTasks() {
+		if task.GetMetadata().GetName() == "task-000" {
+			if c := readyCondition(task); c.GetReason() != v1alpha1.ReasonTerminating {
+				t.Errorf("terminating task Ready = %v, want ReasonTerminating", c)
+			}
+			continue
+		}
+		if got := task.GetStatus().GetState(); got != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
+			t.Errorf("task %s state = %v, want UNSPECIFIED", task.GetMetadata().GetName(), got)
+		}
+	}
+}

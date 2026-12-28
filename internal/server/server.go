@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/ax/internal/apivalidation"
@@ -150,12 +152,10 @@ func (s *Server) ListTasks(ctx context.Context, req *v1alpha1.ListTasksRequest) 
 	if err != nil {
 		return nil, err
 	}
-	// One task more than the page shows whether another page follows.
-	tasks, err := s.listTasks(ctx, atespace, size+1, offset)
+	tasks, next, err := s.listTasks(ctx, atespace, offset, size)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
-	tasks, next := pageOf(tasks, atespace, offset, size)
 	return &v1alpha1.ListTasksResponse{Tasks: tasks, NextPageToken: next}, nil
 }
 
@@ -490,29 +490,98 @@ func (s *Server) getTask(ctx context.Context, atespace, name string) (*v1alpha1.
 	return task, nil
 }
 
-// listTasks returns a page of tasks with their Substrate-owned status filled
-// in, using one ListActors call per atespace.
-func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
-	tasks, err := s.store.ListTasks(ctx, atespace, limit, offset)
+const listTasksActorConcurrency = 8
+
+// listTasks returns a page of tasks and its next page token, filling in the
+// Substrate-owned status of only the tasks on the page via bounded concurrent
+// GetActor calls.
+func (s *Server) listTasks(ctx context.Context, atespace string, offset, size int64) ([]*v1alpha1.Task, string, error) {
+	// One task more than the page shows whether another page follows.
+	tasks, err := s.store.ListTasks(ctx, atespace, size+1, offset)
 	if err != nil {
-		return tasks, err
+		return nil, "", err
 	}
-	byAtespace := make(map[string][]*v1alpha1.Task)
-	for _, t := range tasks {
-		ns := t.GetMetadata().GetAtespace()
-		byAtespace[ns] = append(byAtespace[ns], t)
+	// Trim the lookahead task before reading Substrate so we never hydrate an
+	// actor that is not returned on this page.
+	tasks, next := pageOf(tasks, atespace, offset, size)
+	s.applyActors(ctx, tasks)
+	return tasks, next, nil
+}
+
+// isActorOutageError reports whether err from GetActor indicates a Substrate
+// backend outage or timeout rather than a per-actor error.
+func isActorOutageError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
-	for ns, group := range byAtespace {
-		actors, err := s.substrate.ListActors(ctx, ns)
-		byName := make(map[string]*ateapipb.Actor, len(actors))
-		for _, a := range actors {
-			byName[a.GetMetadata().GetName()] = a
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	}
+	return false
+}
+
+// applyActors fills in the Substrate-owned status of every task in tasks using
+// bounded concurrent single-attempt GetActor lookups. If any worker observes a
+// Substrate outage (Unavailable or DeadlineExceeded), the remaining tasks on
+// the page short-circuit immediately to avoid a retry storm.
+func (s *Server) applyActors(ctx context.Context, tasks []*v1alpha1.Task) {
+	switch len(tasks) {
+	case 0:
+		return
+	case 1:
+		actor, err := s.substrate.GetActorOnce(ctx, tasks[0].GetMetadata().GetAtespace(), tasks[0].GetMetadata().GetName())
+		if status.Code(err) == codes.NotFound {
+			actor, err = nil, nil
 		}
-		for _, t := range group {
-			setActorStatus(t, byName[t.GetMetadata().GetName()], err)
-		}
+		setActorStatus(tasks[0], actor, err)
+		return
 	}
-	return tasks, nil
+
+	readCtx, cancelReads := context.WithCancel(ctx)
+	defer cancelReads()
+
+	workers := min(len(tasks), listTasksActorConcurrency)
+	var nextIdx atomic.Int64
+	var outageErr atomic.Pointer[error]
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(tasks) {
+					return
+				}
+				if errPtr := outageErr.Load(); errPtr != nil {
+					setActorStatus(tasks[i], nil, *errPtr)
+					continue
+				}
+				if err := readCtx.Err(); err != nil {
+					setActorStatus(tasks[i], nil, err)
+					continue
+				}
+				actor, err := s.substrate.GetActorOnce(readCtx, tasks[i].GetMetadata().GetAtespace(), tasks[i].GetMetadata().GetName())
+				if status.Code(err) == codes.NotFound {
+					actor, err = nil, nil
+				}
+				if err != nil {
+					if isActorOutageError(err) {
+						stored := err
+						if outageErr.CompareAndSwap(nil, &stored) {
+							cancelReads()
+						}
+					}
+					if errPtr := outageErr.Load(); errPtr != nil {
+						err = *errPtr
+					}
+				}
+				setActorStatus(tasks[i], actor, err)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // findTaskByWorkspace returns the name of a task in atespace binding workspace,

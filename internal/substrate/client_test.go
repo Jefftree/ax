@@ -36,6 +36,7 @@ type mockControlClient struct {
 	mu                  sync.Mutex
 	deleteCalls         []*ateapipb.DeleteActorRequest
 	getCalls            []*ateapipb.GetActorRequest
+	getErr              error
 	deleteErr           error
 	actorRemaining      int // Number of GetActor calls before returning NotFound
 	resumeErrs          []error
@@ -146,6 +147,9 @@ func (m *mockControlClient) GetActor(ctx context.Context, req *ateapipb.GetActor
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.getCalls = append(m.getCalls, req)
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
 	if m.actorRemaining > 0 {
 		m.actorRemaining--
 		return &ateapipb.Actor{
@@ -773,5 +777,20 @@ func TestClient_EnsureActorEgressPolicy_RetriesAborted(t *testing.T) {
 	}
 	if mock.createPolicyCalls != 2 {
 		t.Errorf("createPolicyCalls = %d, want 2", mock.createPolicyCalls)
+	}
+}
+
+func TestClient_GetActorOnce_DoesNotRetryUnavailable(t *testing.T) {
+	mock := &mockControlClient{
+		getErr: status.Error(codes.Unavailable, "substrate unavailable"),
+	}
+	c := &Client{control: mock}
+	if _, err := c.GetActorOnce(t.Context(), "default", "task-1"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("GetActorOnce = %v, want Unavailable", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.getCalls) != 1 {
+		t.Errorf("GetActor calls = %d, want 1 (must not retry)", len(mock.getCalls))
 	}
 }

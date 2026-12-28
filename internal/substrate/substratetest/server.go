@@ -61,7 +61,10 @@ type Server struct {
 	tags             map[string]*ateapipb.Tag           // by atespace/name
 	errs             Errors
 	onDeleteActor    func()
+	onGetActor       func(*ateapipb.ObjectRef) error
 	deleteActorCalls int
+	getActorCalls    int
+	listActorsCalls  int
 	deleteTagCalls   int
 }
 
@@ -111,6 +114,14 @@ func (s *Server) SetOnDeleteActor(fn func()) {
 	s.onDeleteActor = fn
 }
 
+// SetOnGetActor makes fn run at the start of every GetActor call; a non-nil
+// error returned by fn fails that GetActor call.
+func (s *Server) SetOnGetActor(fn func(*ateapipb.ObjectRef) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onGetActor = fn
+}
+
 // SetActor stores a copy of actor, replacing any actor of the same name, as
 // Substrate might change an actor on its own.
 func (s *Server) SetActor(actor *ateapipb.Actor) {
@@ -157,6 +168,20 @@ func (s *Server) DeleteActorCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.deleteActorCalls
+}
+
+// GetActorCalls returns how many GetActor calls s has received.
+func (s *Server) GetActorCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getActorCalls
+}
+
+// ListActorsCalls returns how many ListActors calls s has received.
+func (s *Server) ListActorsCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listActorsCalls
 }
 
 // SetTag stores a copy of tag, replacing any tag of the same name.
@@ -412,6 +437,16 @@ func (s *Server) CreateActorEgressPolicy(_ context.Context, req *ateapipb.Create
 
 func (s *Server) GetActor(_ context.Context, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error) {
 	s.mu.Lock()
+	s.getActorCalls++
+	onGet := s.onGetActor
+	s.mu.Unlock()
+	if onGet != nil {
+		if err := onGet(req.GetActor()); err != nil {
+			return nil, err
+		}
+	}
+
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	actor, err := s.lookupActor(req.GetActor())
 	if err != nil {
@@ -423,6 +458,7 @@ func (s *Server) GetActor(_ context.Context, req *ateapipb.GetActorRequest) (*at
 func (s *Server) ListActors(_ context.Context, req *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.listActorsCalls++
 	resp := &ateapipb.ListActorsResponse{}
 	for _, actor := range s.actors {
 		if req.GetAtespace() == "" || actor.GetMetadata().GetAtespace() == req.GetAtespace() {
