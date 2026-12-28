@@ -245,9 +245,9 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	}
 
 	// New tasks start suspended.
-	if err := s.taskManager.Create(ctx, task, workspace, gateway); err != nil {
+	createdActor, err := s.taskManager.Create(ctx, task, workspace, gateway)
+	if err != nil {
 		slog.Error("provisioning task on substrate failed", "atespace", atespace, "task", taskName, "error", err)
-		s.deleteFailedCreate(ctx, task)
 		return nil, substrateError(err, "provisioning task on substrate")
 	}
 	// The task is stored, and so created, only now that its actor exists.
@@ -259,7 +259,9 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 		task.Spec.SessionId = task.Metadata.Uid
 	}
 	if err := s.saveNewTask(ctx, task, workspace, gateway); err != nil {
-		s.deleteFailedCreate(ctx, task)
+		if createdActor != nil {
+			s.deleteFailedCreate(ctx, atespace, taskName, createdActor.GetMetadata().GetUid())
+		}
 		return nil, err
 	}
 
@@ -268,13 +270,13 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	return task, nil
 }
 
-// deleteFailedCreate removes the actor of a task whose create failed. The
-// request's context may already be done, so it does not bound the removal.
-func (s *Server) deleteFailedCreate(ctx context.Context, task *v1alpha1.Task) {
+// deleteFailedCreate removes the actor created by a task whose save failed.
+// The request's context may already be done, so it does not bound the removal.
+func (s *Server) deleteFailedCreate(ctx context.Context, atespace, taskName, actorUID string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := s.taskManager.DeleteTask(ctx, task); err != nil {
-		slog.Warn("could not remove the actor of a failed create", "atespace", task.GetMetadata().GetAtespace(), "task", task.GetMetadata().GetName(), "error", err)
+	if err := s.substrate.DeleteActorWithUID(ctx, atespace, taskName, actorUID); err != nil {
+		slog.Warn("could not remove the actor of a failed create", "atespace", atespace, "task", taskName, "error", err)
 	}
 }
 

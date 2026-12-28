@@ -677,9 +677,12 @@ func TestClient_TagsAndEnsureActorFromTag(t *testing.T) {
 		t.Fatalf("ListTags = %+v, %v", tags, err)
 	}
 
-	actor, err := c.EnsureActorFromTag(ctx, "default", "task-1", "default", "ax-demo", "ws-demo-tag")
+	actor, created, err := c.EnsureActorFromTag(ctx, "default", "task-1", "default", "ax-demo", "ws-demo-tag")
 	if err != nil {
 		t.Fatalf("EnsureActorFromTag: %v", err)
+	}
+	if !created {
+		t.Errorf("created = false, want true")
 	}
 	if actor.GetSourceTag().GetName() != "ws-demo-tag" {
 		t.Errorf("source_tag = %+v, want ws-demo-tag", actor.GetSourceTag())
@@ -707,9 +710,12 @@ func TestClient_EnsureActor_DeletingRaces(t *testing.T) {
 			actorRemaining:  0, // GetActor immediately sees NotFound
 			createActorErrs: []error{status.Error(codes.AlreadyExists, "actor deleting"), nil},
 		}}
-		actor, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "ws-demo-tag")
+		actor, created, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "ws-demo-tag")
 		if err != nil {
 			t.Fatalf("EnsureActorFromTag failed: %v", err)
+		}
+		if !created {
+			t.Fatalf("created = false, want true")
 		}
 		if actor.GetSourceTag().GetName() != "ws-demo-tag" {
 			t.Fatalf("unexpected recreated actor: %+v", actor)
@@ -724,11 +730,30 @@ func TestClient_EnsureActor_DeletingRaces(t *testing.T) {
 				status.Error(codes.FailedPrecondition, "Tag not found"),
 			},
 		}}
-		_, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "missing-tag")
-		if status.Code(err) != codes.FailedPrecondition {
-			t.Fatalf("status.Code(err) = %v (%v), want FailedPrecondition", status.Code(err), err)
+		_, created, err := c.EnsureActorFromTag(context.Background(), "default", "task-1", "default", "ax-demo", "missing-tag")
+		if status.Code(err) != codes.FailedPrecondition || created {
+			t.Fatalf("EnsureActorFromTag = (created=%v, err=%v), want (false, FailedPrecondition)", created, err)
 		}
 	})
+}
+
+func TestClient_DeleteActorWithUID_SkipsReplacement(t *testing.T) {
+	mock := &mockControlClient{
+		deleteErr:      status.Error(codes.Aborted, "uid mismatch"),
+		actorRemaining: 1, // GetActor returns an actor with empty UID != "uid-1"
+	}
+	c := &Client{control: mock}
+	if err := c.DeleteActorWithUID(t.Context(), "default", "task-1", "uid-1"); err != nil {
+		t.Fatalf("DeleteActorWithUID = %v, want nil when actor was replaced", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.deleteCalls) != 1 {
+		t.Fatalf("DeleteActor calls = %d, want 1 (must stop retrying on UID mismatch)", len(mock.deleteCalls))
+	}
+	if got := mock.deleteCalls[0].GetOptions().GetUid(); got != "uid-1" {
+		t.Errorf("DeleteOptions.Uid = %q, want uid-1", got)
+	}
 }
 
 func TestClient_SuspendActorAndWaitForSnapshot(t *testing.T) {

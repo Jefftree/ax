@@ -1405,6 +1405,152 @@ func TestServer_CreateTask_FailureLeavesNothing(t *testing.T) {
 	assertNothingLeft()
 }
 
+// A failed CreateTask must not delete a pre-existing Substrate actor that this
+// request did not create, whether provisioning fails before actor creation,
+// hits an existing actor of the same name, or races with a replacement actor
+// before rollback runs.
+func TestServer_CreateTask_FailurePreservesPreexistingActor(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("missing template fails before actor creation", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "shared-name", Uid: "preexisting-uid-1"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		})
+		srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))
+
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "shared-name"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "does-not-exist"}}},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected CreateTask to fail when user ateTemplate is missing")
+		}
+		actor, ok := sub.Actor("default", "shared-name")
+		if !ok || actor.GetMetadata().GetUid() != "preexisting-uid-1" {
+			t.Fatalf("pre-existing actor after failed create = (%v, %v), want preexisting-uid-1 preserved", actor, ok)
+		}
+		if sub.DeleteActorCalls() != 0 {
+			t.Errorf("DeleteActorCalls = %d, want 0", sub.DeleteActorCalls())
+		}
+	})
+
+	t.Run("atespace error fails before actor creation", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "shared-name", Uid: "preexisting-uid-2"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		})
+		sub.SetErrors(substratetest.Errors{CreateAtespace: status.Error(codes.PermissionDenied, "denied")})
+		srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))
+
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "shared-name"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected CreateTask to fail on CreateAtespace error")
+		}
+		actor, ok := sub.Actor("default", "shared-name")
+		if !ok || actor.GetMetadata().GetUid() != "preexisting-uid-2" {
+			t.Fatalf("pre-existing actor after failed create = (%v, %v), want preexisting-uid-2 preserved", actor, ok)
+		}
+		if sub.DeleteActorCalls() != 0 {
+			t.Errorf("DeleteActorCalls = %d, want 0", sub.DeleteActorCalls())
+		}
+	})
+
+	t.Run("already existing actor survives suspend failure", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "shared-name", Uid: "preexisting-uid-3"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING},
+		})
+		sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.FailedPrecondition, "cannot suspend")})
+		srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))
+
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "shared-name"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected CreateTask to fail when SuspendActor fails")
+		}
+		actor, ok := sub.Actor("default", "shared-name")
+		if !ok || actor.GetMetadata().GetUid() != "preexisting-uid-3" {
+			t.Fatalf("pre-existing actor after SuspendActor failure = (%v, %v), want preexisting-uid-3 preserved", actor, ok)
+		}
+		if sub.DeleteActorCalls() != 0 {
+			t.Errorf("DeleteActorCalls = %d, want 0", sub.DeleteActorCalls())
+		}
+	})
+
+	t.Run("already existing actor survives store save failure", func(t *testing.T) {
+		st := &failSaveTaskStore{Store: memory.NewStore(), failSave: true}
+		sub := substratetest.NewServer(t)
+		sub.SetActor(&ateapipb.Actor{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "shared-name", Uid: "preexisting-uid-4"},
+			Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+		})
+		srv := server.NewServer(st, newTestTaskManager(sub))
+
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "shared-name"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			},
+		})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("CreateTask with failing store = %v, want Internal", err)
+		}
+		actor, ok := sub.Actor("default", "shared-name")
+		if !ok || actor.GetMetadata().GetUid() != "preexisting-uid-4" {
+			t.Fatalf("pre-existing actor after store failure = (%v, %v), want preexisting-uid-4 preserved", actor, ok)
+		}
+		if sub.DeleteActorCalls() != 0 {
+			t.Errorf("DeleteActorCalls = %d, want 0", sub.DeleteActorCalls())
+		}
+	})
+
+	t.Run("replacement actor survives rollback via UID precondition", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		st := &failSaveTaskStore{
+			Store:    memory.NewStore(),
+			failSave: true,
+			onSave: func() {
+				// Simulate the newly created actor being replaced by another actor
+				// of the same name before rollback executes.
+				sub.SetActor(&ateapipb.Actor{
+					Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "raced-name", Uid: "replacement-uid"},
+					Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING},
+				})
+			},
+		}
+		srv := server.NewServer(st, newTestTaskManager(sub))
+
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "raced-name"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			},
+		})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("CreateTask with failing store = %v, want Internal", err)
+		}
+		actor, ok := sub.Actor("default", "raced-name")
+		if !ok || actor.GetMetadata().GetUid() != "replacement-uid" {
+			t.Fatalf("replacement actor after rollback = (%v, %v), want replacement-uid preserved", actor, ok)
+		}
+	})
+}
+
 // hookLocker runs beforeRLock, if set, before it takes a shared lock, and
 // fails the lock with the error that returns.
 type hookLocker struct {

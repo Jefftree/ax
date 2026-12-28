@@ -372,6 +372,9 @@ func (s *Server) DeleteActor(_ context.Context, req *ateapipb.DeleteActorRequest
 	if err != nil {
 		return nil, err
 	}
+	if uid := req.GetOptions().GetUid(); uid != "" && actor.GetMetadata().GetUid() != uid {
+		return nil, status.Errorf(codes.Aborted, "actor %s/%s uid %q does not match precondition %q", ref.GetAtespace(), ref.GetName(), actor.GetMetadata().GetUid(), uid)
+	}
 	delete(s.actors, key(ref.GetAtespace(), ref.GetName()))
 	delete(s.egressPolicies, key(ref.GetAtespace(), ref.GetName()))
 	return actor, nil

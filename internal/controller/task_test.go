@@ -298,7 +298,7 @@ func TestTaskManager(t *testing.T) {
 		Status: &v1alpha1.TaskStatus{Actor: "not-the-task"},
 	}
 
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Resume(ctx, task, nil); err != nil {
@@ -383,7 +383,7 @@ func TestTaskManager_MissingImage(t *testing.T) {
 		Metadata:   &v1alpha1.ObjectMeta{Name: "no-image", Atespace: "default"},
 		Spec:       &v1alpha1.TaskSpec{},
 	}
-	if err := manager.Create(context.Background(), task, nil, nil); err == nil {
+	if _, err := manager.Create(context.Background(), task, nil, nil); err == nil {
 		t.Fatal("Create succeeded, want an error for a task without an image")
 	}
 	if len(mockSrv.createdTemplates) != 0 {
@@ -422,7 +422,7 @@ func TestTaskManager_RunnerVolumeImage(t *testing.T) {
 			Metadata:   &v1alpha1.ObjectMeta{Name: "pure", Atespace: "default"},
 			Spec:       &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/agent@sha256:a"}},
 		}
-		if err := manager.Create(context.Background(), task, nil, nil); err != nil {
+		if _, err := manager.Create(context.Background(), task, nil, nil); err != nil {
 			t.Fatalf("Create failed: %v", err)
 		}
 		if len(mockSrv.createdTemplates) != 1 {
@@ -486,7 +486,7 @@ func TestTaskManager_Suspend(t *testing.T) {
 		},
 	}
 
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Suspend(ctx, task); err != nil {
@@ -562,7 +562,7 @@ func TestTaskManager_GatewayRules(t *testing.T) {
 	}
 
 	unbound := newTask("unbound-task")
-	if err := manager.Create(ctx, unbound, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, unbound, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Resume(ctx, unbound, nil); err != nil {
@@ -580,7 +580,7 @@ func TestTaskManager_GatewayRules(t *testing.T) {
 	}
 	bound := newTask("bound-task")
 	bound.Spec.Gateway = &v1alpha1.GatewayRef{Name: "gw"}
-	if err := manager.Create(ctx, bound, nil, gw); err != nil {
+	if _, err := manager.Create(ctx, bound, nil, gw); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if n := len(mockSrv.createdEgressPolicies); n != 1 {
@@ -642,7 +642,7 @@ func TestTaskManager_SuspendError(t *testing.T) {
 	}
 	before := proto.Clone(task.Status).(*v1alpha1.TaskStatus)
 
-	if err := manager.Create(ctx, task, nil, nil); err == nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err == nil {
 		t.Fatal("expected Create to return an error when SuspendActor fails")
 	}
 	if !proto.Equal(task.Status, before) {
@@ -694,7 +694,7 @@ func TestTaskManager_TemplateCreationFailed(t *testing.T) {
 		},
 	}
 
-	err = manager.Create(ctx, task, nil, nil)
+	_, err = manager.Create(ctx, task, nil, nil)
 	if err == nil {
 		t.Fatal("expected Create to fail when the ActorTemplate cannot be created")
 	}
@@ -753,7 +753,7 @@ func TestTaskManager_TemplateCreationTransient(t *testing.T) {
 		Spec: &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/my-org/my-agent@sha256:0000000000000000000000000000000000000000000000000000000000000000"}},
 	}
 
-	if err := manager.Create(ctx, task, nil, nil); !substrate.IsTransientError(err) {
+	if _, err := manager.Create(ctx, task, nil, nil); !substrate.IsTransientError(err) {
 		t.Fatalf("Create on a transient template failure = %v, want a transient error", err)
 	}
 	if len(mockSrv.createdActors) != 0 {
@@ -811,7 +811,7 @@ func TestTaskManager_WorkspaceReady(t *testing.T) {
 		Spec: &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/agent@sha256:a"}},
 	}
 
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 
@@ -852,14 +852,14 @@ func TestTaskManager_WorkspaceReady(t *testing.T) {
 	// A command-only change reuses the same profile template (the task is
 	// pushed to the runner on resume), while an image change creates a new one.
 	task.Spec.Commands = []string{"python3", "agent.py"}
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create with changed command failed: %v", err)
 	}
 	if got := len(mockSrv.actorTemplates); got != 1 {
 		t.Errorf("command change left %d templates, want 1", got)
 	}
 	task.Spec.Profile = &v1alpha1.Profile{Image: "example.com/other:v2"}
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create with changed image failed: %v", err)
 	}
 	if got := len(mockSrv.actorTemplates); got != 2 {
@@ -925,7 +925,7 @@ func TestTaskManager_ResumeTaskPush(t *testing.T) {
 	// The runner holds another task: Resume fails.
 	pushCode.Store(http.StatusConflict)
 	task := newTask("rejected")
-	if err := manager.Create(ctx, task, ws, nil); err != nil {
+	if _, err := manager.Create(ctx, task, ws, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Resume(ctx, task, ws); err == nil {
@@ -939,7 +939,7 @@ func TestTaskManager_ResumeTaskPush(t *testing.T) {
 	// Setup fails in the runner (HTTP 500): WorkspaceReady records SetupFailed.
 	pushCode.Store(http.StatusInternalServerError)
 	task = newTask("setup-fails")
-	if err := manager.Create(ctx, task, ws, nil); err != nil {
+	if _, err := manager.Create(ctx, task, ws, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Resume(ctx, task, ws); err != nil {
@@ -954,7 +954,7 @@ func TestTaskManager_ResumeTaskPush(t *testing.T) {
 	// resume: the workspace is ready, so the resume fails.
 	pushCode.Store(http.StatusOK)
 	task = newTask("restart-fails")
-	if err := manager.Create(ctx, task, ws, nil); err != nil {
+	if _, err := manager.Create(ctx, task, ws, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Resume(ctx, task, ws); err != nil {
@@ -1055,7 +1055,7 @@ func TestTaskManager_ResumeCommandCannotStart(t *testing.T) {
 				{Type: v1alpha1.ConditionWorkspaceReady, Status: "True", Reason: v1alpha1.ReasonSetupComplete},
 			}}
 		}
-		if err := manager.Create(context.Background(), task, nil, nil); err != nil {
+		if _, err := manager.Create(context.Background(), task, nil, nil); err != nil {
 			t.Fatalf("Create failed: %v", err)
 		}
 		return task, manager.Resume(context.Background(), task, nil)
@@ -1144,7 +1144,7 @@ func TestTaskManager_ResourceLimits(t *testing.T) {
 		},
 	}
 
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if len(mockSrv.createdTemplates) != 1 {
@@ -1161,7 +1161,7 @@ func TestTaskManager_ResourceLimits(t *testing.T) {
 	// Raising a limit is a launch configuration change and must provision a new
 	// template, under a new name, carrying the new value.
 	task.Spec.Profile.Resources.Limits.Memory = "8Gi"
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create with changed limits failed: %v", err)
 	}
 	if len(mockSrv.createdTemplates) != 2 {
@@ -1183,7 +1183,7 @@ func TestTaskManager_ResourceLimits(t *testing.T) {
 		Metadata:   &v1alpha1.ObjectMeta{Name: "plain-task", Atespace: "default"},
 		Spec:       &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghrc.io/my-org/my-image"}},
 	}
-	if err := manager.Create(ctx, plain, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, plain, nil, nil); err != nil {
 		t.Fatalf("Create of task without limits failed: %v", err)
 	}
 	wantDefault := &ateapipb.ResourceRequirements{Limits: &ateapipb.Resources{
@@ -1244,7 +1244,7 @@ func TestTaskManager_ResourceLimitsFailurePaths(t *testing.T) {
 			{Limits: &v1alpha1.ResourceList{Memory: "-4Gi"}},
 		} {
 			task := newTask("bad-limits", reqs)
-			if err := manager.Create(ctx, task, nil, nil); err == nil {
+			if _, err := manager.Create(ctx, task, nil, nil); err == nil {
 				t.Errorf("Create(%v) succeeded, want error", reqs)
 			}
 		}
@@ -1263,7 +1263,7 @@ func TestTaskManager_ResourceLimitsFailurePaths(t *testing.T) {
 		task := newTask("rejected-limits", &v1alpha1.ResourcesSpec{
 			Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "4Gi"},
 		})
-		if err := manager.Create(ctx, task, nil, nil); err == nil {
+		if _, err := manager.Create(ctx, task, nil, nil); err == nil {
 			t.Fatal("Create succeeded although the template with limits was rejected")
 		}
 		if len(mockSrv.createdActors) != 0 || len(mockSrv.resumedActors) != 0 {
@@ -1278,7 +1278,7 @@ func TestTaskManager_ResourceLimitsFailurePaths(t *testing.T) {
 		manager := setup(t, mockSrv)
 
 		task := newTask("no-limits", nil)
-		if err := manager.Create(ctx, task, nil, nil); err == nil {
+		if _, err := manager.Create(ctx, task, nil, nil); err == nil {
 			t.Fatal("Create succeeded although the template was rejected")
 		}
 		// Falling back would run a different image than the task asked for, so the
@@ -1507,7 +1507,7 @@ func TestTaskManager_TransientSubstrateUnavailable(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "transient-atespace"},
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghrc.io/my-org/my-image"}},
 	}
-	if err := manager.Create(ctx, task, nil, nil); !substrate.IsTransientError(err) {
+	if _, err := manager.Create(ctx, task, nil, nil); !substrate.IsTransientError(err) {
 		t.Fatalf("Create when EnsureAtespace fails = %v, want a transient error", err)
 	}
 	mockSrv.createAtespaceErr = nil
@@ -1518,7 +1518,7 @@ func TestTaskManager_TransientSubstrateUnavailable(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "transient-actor"},
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghrc.io/my-org/my-image"}},
 	}
-	if err := manager.Create(ctx, task2, nil, nil); !substrate.IsTransientError(err) {
+	if _, err := manager.Create(ctx, task2, nil, nil); !substrate.IsTransientError(err) {
 		t.Fatalf("Create when EnsureActor fails = %v, want a transient error", err)
 	}
 	mockSrv.createActorErr = nil
@@ -1530,7 +1530,7 @@ func TestTaskManager_TransientSubstrateUnavailable(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "transient-resume"},
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghrc.io/my-org/my-image"}},
 	}
-	if err := manager.Create(ctx, task3, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task3, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if err := manager.Resume(ctx, task3, nil); !substrate.IsTransientError(err) {
@@ -1552,7 +1552,7 @@ func TestTaskManager_TransientSubstrateUnavailable(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "permanent-actor-err"},
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghrc.io/my-org/my-image"}},
 	}
-	if err := manager.Create(ctx, task4, nil, nil); err == nil || substrate.IsTransientError(err) {
+	if _, err := manager.Create(ctx, task4, nil, nil); err == nil || substrate.IsTransientError(err) {
 		t.Fatalf("Create on InvalidArgument = %v, want an error that is not transient", err)
 	}
 	mockSrv.createActorErr = nil
@@ -1586,7 +1586,7 @@ func TestTaskManager_ATETemplate(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "tpl-task", Atespace: "default"},
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "custom-base"}}},
 	}
-	if err := manager.Create(ctx, task, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, task, nil, nil); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
 	if got := task.GetStatus().GetAteTemplate(); got.GetName() != "custom-base" || got.GetAtespace() != "default" {
@@ -1609,7 +1609,7 @@ func TestTaskManager_ATETemplate(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "cross-tpl-task", Atespace: "default"},
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "custom-base", Atespace: "shared"}}},
 	}
-	if err := manager.Create(ctx, crossTask, nil, nil); err != nil {
+	if _, err := manager.Create(ctx, crossTask, nil, nil); err != nil {
 		t.Fatalf("Create with ateTemplate.atespace failed: %v", err)
 	}
 	wantRef := &ateapipb.ObjectRef{Atespace: "shared", Name: "custom-base"}
@@ -1666,7 +1666,7 @@ func TestTaskManager_WorkspaceProfilePrecedence(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{Name: "inherited-task", Atespace: "default"},
 		Spec:     &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "warm-ws"}},
 	}
-	if err := manager.Create(ctx, inheritedTask, ws, nil); err != nil {
+	if _, err := manager.Create(ctx, inheritedTask, ws, nil); err != nil {
 		t.Fatalf("Create(inheritedTask) failed: %v", err)
 	}
 	if len(mockSrv.createdTemplates) != 1 {
@@ -1698,7 +1698,7 @@ func TestTaskManager_WorkspaceProfilePrecedence(t *testing.T) {
 			},
 		},
 	}
-	if err := manager.Create(ctx, resourcesOnlyTask, ws, nil); err != nil {
+	if _, err := manager.Create(ctx, resourcesOnlyTask, ws, nil); err != nil {
 		t.Fatalf("Create(resourcesOnlyTask) failed: %v", err)
 	}
 	if len(mockSrv.createdTemplates) != 2 {
@@ -1734,7 +1734,7 @@ func TestTaskManager_WorkspaceProfilePrecedence(t *testing.T) {
 			},
 		},
 	}
-	if err := manager.Create(ctx, taskOverTplWs, wsWithTpl, nil); err != nil {
+	if _, err := manager.Create(ctx, taskOverTplWs, wsWithTpl, nil); err != nil {
 		t.Fatalf("Create(taskOverTplWs) failed: %v", err)
 	}
 	if len(mockSrv.createdTemplates) != 3 {

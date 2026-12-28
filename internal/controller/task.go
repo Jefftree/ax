@@ -144,9 +144,9 @@ func newProbeHTTPClient() *http.Client {
 // ensureSubstrateResources resolves the effective Profile and makes sure the
 // task's atespace, ActorTemplate and actor exist on Substrate. It records only
 // what AX stores in the task's status: the resolved template name and resolved
-// argv. The caller sets the state, and the server reads the rest of the status
-// from the actor.
-func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+// argv. created reports whether this call created a new actor rather than
+// reusing a pre-existing one.
+func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) (*ateapipb.Actor, bool, error) {
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{}
 	}
@@ -171,13 +171,13 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 	// well as at admission: a task must never run without limits it asked for.
 	if effective.GetAteTemplate().GetName() == "" {
 		if errs := apivalidation.ValidateResources(ctx, effective.GetResources()); len(errs) > 0 {
-			return fmt.Errorf("validating resources: %w", errs.ToAggregate())
+			return nil, false, fmt.Errorf("validating resources: %w", errs.ToAggregate())
 		}
 	}
 
 	// 1. Ensure the Atespace exists in Substrate.
 	if err := m.client.EnsureAtespace(ctx, atespace); err != nil {
-		return fmt.Errorf("ensuring atespace: %w", err)
+		return nil, false, fmt.Errorf("ensuring atespace: %w", err)
 	}
 
 	// 2. The actor is always named after the task, so the two can be used
@@ -187,7 +187,7 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 	// 3. Resolve or provision the ActorTemplate for the task.
 	templateAtespace, templateName, err := ensureProfileTemplate(ctx, m.client, atespace, effective, m.RunnerVolumeImage)
 	if err != nil {
-		return fmt.Errorf("ensuring actor template: %w", err)
+		return nil, false, fmt.Errorf("ensuring actor template: %w", err)
 	}
 
 	// 4. Resolve the warm Workspace snapshot Tag when the bound Workspace has
@@ -204,13 +204,13 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 		}
 		sourceTag, err = m.WorkspaceManager.EnsureSnapshotTag(ctx, ws, effective, setupGW)
 		if err != nil {
-			return fmt.Errorf("resolving workspace snapshot tag: %w", err)
+			return nil, false, fmt.Errorf("resolving workspace snapshot tag: %w", err)
 		}
 	}
 
-	_, err = m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
+	actor, created, err := m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
 	if err != nil {
-		return fmt.Errorf("ensuring actor: %w", err)
+		return nil, false, fmt.Errorf("ensuring actor: %w", err)
 	}
 
 	task.Status.AteTemplate = &v1alpha1.ObjectRef{
@@ -227,7 +227,7 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 		}
 		setCondition(task, v1alpha1.ConditionWorkspaceReady, "True", v1alpha1.ReasonSetupComplete, msg, now)
 	}
-	return nil
+	return actor, created, nil
 }
 
 // bindGateway ensures the task's actor has an EgressPolicy with the rules of
@@ -250,29 +250,48 @@ func (m *TaskManager) bindGateway(ctx context.Context, task *v1alpha1.Task, gw *
 }
 
 // Create provisions a new task: it runs ensureSubstrateResources, suspends the
-// task's actor, and then runs bindGateway, so the actor is suspended even when
-// bindGateway fails. A failure to suspend the actor is returned without
-// changing the task's status. Suspend and Resume act on the actor it creates.
-func (m *TaskManager) Create(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway) error {
+// task's actor, and then runs bindGateway. If provisioning fails after creating
+// a new actor, Create deletes that actor (guarded by its UID) and leaves any
+// pre-existing actor untouched. When Create succeeds, it returns the newly
+// created actor, or nil if an existing actor was adopted.
+func (m *TaskManager) Create(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway) (*ateapipb.Actor, error) {
 	var prevStatus *v1alpha1.TaskStatus
 	if task.GetStatus() != nil {
 		prevStatus = proto.Clone(task.Status).(*v1alpha1.TaskStatus)
 	}
-	if err := m.ensureSubstrateResources(ctx, task, ws); err != nil {
-		return err
+	actor, created, err := m.ensureSubstrateResources(ctx, task, ws)
+	if err != nil {
+		return nil, err
 	}
 	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
 	slog.Info("suspending actor on Substrate", "actor", actorName)
 	if err := m.client.SuspendActor(ctx, atespace, actorName); err != nil {
 		task.Status = prevStatus
-		return fmt.Errorf("suspending actor: %w", err)
+		if created {
+			m.deleteCreatedActor(ctx, atespace, actorName, actor.GetMetadata().GetUid())
+		}
+		return nil, fmt.Errorf("suspending actor: %w", err)
 	}
 	if err := m.bindGateway(ctx, task, gw); err != nil {
 		task.Status.AteTemplate = prevStatus.GetAteTemplate()
-		return err
+		if created {
+			m.deleteCreatedActor(ctx, atespace, actorName, actor.GetMetadata().GetUid())
+		}
+		return nil, err
 	}
 	slog.Info("task successfully created", "name", task.Metadata.Name, "actor", actorName)
-	return nil
+	if !created {
+		return nil, nil
+	}
+	return actor, nil
+}
+
+func (m *TaskManager) deleteCreatedActor(ctx context.Context, atespace, actorName, uid string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := m.client.DeleteActorWithUID(cleanupCtx, atespace, actorName, uid); err != nil {
+		slog.Warn("could not remove the actor of a failed create", "atespace", atespace, "task", actorName, "error", err)
+	}
 }
 
 // ErrActorNotFound reports that a task's actor no longer exists on Substrate.
