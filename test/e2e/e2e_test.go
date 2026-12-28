@@ -37,7 +37,7 @@ const (
 	sampleRepo = "file:///opt/ax-e2e-sample-repo.git"
 
 	// probeURL is the in-sandbox address of the ax-runner probe server.
-	probeURL = "http://127.0.0.1:80"
+	probeURL = "http://127.0.0.1:8098"
 
 	// metadataURL is the in-sandbox address of the ax-runner metadata server.
 	metadataURL = "http://127.0.0.1:8099"
@@ -248,7 +248,7 @@ func TestE2E_GatewayCRUD(t *testing.T) {
 // resources stay in sync across its lifecycle:
 //   - A new Task starts Suspended and is immutable.
 //   - Substrate has a suspended Actor backed by a shared Profile ActorTemplate
-//     (ax-<hash>) with the /readyz:80 wakeup probe and a snapshot config.
+//     (ax-<hash>) with the /readyz:8098 wakeup probe and a snapshot config.
 //   - Resuming moves the Task to Running with WorkspaceReady and Ready
 //     conditions, on the worker Substrate reports.
 //   - Deleting the Task removes the Actor while preserving the shared template.
@@ -302,7 +302,7 @@ func TestE2E_TaskLifecycleAndSubstrateSync(t *testing.T) {
 	if containers := tmpl.GetContainers(); len(containers) != 1 {
 		t.Fatalf("actor template has %d containers, want 1", len(containers))
 	}
-	if probe := tmpl.GetContainers()[0].GetWakeupProbe().GetHttpGet(); probe.GetPath() != "/readyz" || probe.GetPort() != 80 {
+	if probe := tmpl.GetContainers()[0].GetWakeupProbe().GetHttpGet(); probe.GetPath() != "/readyz" || probe.GetPort() != v1alpha1.DefaultRunnerPort {
 		t.Fatalf("unexpected WakeupProbe: %+v", tmpl.GetContainers()[0].GetWakeupProbe())
 	}
 	// Verify that the ActorTemplate has a SnapshotConfig set with ROOTFS fidelity.
@@ -403,8 +403,9 @@ func TestE2E_MetadataServerAndGuestExec(t *testing.T) {
 		t.Fatalf("spec.command did not write /workspace/cmd-ran.txt: %v", err)
 	}
 
-	// 2. The in-sandbox probe server serves health/readiness on port 80, and
-	// the loopback metadata server serves task/workspace metadata at AX_METADATA_URL.
+	// 2. The in-sandbox probe server serves health/readiness on port 8098,
+	// leaving port 80 free for the workload, and the loopback metadata server
+	// serves task/workspace metadata at AX_METADATA_URL.
 	curl := func(url string) string {
 		t.Helper()
 		return env.mustRunAX(t, ns, "ssh", task, "--", "curl", "-sf", url)
@@ -414,6 +415,9 @@ func TestE2E_MetadataServerAndGuestExec(t *testing.T) {
 			t.Fatalf("GET %s = %q, want \"ok\"", path, got)
 		}
 	}
+	assertContains(t, "port 80 free", env.ssh(t, ns, task,
+		`python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("", 80)); s.listen(1); s.close(); print("port-80-free")'`),
+		"port-80-free")
 	assertContains(t, "task metadata", curl(metadataURL+"/metadata/v1alpha1/ax/task"), task, "custom-val-123")
 	assertContains(t, "workspace metadata", curl(metadataURL+"/metadata/v1alpha1/ax/workspace"), ws, "hello from workspace")
 

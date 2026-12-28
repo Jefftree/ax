@@ -46,7 +46,7 @@ import (
 const (
 	// DefaultPort is where the probe and guest server listens when Config.Port
 	// is zero. It matches the port Agent Substrate probes for readiness.
-	DefaultPort = 80
+	DefaultPort = v1alpha1.DefaultRunnerPort
 	// DefaultMetadataPort is the loopback port for the metadata endpoints when
 	// Config.MetadataPort is zero.
 	DefaultMetadataPort = 8099

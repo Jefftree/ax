@@ -199,7 +199,7 @@ sed -e "s|\${AX_SERVER_IMAGE}|$AX_SERVER_IMAGE|g" \
 
 - Confirm the Substrate endpoint `api.ate-system.svc.cluster.local:443`, token
   audience `api.ate-system.svc`, and router
-  `https://atenet-router.ate-system.svc.cluster.local:443` match your installation.
+  `https://atenet-router.ate-system.svc.cluster.local:8444` match your installation.
 - Confirm the projected Service DNS trust bundle exists: signer
   `servicedns.podcert.ate.dev/identity` and label `podcert.ate.dev/canarying=live`.
   Keep TLS verification and the projected service-account token configured.
@@ -303,9 +303,7 @@ Then verify guest exec:
 
 Require `installation-ok` and exit status 0. `ax ssh` reaches the task through
 the atenet router: it port-forwards to `svc/atenet-router` in `ate-system` and
-connects with mTLS on port 443. It tries port 80 only if TLS configuration or
-the 443 port-forward could not be established; a later TLS or RPC failure does
-not trigger that fallback.
+connects with mTLS CONNECT on port 8444 to the runner's internal port (8098).
 
 After the check succeeds, remove the task and stop the tunnel:
 

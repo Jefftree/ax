@@ -3,7 +3,7 @@
 Every task container starts with `ax-runner` as PID 1. On boot it:
 
 1. Loads the `Task` and every bound `Workspace` spec.
-2. Starts its servers: probes and guest management on port 80, and the metadata endpoints on `127.0.0.1:8099`.
+2. Starts its servers: probes and guest management on port 8098 (leaving port 80 free for your workload), and the metadata endpoints on `127.0.0.1:8099`.
 3. Sets the variables described under [Outbound TLS and credentials](#outbound-tls-and-credentials), which workspace setup uses too.
 4. On the first run, prepares each workspace at its own path, in binding order: clones Git repos and sets up the skills path. The task reports not-ready until every workspace has finished.
 5. Starts `spec.commands` as a child process, with the workspace path as its working directory and `AX_METADATA_URL`, `AX_WORKSPACE` and `spec.env` in its environment, and supervises it.
@@ -12,7 +12,7 @@ The runner stays up as PID 1 whether or not the command is still running, so the
 
 ## Probes
 
-Port 80 speaks HTTP/1.1 and `h2c`. Agent Substrate and the AX server use it to check on the task:
+Port 8098 speaks HTTP/1.1 and `h2c`. Agent Substrate and the AX server use it to check on the task:
 
 | Endpoint | Method | Returns | Description |
 |---|---|---|---|
@@ -35,7 +35,7 @@ curl -s "$AX_METADATA_URL/metadata/v1alpha1/ax/task"
 
 ## Guest services
 
-When a task sets `spec.debug: true`, port 80 also serves the [Agent Substrate guest services](https://github.com/agent-substrate/env) over gRPC. They are off by default because they allow arbitrary process execution and file access inside the sandbox, and `ax ssh` refuses to connect to a task that has not enabled them.
+When a task sets `spec.debug: true`, port 8098 also serves the [Agent Substrate guest services](https://github.com/agent-substrate/env) over gRPC. They are off by default because they allow arbitrary process execution and file access inside the sandbox, and `ax ssh` refuses to connect to a task that has not enabled them.
 
 - **Process service**: start, inspect, stream output from, and kill processes. This is what powers `ax ssh`.
 - **File system service**: streaming file reads and writes inside the workspace.

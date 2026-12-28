@@ -16,26 +16,102 @@ package controller_test
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/ax/internal/controller"
+	"github.com/google/ax/internal/tunnel"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
-// fakeRunner serves the runner's blocking setup push endpoint.
+// newConnectRouterServer returns an HTTP server that terminates HTTP/1.1
+// CONNECT tunnels and relays them to backendAddr, standing in for
+// atenet-router's CONNECT listener in unit tests.
+func newConnectRouterServer(backendAddr string, onConnect func(host, actor string)) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
+			return
+		}
+		if onConnect != nil {
+			onConnect(r.Host, r.Header.Get(tunnel.TargetActorHeader))
+		}
+		upstream, err := net.Dial("tcp", backendAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			_ = upstream.Close()
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		clientConn, rw, err := hj.Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			_ = clientConn.Close()
+			_ = upstream.Close()
+			return
+		}
+		if err := rw.Flush(); err != nil {
+			_ = clientConn.Close()
+			_ = upstream.Close()
+			return
+		}
+		go func() {
+			defer clientConn.Close()
+			defer upstream.Close()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(upstream, rw)
+				if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(clientConn, upstream)
+				if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}()
+			wg.Wait()
+		}()
+	}))
+}
+
+func startConnectRouter(t *testing.T, backendAddr string, onConnect func(host, actor string)) string {
+	t.Helper()
+	srv := newConnectRouterServer(backendAddr, onConnect)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// fakeRunner serves the runner's blocking setup push endpoint behind a fake
+// CONNECT router.
 type fakeRunner struct {
 	transientErrors int32  // how many pushes answer 503 first
 	pushCode        int    // reply to the setup push after transientErrors; 0 means 200
 	reason          string // body of a failed push
 	pushes          atomic.Int32
 	body            atomic.Value
-	target          atomic.Value // ate-target-actor header of the setup push
+	target          atomic.Value // ate-target-actor header on the outer CONNECT
+	connectHost     atomic.Value // authority on the outer CONNECT
 }
 
 func (f *fakeRunner) start(t *testing.T) string {
@@ -45,7 +121,6 @@ func (f *fakeRunner) start(t *testing.T) string {
 		attempt := f.pushes.Add(1)
 		b, _ := io.ReadAll(r.Body)
 		f.body.Store(string(b))
-		f.target.Store(r.Header.Get("ate-target-actor"))
 		if attempt <= f.transientErrors {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -60,9 +135,12 @@ func (f *fakeRunner) start(t *testing.T) string {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv.URL
+	backend := httptest.NewServer(mux)
+	t.Cleanup(backend.Close)
+	return startConnectRouter(t, backend.Listener.Addr().String(), func(host, actor string) {
+		f.connectHost.Store(host)
+		f.target.Store(actor)
+	})
 }
 
 func newTestSetupRunner(routerURL string) *controller.HTTPSetupRunner {
@@ -94,7 +172,11 @@ func TestHTTPSetupRunner_PushesAndWaits(t *testing.T) {
 		t.Errorf("pushed body %q does not carry the Workspace", body)
 	}
 	if got, _ := f.target.Load().(string); got != "default/setup-1" {
-		t.Errorf("ate-target-actor = %q, want default/setup-1", got)
+		t.Errorf("CONNECT ate-target-actor = %q, want default/setup-1", got)
+	}
+	wantHost := net.JoinHostPort("setup-1", strconv.Itoa(v1alpha1.DefaultRunnerPort))
+	if got, _ := f.connectHost.Load().(string); got != wantHost {
+		t.Errorf("CONNECT authority = %q, want %q", got, wantHost)
 	}
 }
 
@@ -136,5 +218,75 @@ func TestHTTPSetupRunner_NoRouter(t *testing.T) {
 	}
 	if time.Since(start) > time.Second {
 		t.Errorf("RunSetup took %v; without a router URL it must fail at once", time.Since(start))
+	}
+}
+
+func TestHTTPSetupRunner_Connect4xxNotRetried(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var attempts atomic.Int32
+			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				http.Error(w, "connect rejected", code)
+			}))
+			defer router.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := newTestSetupRunner(router.URL).RunSetup(ctx, "default", "setup-1", setupWorkspace())
+			var rejected *tunnel.ConnectRejectedError
+			if !errors.As(err, &rejected) || rejected.StatusCode != code {
+				t.Fatalf("RunSetup error = %v, want ConnectRejectedError with status %d", err, code)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Errorf("CONNECT attempts = %d, want 1 (4xx CONNECT rejection must not retry)", got)
+			}
+		})
+	}
+}
+
+func TestHTTPSetupRunner_Connect5xxRetried(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	var attempts atomic.Int32
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) <= 2 {
+			http.Error(w, "router restarting", http.StatusServiceUnavailable)
+			return
+		}
+		upstream, err := net.Dial("tcp", backend.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		clientConn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		go func() {
+			defer clientConn.Close()
+			defer upstream.Close()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _, _ = io.Copy(upstream, rw) }()
+			go func() { defer wg.Done(); _, _ = io.Copy(clientConn, upstream) }()
+			wg.Wait()
+		}()
+	}))
+	defer router.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := newTestSetupRunner(router.URL).RunSetup(ctx, "default", "setup-1", setupWorkspace()); err != nil {
+		t.Fatalf("RunSetup after transient 503 CONNECT: %v", err)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Errorf("CONNECT attempts = %d, want 3", got)
 	}
 }

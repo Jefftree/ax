@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/controller"
+	"github.com/google/ax/internal/guest"
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
@@ -809,5 +811,58 @@ func TestRunDescribeShowsLiveActorUID(t *testing.T) {
 				t.Errorf("describe output has no Actor UID %q:\n%s", want, data)
 			}
 		})
+	}
+}
+
+func TestDialGuest_AtenetRouterAddrUsesInClusterTLSForHTTPS(t *testing.T) {
+	// Accept one TCP connection and capture the TLS ClientHello SNI sent by
+	// dialGuest when ATENET_ROUTER_ADDR has an https:// scheme.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+
+	sniCh := make(chan string, 1)
+	go func() {
+		conn, err := lis.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		tlsSrv := tls.Server(conn, &tls.Config{
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				select {
+				case sniCh <- hello.ServerName:
+				default:
+				}
+				return nil, errors.New("inspect only")
+			},
+		})
+		_ = tlsSrv.Handshake()
+	}()
+
+	t.Setenv("ATENET_ROUTER_ADDR", "https://"+lis.Addr().String())
+	client, cleanup, err := dialGuest("default/task-1", "", "")
+	if err != nil {
+		t.Fatalf("dialGuest: %v", err)
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	defer client.Close()
+
+	// Trigger the lazy gRPC dial so dialGuest performs the TLS handshake.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = client.Exec(ctx, guest.ExecOptions{Command: []string{"true"}})
+
+	select {
+	case gotSNI := <-sniCh:
+		if gotSNI != "atenet-router.ate-system.svc" {
+			t.Errorf("TLS ServerName = %q, want %q (from InClusterRouterTLSConfig)", gotSNI, "atenet-router.ate-system.svc")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TLS ClientHello from dialGuest")
 	}
 }

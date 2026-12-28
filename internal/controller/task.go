@@ -17,12 +17,9 @@ package controller
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,6 +27,7 @@ import (
 
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/substrate"
+	"github.com/google/ax/internal/tunnel"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
@@ -47,10 +45,6 @@ const (
 	// Matches atenet-router's 5m default route timeout.
 	defaultWorkspaceReadyTimeout = 5 * time.Minute
 	workspaceReadyPollInterval   = 500 * time.Millisecond
-
-	defaultServiceDNSCAFile      = "/run/servicedns-ca/trust-bundle.pem"
-	defaultPodIdentityBundleFile = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
-	defaultRouterServerName      = "atenet-router.ate-system.svc"
 )
 
 // GatewayStore looks up a Gateway resource when lazy workspace snapshot builds
@@ -64,8 +58,8 @@ type GatewayStore interface {
 // that run Tasks on Agent Substrate. ax-server calls it directly; it runs no
 // reconcile loop.
 type TaskManager struct {
-	client     *substrate.Client
-	httpClient *http.Client
+	client    *substrate.Client
+	routerTLS *tls.Config
 
 	// WorkspaceReadyTimeout bounds how long Resume waits for the actor's runner
 	// to set up its workspace and start the task. Exceeding this deadline fails
@@ -79,8 +73,8 @@ type TaskManager struct {
 	// part of the template name, so a new digest provisions new templates.
 	RunnerVolumeImage string
 
-	// RouterURL is the base URL of atenet-router (no trailing slash), through
-	// which a task's runner is reached.
+	// RouterURL is the base URL of atenet-router's CONNECT listener (no
+	// trailing slash), through which a task's runner is reached.
 	RouterURL string
 
 	// WorkspaceManager, when configured with pre-warming enabled, resolves warm
@@ -96,7 +90,7 @@ type TaskManager struct {
 func NewTaskManager(client *substrate.Client) *TaskManager {
 	return &TaskManager{
 		client:                client,
-		httpClient:            newProbeHTTPClient(),
+		routerTLS:             RouterTLSConfig(),
 		WorkspaceReadyTimeout: defaultWorkspaceReadyTimeout,
 	}
 }
@@ -107,38 +101,9 @@ func (m *TaskManager) Client() *substrate.Client {
 }
 
 // RouterTLSConfig returns the mTLS configuration for dialing atenet-router
-// over HTTPS/gRPC from inside ax-server.
+// from inside ax-server.
 func RouterTLSConfig() *tls.Config {
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: defaultRouterServerName,
-		NextProtos: []string{"h2", "http/1.1"},
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			cert, err := tls.LoadX509KeyPair(defaultPodIdentityBundleFile, defaultPodIdentityBundleFile)
-			if err != nil {
-				return &tls.Certificate{}, nil
-			}
-			return &cert, nil
-		},
-	}
-	if caBytes, err := os.ReadFile(defaultServiceDNSCAFile); err == nil {
-		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM(caBytes) {
-			tlsCfg.RootCAs = pool
-		}
-	}
-	return tlsCfg
-}
-
-func newProbeHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = RouterTLSConfig()
-	// No fixed client Timeout: blocking push requests are bounded by their
-	// request context (e.g. WorkspaceReadyTimeout), while dial and TLS
-	// handshake timeouts remain on the cloned DefaultTransport.
-	return &http.Client{
-		Transport: transport,
-	}
+	return tunnel.InClusterRouterTLSConfig()
 }
 
 // ensureSubstrateResources resolves the effective Profile and makes sure the
@@ -345,7 +310,7 @@ func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alp
 	var notReadyMsg string
 	body, err := taskPushBody(task, ws)
 	if err == nil {
-		err = pushToRunner(pushCtx, m.httpClient, m.RouterURL, atespace, actorName, v1alpha1.RunnerTaskPath, body, workspaceReadyPollInterval)
+		err = pushToRunner(pushCtx, m.routerTLS, m.RouterURL, atespace, actorName, v1alpha1.RunnerTaskPath, body, workspaceReadyPollInterval)
 	}
 	switch {
 	case err == nil:

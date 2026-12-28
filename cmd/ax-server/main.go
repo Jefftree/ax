@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -89,7 +90,7 @@ func main() {
 	flag.StringVar(&substrateCAFile, "substrate-ca-file", "", "Path to CA PEM file for Substrate TLS")
 	flag.BoolVar(&substrateInsecureTLS, "substrate-insecure-tls", false, "Skip Substrate TLS verification")
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
-	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
+	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:8444", "Agent Substrate router (atenet-router) CONNECT listener base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
 	flag.Parse()
@@ -126,6 +127,9 @@ func main() {
 	if err := validateRouterURL(routerURL); err != nil {
 		slog.Error("invalid router URL", "error", err)
 		os.Exit(1)
+	}
+	if isLegacyRouterHTTPSPort(routerURL) {
+		slog.Warn("router-url targets atenet-router port 443; ax-server requires the CONNECT listener on port 8444", "routerURL", routerURL)
 	}
 
 	tel, err := telemetry.Init(context.Background(), "ax-server")
@@ -267,6 +271,16 @@ func validateRouterURL(routerURL string) error {
 		return fmt.Errorf("%q must be an http:// or https:// URL", routerURL)
 	}
 	return nil
+}
+
+// isLegacyRouterHTTPSPort reports whether routerURL explicitly points at
+// atenet-router's plain HTTPS port (443) rather than its CONNECT listener (8444).
+func isLegacyRouterHTTPSPort(routerURL string) bool {
+	u, err := url.Parse(routerURL)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && u.Port() == "443" && strings.Contains(strings.ToLower(u.Hostname()), "atenet-router")
 }
 
 // describeStore summarizes a store connection string for logs. It parses the

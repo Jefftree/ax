@@ -67,8 +67,9 @@ All Control API traffic goes through this package. It encapsulates:
 Why it matters: tasks never get a Service/Ingress. Every request to a task is
 proxied by the **atenet router**, which picks the target from the
 `ate-target-actor` header and resumes a suspended actor on demand
-(`docs/networking.md`). `ax ssh` port-forwards to `svc/atenet-router` on 443
-(mTLS) and falls back to 80.
+(`docs/networking.md`). Plain requests on port 443 reach the workload on port
+80; `ax-server` and `ax ssh` reach `ax-runner` on `v1alpha1.DefaultRunnerPort`
+(8098) over `svc/atenet-router`'s mTLS CONNECT listener on port 8444.
 
 ## 4. Testing against Substrate
 
@@ -135,7 +136,8 @@ instead. No mocking library is in `go.mod`.
 - Actors come from shared profile templates, so the runner learns its work
   by push: after `ResumeActor`, ax-server POSTs the Task (and its Workspace)
   to `v1alpha1.RunnerTaskPath`, or a Workspace to a setup actor at
-  `v1alpha1.RunnerSetupPath`, on port 80 (`internal/controller/actorhttp.go`),
+  `v1alpha1.RunnerSetupPath`, on `v1alpha1.DefaultRunnerPort` (8098) via
+  `atenet-router`'s CONNECT listener (`:8444`, `internal/controller/actorhttp.go`),
   for a task on every resume. The push blocks until workspace setup finishes
   and (for a task) its command has started, replying `200` on success, `500`
   with the reason on failure, `409` on conflict,
@@ -171,8 +173,9 @@ instead. No mocking library is in `go.mod`.
   name (`runner/env.go`). It sets no API key variable, because tools choose a
   provider by which key is set: a task sets its own placeholders in
   `spec.env`. A Gateway's spec is never passed into the sandbox.
-- Readiness: Substrate probes the runner on port 80 (`/healthz`, `/readyz`,
-  served by `internal/metadata`); `/readyz` is 503 until a static runner's
+- Readiness: Substrate probes the runner on `v1alpha1.DefaultRunnerPort` (8098;
+  `/healthz`, `/readyz`, served by `internal/metadata`), leaving port 80 free
+  for the workload; `/readyz` is 503 until a static runner's
   workspace is materialized, or 200 immediately when waiting for a push
   (`docs/sandbox.md`, `docs/runner.md`).
 - Workspace snapshot tags: `SuspendActor` defaults to asynchronous snapshot

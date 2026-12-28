@@ -40,13 +40,31 @@ func TestValidateRouterURL(t *testing.T) {
 		routerURL string
 		wantErr   bool
 	}{
-		{routerURL: "https://atenet-router.ate-system.svc.cluster.local:443"},
+		{routerURL: "https://atenet-router.ate-system.svc.cluster.local:8444"},
 		{routerURL: "http://127.0.0.1:8080"},
 		{routerURL: "", wantErr: true},
-		{routerURL: "atenet-router.ate-system.svc.cluster.local:443", wantErr: true},
+		{routerURL: "atenet-router.ate-system.svc.cluster.local:8444", wantErr: true},
 	} {
 		if err := validateRouterURL(tt.routerURL); (err != nil) != tt.wantErr {
 			t.Errorf("validateRouterURL(%q) = %v, want error: %v", tt.routerURL, err, tt.wantErr)
+		}
+	}
+}
+
+func TestIsLegacyRouterHTTPSPort(t *testing.T) {
+	for _, tt := range []struct {
+		routerURL string
+		want      bool
+	}{
+		{routerURL: "https://atenet-router.ate-system.svc.cluster.local:443", want: true},
+		{routerURL: "https://atenet-router.ate-system.svc:443", want: true},
+		{routerURL: "https://atenet-router.ate-system.svc.cluster.local:8444", want: false},
+		{routerURL: "https://atenet-router.ate-system.svc.cluster.local", want: false},
+		{routerURL: "https://custom-proxy.example.com:443", want: false},
+		{routerURL: "http://atenet-router.ate-system.svc.cluster.local:443", want: false},
+	} {
+		if got := isLegacyRouterHTTPSPort(tt.routerURL); got != tt.want {
+			t.Errorf("isLegacyRouterHTTPSPort(%q) = %v, want %v", tt.routerURL, got, tt.want)
 		}
 	}
 }

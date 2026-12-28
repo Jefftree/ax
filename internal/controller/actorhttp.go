@@ -17,13 +17,18 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/ax/internal/tunnel"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"go.yaml.in/yaml/v4"
 )
@@ -41,22 +46,36 @@ var errSetupFailed = errors.New("workspace setup failed")
 // is set. Retrying does not help.
 var errNoRouter = errors.New("router URL is not set")
 
-// actorRequest sends an HTTP request to port 80 of a running actor through
-// atenet-router (routerURL), the only way into an actor, with the
-// ate-target-actor header. It returns the status code and the start of the
+// actorRequest sends an HTTP request to v1alpha1.DefaultRunnerPort of a running
+// actor through atenet-router's CONNECT listener (routerURL), leaving port 80
+// free for the task workload. It returns the status code and the start of the
 // response body.
-func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace, actor, method, path string, body []byte) (int, string, error) {
+func actorRequest(ctx context.Context, routerTLS *tls.Config, routerURL, atespace, actor, method, path string, body []byte) (int, string, error) {
 	if routerURL == "" {
 		return 0, "", errNoRouter
 	}
-	req, err := http.NewRequestWithContext(ctx, method, routerURL+path, bytes.NewReader(body))
+	targetActor := atespace + "/" + actor
+	targetHost := net.JoinHostPort(actor, strconv.Itoa(v1alpha1.DefaultRunnerPort))
+	reqURL := (&url.URL{Scheme: "http", Host: targetHost, Path: path}).String()
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(body))
 	if err != nil {
 		return 0, "", err
 	}
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/yaml")
 	}
-	req.Header.Set("ate-target-actor", atespace+"/"+actor)
+	// Each push gets a fresh CONNECT tunnel (DisableKeepAlives) so retries never
+	// reuse a closed tunnel and distinct actors or atespaces never share a pool.
+	transport := &http.Transport{
+		DisableKeepAlives:     true,
+		ExpectContinueTimeout: time.Second,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			return tunnel.DialRouterConnect(dialCtx, routerURL, routerTLS, targetActor, v1alpha1.DefaultRunnerPort)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -68,14 +87,15 @@ func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace,
 
 // pushToRunner posts body to path on the actor's runner and waits for the
 // runner to complete the pushed work. It retries transient errors (network
-// failures, 502/503/504) every interval until the runner replies or ctx is
-// done, or fails at once with errNoRouter when the router's address is unset.
-// A 4xx reply (bad body or different work) and a 500 reply (runner-reported
-// setup or start failure, returned wrapping errSetupFailed) are returned without
-// retrying.
-func pushToRunner(ctx context.Context, client *http.Client, routerURL, atespace, actor, path string, body []byte, interval time.Duration) error {
+// failures, 5xx CONNECT or HTTP responses) every interval until the runner
+// replies or ctx is done, or fails at once with errNoRouter when the router's
+// address is unset. A 4xx CONNECT rejection, a 4xx runner reply (bad body or
+// different work), and a 500 reply (runner-reported setup or start failure,
+// returned wrapping errSetupFailed) are returned without retrying.
+func pushToRunner(ctx context.Context, routerTLS *tls.Config, routerURL, atespace, actor, path string, body []byte, interval time.Duration) error {
 	for {
-		code, reply, err := actorRequest(ctx, client, routerURL, atespace, actor, http.MethodPost, path, body)
+		code, reply, err := actorRequest(ctx, routerTLS, routerURL, atespace, actor, http.MethodPost, path, body)
+		var connectErr *tunnel.ConnectRejectedError
 		switch {
 		case err == nil && code >= 200 && code < 300:
 			return nil
@@ -84,6 +104,8 @@ func pushToRunner(ctx context.Context, client *http.Client, routerURL, atespace,
 		case err == nil && code >= 400 && code < 500:
 			return fmt.Errorf("runner rejected %s: HTTP %d: %s", path, code, reply)
 		case errors.Is(err, errNoRouter):
+			return err
+		case errors.As(err, &connectErr) && connectErr.StatusCode >= 400 && connectErr.StatusCode < 500:
 			return err
 		case err == nil:
 			err = fmt.Errorf("HTTP %d: %s", code, reply)

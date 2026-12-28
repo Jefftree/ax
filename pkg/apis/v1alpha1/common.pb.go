@@ -347,7 +347,7 @@ type Profile struct {
 	// image and resources. Because AX does not synthesize or mutate a
 	// user-supplied template, it must already satisfy the AX sandbox contract
 	// (ax-runner-volume mounted read-only at /opt/ax with /opt/ax/ax-runner as
-	// entrypoint, HTTP /readyz wakeup probe on port 80, durable /workspace
+	// entrypoint, HTTP /readyz wakeup probe on port 8098, durable /workspace
 	// volume, and the egress-trust-bundle SystemInfo mount at
 	// /run/ate/egress-trust-bundle/trust-bundle.pem when outbound HTTPS
 	// traverses a Gateway).

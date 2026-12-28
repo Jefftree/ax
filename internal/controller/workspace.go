@@ -18,10 +18,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
@@ -115,20 +115,21 @@ type SetupRunner interface {
 }
 
 // HTTPSetupRunner is the SetupRunner ax-server uses: it pushes the Workspace to
-// the runner's v1alpha1.RunnerSetupPath on port 80 through atenet-router and
-// waits for the blocking push to reply with the outcome.
+// the runner's v1alpha1.RunnerSetupPath on v1alpha1.DefaultRunnerPort through
+// atenet-router's CONNECT listener and waits for the blocking push to reply
+// with the outcome.
 type HTTPSetupRunner struct {
-	client    *http.Client
+	routerTLS *tls.Config
 	routerURL string
 	// PollInterval is how often transient push failures are retried.
 	PollInterval time.Duration
 }
 
 // NewHTTPSetupRunner returns an HTTPSetupRunner with default settings that
-// reaches runners through atenet-router at routerURL.
+// reaches runners through atenet-router's CONNECT listener at routerURL.
 func NewHTTPSetupRunner(routerURL string) *HTTPSetupRunner {
 	return &HTTPSetupRunner{
-		client:       newProbeHTTPClient(),
+		routerTLS:    RouterTLSConfig(),
 		routerURL:    routerURL,
 		PollInterval: workspaceReadyPollInterval,
 	}
@@ -140,7 +141,7 @@ func (h *HTTPSetupRunner) RunSetup(ctx context.Context, atespace, actor string, 
 	if err != nil {
 		return fmt.Errorf("encoding workspace: %w", err)
 	}
-	return pushToRunner(ctx, h.client, h.routerURL, atespace, actor, v1alpha1.RunnerSetupPath, body, h.PollInterval)
+	return pushToRunner(ctx, h.routerTLS, h.routerURL, atespace, actor, v1alpha1.RunnerSetupPath, body, h.PollInterval)
 }
 
 // WorkspaceStore reads the stored Workspace record under a shared Workspace

@@ -40,11 +40,38 @@ const (
 	liveBundleSelector    = "podcert.ate.dev/canarying=live"
 	routerServerName      = "atenet-router.ate-system.svc"
 
+	inClusterServiceDNSCAFile      = "/run/servicedns-ca/trust-bundle.pem"
+	inClusterPodIdentityBundleFile = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
+
 	// routerCertExpiry is how long before its NotAfter a client
 	// certificate is treated as expired, so it is not used for a connection
 	// that outlives it.
 	routerCertExpiry = 1 * time.Minute
 )
+
+// InClusterRouterTLSConfig returns the mTLS configuration for dialing
+// atenet-router from inside a cluster pod carrying the projected servicedns CA
+// and podidentity client certificate bundles.
+func InClusterRouterTLSConfig() *tls.Config {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: routerServerName,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := tls.LoadX509KeyPair(inClusterPodIdentityBundleFile, inClusterPodIdentityBundleFile)
+			if err != nil {
+				return &tls.Certificate{}, nil
+			}
+			return &cert, nil
+		},
+	}
+	if caBytes, err := os.ReadFile(inClusterServiceDNSCAFile); err == nil {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(caBytes) {
+			tlsCfg.RootCAs = pool
+		}
+	}
+	return tlsCfg
+}
 
 type cachedRouterTLS struct {
 	ClusterFingerprint string    `json:"cluster_fingerprint,omitempty"`

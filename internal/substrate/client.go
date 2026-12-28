@@ -343,7 +343,7 @@ func BuildActorTemplate(atespace, name, image, runnerVolumeImage string, envMap 
 			WakeupProbe: &ateapipb.WakeupProbe{
 				HttpGet: &ateapipb.HttpGetAction{
 					Path: "/readyz",
-					Port: 80,
+					Port: v1alpha1.DefaultRunnerPort,
 				},
 			},
 			SecurityContext: &ateapipb.SecurityContext{

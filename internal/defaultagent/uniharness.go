@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,15 +34,14 @@ import (
 	"github.com/google/ax/internal/metadata"
 	"github.com/google/ax/internal/model"
 	"github.com/google/ax/internal/store"
+	"github.com/google/ax/internal/tunnel"
 	"github.com/google/ax/internal/uniharness/session"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	gmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -125,8 +126,8 @@ type UniharnessOptions struct {
 	// Image is the digest-pinned container image containing uniharness
 	// (Dockerfile.uniharness).
 	Image string
-	// RouterURL is the atenet-router base URL (for example
-	// https://atenet-router.ate-system.svc.cluster.local:443). Ignored when
+	// RouterURL is the atenet-router CONNECT base URL (for example
+	// https://atenet-router.ate-system.svc.cluster.local:8444). Ignored when
 	// DialActor is set.
 	RouterURL string
 	// RouterTLS is the TLS configuration used when RouterURL is https://.
@@ -266,30 +267,17 @@ func (s *UniharnessServer) recoverSession(ctx context.Context, space, id string)
 }
 
 func newRouterDialer(routerURL string, tlsCfg *tls.Config) ActorDialer {
-	useTLS := strings.HasPrefix(routerURL, "https://")
-	target := strings.TrimPrefix(strings.TrimPrefix(routerURL, "https://"), "http://")
 	return func(_ context.Context, atespace, taskName string) (v1alpha1.AgentServiceClient, func(), error) {
-		if target == "" {
+		if routerURL == "" {
 			return nil, nil, status.Error(codes.FailedPrecondition, "router URL is not configured")
 		}
-		creds := insecure.NewCredentials()
-		if useTLS {
-			if tlsCfg != nil {
-				creds = credentials.NewTLS(tlsCfg.Clone())
-			} else {
-				creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
-			}
-		}
 		targetActor := atespace + "/" + taskName
-		conn, err := grpc.NewClient(target,
-			grpc.WithTransportCredentials(creds),
-			grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				ctx = gmetadata.AppendToOutgoingContext(ctx, "ate-target-actor", targetActor)
-				return invoker(ctx, method, req, reply, cc, opts...)
-			}),
-			grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-				ctx = gmetadata.AppendToOutgoingContext(ctx, "ate-target-actor", targetActor)
-				return streamer(ctx, desc, cc, method, opts...)
+		destination := net.JoinHostPort(taskName, strconv.Itoa(v1alpha1.DefaultRunnerPort))
+		conn, err := grpc.NewClient(
+			"passthrough:///"+destination,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return tunnel.DialRouterConnect(ctx, routerURL, tlsCfg, targetActor, v1alpha1.DefaultRunnerPort)
 			}),
 		)
 		if err != nil {

@@ -41,14 +41,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// readyRunnerURL is the URL of a runner, shared by the tests, that
-// completes every push with 200 OK.
+// readyRunnerURL is the URL of a fake CONNECT router backed by a runner,
+// shared by the tests, that completes every push with 200 OK.
 var readyRunnerURL = sync.OnceValue(func() string {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+v1alpha1.RunnerTaskPath, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	return httptest.NewServer(mux).URL
+	backend := httptest.NewServer(mux)
+	return newConnectRouterServer(backend.Listener.Addr().String(), nil).URL
 })
 
 type mockControlServer struct {
@@ -784,6 +785,7 @@ func TestTaskManager_WorkspaceReady(t *testing.T) {
 	})
 	runnerSrv := httptest.NewServer(httpMux)
 	defer runnerSrv.Close()
+	routerURL := startConnectRouter(t, runnerSrv.Listener.Addr().String(), nil)
 
 	mockSrv := &mockControlServer{}
 	grpcServer := grpc.NewServer()
@@ -799,7 +801,7 @@ func TestTaskManager_WorkspaceReady(t *testing.T) {
 
 	manager := controller.NewTaskManager(client)
 	manager.WorkspaceReadyTimeout = 200 * time.Millisecond
-	manager.RouterURL = runnerSrv.URL
+	manager.RouterURL = routerURL
 
 	task := &v1alpha1.Task{
 		ApiVersion: v1alpha1.APIVersion,
@@ -844,7 +846,7 @@ func TestTaskManager_WorkspaceReady(t *testing.T) {
 		t.Fatalf("Resume with an unreachable runner = %v, want a transient error", err)
 	}
 	assertCondition(t, task, "WorkspaceReady", "True", v1alpha1.ReasonSetupComplete)
-	manager.RouterURL = runnerSrv.URL
+	manager.RouterURL = routerURL
 	if got := len(mockSrv.actorTemplates); got != 1 {
 		t.Fatalf("readiness updates and suspend/resume created %d templates, want 1", got)
 	}
@@ -889,6 +891,7 @@ func TestTaskManager_ResumeTaskPush(t *testing.T) {
 	})
 	runnerSrv := httptest.NewServer(httpMux)
 	defer runnerSrv.Close()
+	routerURL := startConnectRouter(t, runnerSrv.Listener.Addr().String(), nil)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -908,7 +911,7 @@ func TestTaskManager_ResumeTaskPush(t *testing.T) {
 	defer client.Close()
 	manager := controller.NewTaskManager(client)
 	manager.WorkspaceReadyTimeout = 2 * time.Second
-	manager.RouterURL = runnerSrv.URL
+	manager.RouterURL = routerURL
 
 	newTask := func(name string) *v1alpha1.Task {
 		return &v1alpha1.Task{
@@ -1014,7 +1017,7 @@ func startPushRunner(t *testing.T) string {
 			t.Error("runner did not stop")
 		}
 	})
-	return "http://" + net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
+	return startConnectRouter(t, net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), nil)
 }
 
 // A task whose command cannot be started (a typo in spec.commands) must not

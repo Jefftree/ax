@@ -18,13 +18,13 @@ The control plane does not run `spec.commands` as the container entrypoint. It a
 | `spec.env` entries | Each one set directly in the container environment |
 | Volume | A durable directory mounted at `/workspace` |
 | CA bundle | `/run/ate/egress-trust-bundle/trust-bundle.pem`: the CA certificates to trust for outbound TLS, including the egress gateway's |
-| Readiness probe | `GET /readyz` on port 80 |
+| Readiness probe | `GET /readyz` on port 8098 |
 
 A template named in `spec.profile.ateTemplate` is used as it is, so it must provide all of this itself, with your runner as its command (see [Workspace fields](manifests.md#workspace-fields)).
 
 ## How the task reaches the runner
 
-Tasks that share a profile share one Agent Substrate template, so the container starts without knowing which task it runs. Once the actor is running, the AX server pushes the work to port 80:
+Tasks that share a profile share one Agent Substrate template, so the container starts without knowing which task it runs. Once the actor is running, the AX server pushes the work to port 8098 over the router's CONNECT tunnel (leaving port 80 free for the task workload):
 
 | Request | Body | Sent to |
 |---|---|---|
@@ -48,14 +48,14 @@ The `/workspace` volume is what survives suspend and resume. Agent Substrate sna
 
 ## What a runner must do
 
-**Serve HTTP on port 80.** Both Agent Substrate and the AX server probe the container on this port. The paths that matter:
+**Serve HTTP on port 8098.** Both Agent Substrate and the AX server probe the container on this port, leaving port 80 free for the task workload. The paths that matter:
 
 | Path | Behavior |
 |---|---|
 | `/healthz` | Return `200` as soon as the runner is alive. |
 | `/readyz` | Return `200` once the runner can take a push (or, when started with a static task, once the workspace is ready). Agent Substrate probes this. |
 
-**Serve metadata on loopback.** These endpoints are for your command, so serve them on a loopback address (the default runner uses `127.0.0.1:8099`) and pass that base URL as `AX_METADATA_URL`. Don't serve them on port 80.
+**Serve metadata on loopback.** These endpoints are for your command, so serve them on a loopback address (the default runner uses `127.0.0.1:8099`) and pass that base URL as `AX_METADATA_URL`. Don't serve them on port 8098.
 
 | Path | Behavior |
 |---|---|
@@ -72,7 +72,7 @@ The `/workspace` volume is what survives suspend and resume. Agent Substrate sna
 
 **Shut down cleanly on `SIGTERM`.** Stop and suspend both deliver `SIGTERM` to PID 1. Forward it to the command's process group, wait a bounded grace period, then `SIGKILL` whatever is left. Flush anything the agent needs to survive a resume before you exit.
 
-**Serve guest services only when asked.** When `spec.debug` is true, the runner should also serve the [Agent Substrate guest services](https://github.com/agent-substrate/env) over gRPC on port 80, multiplexed with the HTTP endpoints using `h2c`. This is what `ax ssh` connects to. When `spec.debug` is false, leave them off. They allow arbitrary process execution and file access inside the sandbox, and `ax ssh` refuses to connect to a task that has not opted in.
+**Serve guest services only when asked.** When `spec.debug` is true, the runner should also serve the [Agent Substrate guest services](https://github.com/agent-substrate/env) over gRPC on port 8098, multiplexed with the HTTP endpoints using `h2c`. This is what `ax ssh` connects to. When `spec.debug` is false, leave them off. They allow arbitrary process execution and file access inside the sandbox, and `ax ssh` refuses to connect to a task that has not opted in.
 
 ## The default runner
 
@@ -120,7 +120,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// AwaitPush serves port 80 and waits for the AX server to push the task.
+	// AwaitPush serves port 8098 and waits for the AX server to push the task.
 	err := runner.Run(ctx, runner.Config{
 		AwaitPush: true,
 		OnCommandExit: func(exit runner.CommandExit) {
@@ -177,10 +177,10 @@ Once the image is built, the fastest end-to-end check is a task with `debug: tru
 
 - Started as the command of your template
 - Accepts synchronous `POST /runner/v1alpha1/task` (and `/runner/v1alpha1/setup`) pushes, blocking until workspace setup completes and the task command has started
-- Serves `/healthz` and `/readyz` on port 80, with `/readyz` returning `200` once ready to take a push (or, for a static task, once the workspace is ready)
+- Serves `/healthz` and `/readyz` on port 8098, with `/readyz` returning `200` once ready to take a push (or, for a static task, once the workspace is ready)
 - Serves the metadata endpoints on loopback only, at `AX_METADATA_URL`
 - Prepares the workspace exactly once across restarts and resumes, at its path
 - Starts `spec.commands` in the workspace with `AX_METADATA_URL`, `AX_WORKSPACE` and `spec.env`
 - Keeps running after the command exits
 - Forwards `SIGTERM` to the command's process group and exits after a grace period
-- Serves guest gRPC services on port 80 only when `spec.debug` is true
+- Serves guest gRPC services on port 8098 only when `spec.debug` is true

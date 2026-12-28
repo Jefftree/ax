@@ -50,7 +50,7 @@ spec:
             - "--substrate-authority=api.ate-system.svc"
             - "--substrate-token-file=/var/run/secrets/ateapi/token"
             - "--substrate-ca-file=/run/servicedns-ca/trust-bundle.pem"
-            - "--router-url=https://atenet-router.ate-system.svc.cluster.local:443"
+            - "--router-url=https://atenet-router.ate-system.svc.cluster.local:8444"
           envFrom:
             - configMapRef:
                 name: ax-otel-config

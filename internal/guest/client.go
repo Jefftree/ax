@@ -20,14 +20,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/google/ax/internal/tunnel"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
@@ -39,24 +41,13 @@ type Client struct {
 	filesystem ateenvv1alpha.FileSystemServiceClient
 }
 
-// Dial connects to the guest daemon at the specified target, optionally injecting
-// the 'ate-target-actor' metadata header on all calls (required when routing via atenet-router).
+// Dial connects directly to the guest daemon at target over plaintext gRPC,
+// optionally injecting the 'ate-target-actor' metadata header on all calls.
 func Dial(target string, targetActor string) (*Client, error) {
-	return DialTLS(target, targetActor, nil)
-}
-
-// DialTLS connects to the guest daemon at the specified target using TLS when
-// tlsConfig is non-nil (or plaintext otherwise), optionally injecting the
-// 'ate-target-actor' metadata header on all calls.
-func DialTLS(target string, targetActor string, tlsConfig *tls.Config) (*Client, error) {
 	target = strings.TrimPrefix(target, "http://")
 	target = strings.TrimPrefix(target, "https://")
 
-	creds := insecure.NewCredentials()
-	if tlsConfig != nil {
-		creds = credentials.NewTLS(tlsConfig)
-	}
-	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	if targetActor != "" {
 		dialOpts = append(dialOpts,
 			grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
@@ -73,6 +64,36 @@ func DialTLS(target string, targetActor string, tlsConfig *tls.Config) (*Client,
 	conn, err := grpc.NewClient(target, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("connecting to guest at %s: %w", target, err)
+	}
+
+	return &Client{
+		grpcConn:   conn,
+		process:    ateenvv1alpha.NewProcessServiceClient(conn),
+		filesystem: ateenvv1alpha.NewFileSystemServiceClient(conn),
+	}, nil
+}
+
+// DialConnect connects to the guest daemon on port inside targetActor through
+// atenet-router's CONNECT listener at routerAddr. The outer tunnel uses TLS
+// when routerAddr is https:// or (for bare host:port) tlsConfig is non-nil;
+// gRPC runs over h2c inside the established tunnel.
+func DialConnect(routerAddr, targetActor string, port int, tlsConfig *tls.Config) (*Client, error) {
+	actorHost := "actor"
+	if _, name, ok := strings.Cut(targetActor, "/"); ok && name != "" {
+		actorHost = name
+	} else if targetActor != "" {
+		actorHost = targetActor
+	}
+	destination := net.JoinHostPort(actorHost, strconv.Itoa(port))
+	conn, err := grpc.NewClient(
+		"passthrough:///"+destination,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return tunnel.DialRouterConnect(ctx, routerAddr, tlsConfig, targetActor, port)
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("connecting to guest via router %s: %w", routerAddr, err)
 	}
 
 	return &Client{

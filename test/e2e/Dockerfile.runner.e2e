@@ -49,4 +49,3 @@ COPY bin/linux_${TARGETARCH:-amd64}/ax-server /usr/local/bin/ax-server
 COPY --chmod=0755 test/e2e/agy /usr/local/bin/agy
 
 WORKDIR /workspace
-EXPOSE 80

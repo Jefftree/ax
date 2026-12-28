@@ -6,27 +6,31 @@ The header value is `<atespace>/<task>`. AX always names a task's actor after th
 
 ## From inside the cluster
 
-Use the Service DNS name and add the header. This is exactly how AX polls a task's readiness.
+Plain HTTPS requests to port 443 on `atenet-router` are delivered to port 80 inside the task container, where your workload can serve its own HTTP or gRPC API. Use the Service DNS name and add the `ate-target-actor` header (with your pod's mTLS client certificate):
 
 ```bash
 curl -H "ate-target-actor: default/task123" \
-  http://atenet-router.ate-system.svc.cluster.local/readyz
+  https://atenet-router.ate-system.svc.cluster.local/
 ```
+
+To reach a port other than 80 (such as `ax-runner`'s internal port 8098), open an HTTP `CONNECT` tunnel through the router's CONNECT-TLS listener on port 8444 with `ate-target-actor` on the outer `CONNECT` request.
 
 ## From your machine
 
-Port-forward the router, then talk to it the same way.
+Use `kubectl ate proxy actor` (or port-forward `svc/atenet-router` port 443 for port 80, or port 8444 for CONNECT tunneling):
 
 ```bash
-kubectl -n ate-system port-forward svc/atenet-router 8001:80
-curl -H "ate-target-actor: default/task123" http://localhost:8001/readyz
+kubectl ate proxy actor task123 8001:80 -a default
+curl http://localhost:8001/
 ```
 
 ## gRPC request routing
 
-Send the header as outgoing metadata under the lowercase key. This is what `ax ssh` does to reach the guest services.
+Send the header as outgoing metadata under the lowercase key when calling a workload gRPC service on port 80 through port 443:
 
 ```go
 ctx = metadata.AppendToOutgoingContext(ctx, "ate-target-actor", "default/task123")
 resp, err := client.SomeMethod(ctx, req)
 ```
+
+`ax ssh` reaches the runner's guest gRPC services on port 8098 by tunneling `h2c` over `CONNECT` on port 8444.

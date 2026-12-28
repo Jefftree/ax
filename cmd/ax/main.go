@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -1184,55 +1185,36 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 func dialGuest(targetActor, kubeContext, axNamespace string) (*guest.Client, func(), error) {
 	// 1. Connect directly to ATENET_ROUTER_ADDR when set (e.g. in-cluster).
 	if routerAddr := os.Getenv("ATENET_ROUTER_ADDR"); routerAddr != "" {
-		addr := strings.TrimPrefix(strings.TrimPrefix(routerAddr, "http://"), "https://")
-		client, err := guest.Dial(addr, targetActor)
+		var tlsCfg *tls.Config
+		if strings.HasPrefix(strings.ToLower(routerAddr), "https://") {
+			tlsCfg = tunnel.InClusterRouterTLSConfig()
+		}
+		client, err := guest.DialConnect(routerAddr, targetActor, v1alpha1.DefaultRunnerPort, tlsCfg)
 		if err != nil {
-			return nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", addr, err)
+			return nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", routerAddr, err)
 		}
 		return client, nil, nil
 	}
 
-	// 2. Connect via Substrate atenet-router in ate-system (mTLS on 443, falling back to port 80).
+	// 2. Connect via Substrate atenet-router in ate-system (mTLS CONNECT on 8444).
 	if axNamespace == "" {
 		axNamespace = v1alpha1.DefaultSystemNamespace
 	}
-	client, cleanup, setupErr, dialErr := dialRouterTLS(targetActor, kubeContext, axNamespace)
-	if dialErr != nil {
-		return nil, nil, dialErr
-	}
-	if client != nil {
-		return client, cleanup, nil
-	}
-
-	localPort, cleanup, err := tunnel.PortForward(context.Background(), ensureKubectl, kubeContext, "ate-system", "svc/atenet-router", 80)
+	tlsCfg, err := tunnel.RouterTLSConfig(context.Background(), ensureKubectl, kubeContext, axNamespace, "ax-server")
 	if err != nil {
-		return nil, nil, fmt.Errorf("establishing port-forward to atenet-router: %w (%v)", err, setupErr)
+		return nil, nil, fmt.Errorf("configuring mTLS for atenet-router: %w", err)
+	}
+	localPort, cleanup, err := tunnel.PortForward(context.Background(), ensureKubectl, kubeContext, "ate-system", "svc/atenet-router", tunnel.RouterConnectPort)
+	if err != nil {
+		return nil, nil, fmt.Errorf("establishing port-forward to atenet-router:%d: %w", tunnel.RouterConnectPort, err)
 	}
 	routerEndpoint := fmt.Sprintf("127.0.0.1:%d", localPort)
-	client, err = guest.Dial(routerEndpoint, targetActor)
+	client, err := guest.DialConnect(routerEndpoint, targetActor, v1alpha1.DefaultRunnerPort, tlsCfg)
 	if err != nil {
 		cleanup()
 		return nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", routerEndpoint, err)
 	}
 	return client, cleanup, nil
-}
-
-func dialRouterTLS(targetActor, kubeContext, axNamespace string) (client *guest.Client, cleanup func(), setupErr, dialErr error) {
-	tlsCfg, err := tunnel.RouterTLSConfig(context.Background(), ensureKubectl, kubeContext, axNamespace, "ax-server")
-	if err != nil {
-		return nil, nil, fmt.Errorf("mTLS setup error: %w", err), nil
-	}
-	localPort, cleanup, err := tunnel.PortForward(context.Background(), ensureKubectl, kubeContext, "ate-system", "svc/atenet-router", 443)
-	if err != nil {
-		return nil, nil, fmt.Errorf("port 443 forward error: %w", err), nil
-	}
-	routerEndpoint := fmt.Sprintf("127.0.0.1:%d", localPort)
-	client, err = guest.DialTLS(routerEndpoint, targetActor, tlsCfg)
-	if err != nil {
-		cleanup()
-		return nil, nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", routerEndpoint, err)
-	}
-	return client, cleanup, nil, nil
 }
 
 // interruptExitWindow is how soon a second Ctrl-C must follow the first to end

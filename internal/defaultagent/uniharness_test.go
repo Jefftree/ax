@@ -16,15 +16,22 @@ package defaultagent
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/metadata"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
+	"github.com/google/ax/internal/tunnel"
 	uharness "github.com/google/ax/internal/uniharness/harness"
 	userver "github.com/google/ax/internal/uniharness/server"
 	usession "github.com/google/ax/internal/uniharness/session"
@@ -639,5 +646,101 @@ func TestRejectedCompaction(t *testing.T) {
 	sendInput(t, srv, id, "first")
 	if events := idleEvents(t, srv, id); len(events) != 4 || events[2].GetOutput().GetText() != "echo:first" {
 		t.Fatalf("events: %v", events)
+	}
+}
+
+func TestNewRouterDialer_OverTLSConnect(t *testing.T) {
+	// Exercise the real production path: newRouterDialer -> TLS HTTP/1.1 CONNECT
+	// -> metadata.Server (h2c AgentService reverse proxy) -> uniharness gRPC.
+	harnessAddr := startTestUniharness(t)
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerPort := probeLis.Addr().(*net.TCPAddr).Port
+	_ = probeLis.Close()
+
+	metaSrv := metadata.NewServer(runnerPort, nil, nil, metadata.ServerOptions{
+		AgentServiceAddr: harnessAddr,
+	})
+	if err := metaSrv.Start(); err != nil {
+		t.Fatalf("starting metadata server: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = metaSrv.Stop(ctx)
+	})
+
+	runnerAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(runnerPort))
+	var (
+		mu       sync.Mutex
+		gotHost  string
+		gotActor string
+	)
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
+			return
+		}
+		mu.Lock()
+		gotHost = r.Host
+		gotActor = r.Header.Get(tunnel.TargetActorHeader)
+		mu.Unlock()
+
+		upstream, err := net.Dial("tcp", runnerAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		clientConn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		go func() {
+			defer clientConn.Close()
+			defer upstream.Close()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _, _ = io.Copy(upstream, rw) }()
+			go func() { defer wg.Done(); _, _ = io.Copy(clientConn, upstream) }()
+			wg.Wait()
+		}()
+	}))
+	t.Cleanup(proxy.Close)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(proxy.Certificate())
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    roots,
+	}
+
+	st := memory.NewStore()
+	tasks := newFakeTaskLifecycle()
+	srv := NewUniharnessServer(st, tasks, UniharnessOptions{
+		Image:        "localhost:5001/uniharness@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		RouterURL:    proxy.URL,
+		RouterTLS:    tlsCfg,
+		PollInterval: 20 * time.Millisecond,
+	})
+	t.Cleanup(srv.Close)
+
+	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	sendInput(t, srv, id, "via-connect")
+	events := idleEvents(t, srv, id)
+	if len(events) != 4 || events[2].GetOutput().GetText() != "echo:via-connect" {
+		t.Fatalf("events over CONNECT = %v, want echo:via-connect", events)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantHost := net.JoinHostPort(SessionTaskName(id), strconv.Itoa(v1alpha1.DefaultRunnerPort))
+	wantActor := "default/" + SessionTaskName(id)
+	if gotHost != wantHost || gotActor != wantActor {
+		t.Errorf("CONNECT saw host=%q actor=%q, want %q %q", gotHost, gotActor, wantHost, wantActor)
 	}
 }

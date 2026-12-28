@@ -17,9 +17,14 @@ package guest_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +32,9 @@ import (
 
 	envguest "github.com/agent-substrate/env/guest"
 	"github.com/google/ax/internal/guest"
+	"github.com/google/ax/internal/metadata"
+	"github.com/google/ax/internal/tunnel"
+	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
 // startGuest serves the real guest services on a local port and returns a
@@ -236,5 +244,112 @@ func TestExecForwardsSignals(t *testing.T) {
 	}
 	if code != 130 {
 		t.Errorf("exit code = %d, want 130 (killed by SIGINT)", code)
+	}
+}
+
+func TestDialConnect_ExecOverTLSConnect(t *testing.T) {
+	// Start a real metadata.Server with debug guest services on a free non-80 port,
+	// fronted by a TLS HTTP/1.1 CONNECT proxy mimicking atenet-router:8444.
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerPort := probeLis.Addr().(*net.TCPAddr).Port
+	_ = probeLis.Close()
+
+	task := &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "ssh-task"},
+		Spec:     &v1alpha1.TaskSpec{Debug: true},
+	}
+	metaSrv := metadata.NewServer(runnerPort, task, nil, metadata.ServerOptions{
+		WorkspacePath: t.TempDir(),
+		LogDir:        t.TempDir(),
+	})
+	if err := metaSrv.Start(); err != nil {
+		t.Fatalf("starting metadata server: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = metaSrv.Stop(ctx)
+	})
+
+	runnerAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(runnerPort))
+	var (
+		mu       sync.Mutex
+		gotHost  string
+		gotActor string
+	)
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
+			return
+		}
+		mu.Lock()
+		gotHost = r.Host
+		gotActor = r.Header.Get(tunnel.TargetActorHeader)
+		mu.Unlock()
+
+		upstream, err := net.Dial("tcp", runnerAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		clientConn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		go func() {
+			defer clientConn.Close()
+			defer upstream.Close()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(upstream, rw)
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(clientConn, upstream)
+			}()
+			wg.Wait()
+		}()
+	}))
+	defer proxy.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(proxy.Certificate())
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    roots,
+	}
+
+	client, err := guest.DialConnect(proxy.Listener.Addr().String(), "default/ssh-task", runnerPort, tlsCfg)
+	if err != nil {
+		t.Fatalf("DialConnect: %v", err)
+	}
+	defer client.Close()
+
+	var stdout bytes.Buffer
+	code, err := client.Exec(execContext(t), guest.ExecOptions{
+		Command: []string{"cat"},
+		Stdin:   strings.NewReader("tunneled-guest-ok\n"),
+		Stdout:  &stdout,
+	})
+	if err != nil {
+		t.Fatalf("Exec over CONNECT: %v", err)
+	}
+	if code != 0 || stdout.String() != "tunneled-guest-ok\n" {
+		t.Fatalf("Exec = (code %d, stdout %q), want (0, %q)", code, stdout.String(), "tunneled-guest-ok\n")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantHost := net.JoinHostPort("ssh-task", strconv.Itoa(runnerPort))
+	if gotHost != wantHost || gotActor != "default/ssh-task" {
+		t.Errorf("CONNECT saw host=%q actor=%q, want %q %q", gotHost, gotActor, wantHost, "default/ssh-task")
 	}
 }
