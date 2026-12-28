@@ -336,6 +336,9 @@ func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest
 	defer unlock()
 
 	// Mark the task with delete_time while actor cleanup is in progress.
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{Atespace: atespace, Name: req.Name}
 	}
@@ -350,6 +353,17 @@ func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest
 	return &emptypb.Empty{}, nil
 }
 
+const (
+	// taskLifecycleTimeout bounds a detached Substrate suspend, resume, or
+	// delete transition so caller cancellation cannot abort it mid-flight
+	// while still bounding how long a task lock is held.
+	taskLifecycleTimeout = 10 * time.Minute
+
+	// taskStatusUpdateTimeout bounds the detached store commit and final actor
+	// read after a Substrate lifecycle mutation succeeds.
+	taskStatusUpdateTimeout = 10 * time.Second
+)
+
 func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskRequest) (*v1alpha1.Task, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
@@ -362,18 +376,30 @@ func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskReque
 	}
 	defer unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
 	}
-	if err := s.taskManager.Suspend(ctx, task); err != nil {
+
+	// Detach from caller cancellation once the task lock is held so a client
+	// disconnect or deadline cannot abort Substrate checkpointing or drop the
+	// follow-up status write.
+	opCtx, cancelOp := context.WithTimeout(context.WithoutCancel(ctx), taskLifecycleTimeout)
+	defer cancelOp()
+	if err := s.taskManager.Suspend(opCtx, task); err != nil {
 		return nil, substrateError(err, "suspending task on substrate")
 	}
-	if err := s.clearStoredTaskState(ctx, task); err != nil {
+
+	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), taskStatusUpdateTimeout)
+	defer cancelStatus()
+	if err := s.clearStoredTaskState(statusCtx, task); err != nil {
 		return nil, err
 	}
 
 	// Report the actor as it is now, as GetTask would.
-	s.applyActor(ctx, task)
+	s.applyActor(statusCtx, task)
 	return task, nil
 }
 
@@ -397,16 +423,47 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	if err != nil {
 		return nil, err
 	}
-	if err := s.taskManager.Resume(ctx, task, ws); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+
+	// Detach Substrate actor recovery and resume from caller cancellation so a
+	// client disconnect cannot abort a restore mid-flight.
+	opCtx, cancelOp := context.WithTimeout(context.WithoutCancel(ctx), taskLifecycleTimeout)
+	defer cancelOp()
+	workerIP, err := s.taskManager.ResumeActor(opCtx, task)
+	if err != nil {
 		slog.Error("resuming task on substrate failed", "atespace", atespace, "task", req.Name, "error", err)
 		return nil, substrateError(err, "resuming task on substrate")
 	}
-	if err := s.clearStoredTaskState(ctx, task); err != nil {
-		return nil, err
+
+	// Keep the runner push bound to the caller's context so canceling a slow or
+	// blocked push aborts promptly and releases the task lock while the runner
+	// continues setup in the background.
+	pushErr := s.taskManager.PushTask(ctx, task, ws, workerIP)
+
+	// Commit stored state (clearing delete_time after the actor resumed and
+	// persisting WorkspaceReady when the push succeeded) on a detached context
+	// so a late caller cancel cannot drop it.
+	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), taskStatusUpdateTimeout)
+	defer cancelStatus()
+	if err := s.clearStoredTaskState(statusCtx, task); err != nil {
+		if pushErr != nil {
+			slog.Warn("persisting task state after failed runner push", "atespace", atespace, "task", req.Name, "error", err)
+		} else {
+			return nil, err
+		}
+	}
+	if pushErr != nil {
+		slog.Error("resuming task on substrate failed", "atespace", atespace, "task", req.Name, "error", pushErr)
+		if errors.Is(pushErr, context.Canceled) {
+			return nil, status.Errorf(codes.Canceled, "resuming task on substrate: %v", pushErr)
+		}
+		return nil, substrateError(pushErr, "resuming task on substrate")
 	}
 
 	// Report the actor as it is now, as GetTask would.
-	s.applyActor(ctx, task)
+	s.applyActor(statusCtx, task)
 	return task, nil
 }
 
@@ -577,11 +634,15 @@ func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
 }
 
 // deleteTask removes a task's actor and templates from Substrate, then its
-// record from the store. It returns a gRPC status error.
+// record from the store. Once DeleteTime is persisted, actor cleanup and record
+// removal run on bounded detached contexts so caller cancellation does not
+// leave the task stranded in Terminating. It returns a gRPC status error.
 func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 	atespace := task.GetMetadata().GetAtespace()
 	name := task.GetMetadata().GetName()
-	if err := s.taskManager.DeleteTask(ctx, task); err != nil {
+	opCtx, cancelOp := context.WithTimeout(context.WithoutCancel(ctx), taskLifecycleTimeout)
+	defer cancelOp()
+	if err := s.taskManager.DeleteTask(opCtx, task); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return status.Error(codes.Canceled, err.Error())
 		}
@@ -593,7 +654,9 @@ func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 		}
 		return status.Errorf(codes.Internal, "cleaning up substrate resources for task %s/%s: %v", atespace, name, err)
 	}
-	if err := s.store.DeleteTask(ctx, atespace, name); err != nil {
+	storeCtx, cancelStore := context.WithTimeout(context.WithoutCancel(ctx), taskStatusUpdateTimeout)
+	defer cancelStore()
+	if err := s.store.DeleteTask(storeCtx, atespace, name); err != nil {
 		return status.Errorf(codes.Internal, "deleting task record: %v", err)
 	}
 	return nil

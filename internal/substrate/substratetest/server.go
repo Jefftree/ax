@@ -53,16 +53,20 @@ type Server struct {
 
 	client *substrate.Client
 
-	mu               sync.Mutex
-	atespaces        map[string]*ateapipb.Atespace
-	templates        map[string]*ateapipb.ActorTemplate // by atespace/name
-	actors           map[string]*ateapipb.Actor         // by atespace/name
-	egressPolicies   map[string]*ateapipb.EgressPolicy  // by the actor's atespace/name
-	tags             map[string]*ateapipb.Tag           // by atespace/name
-	errs             Errors
-	onDeleteActor    func()
-	deleteActorCalls int
-	deleteTagCalls   int
+	mu                sync.Mutex
+	atespaces         map[string]*ateapipb.Atespace
+	templates         map[string]*ateapipb.ActorTemplate // by atespace/name
+	actors            map[string]*ateapipb.Actor         // by atespace/name
+	egressPolicies    map[string]*ateapipb.EgressPolicy  // by the actor's atespace/name
+	tags              map[string]*ateapipb.Tag           // by atespace/name
+	errs              Errors
+	onDeleteActor     func()
+	onSuspendActor    func(context.Context)
+	onResumeActor     func(context.Context)
+	deleteActorCalls  int
+	suspendActorCalls int
+	resumeActorCalls  int
+	deleteTagCalls    int
 }
 
 // NewServer starts a Server with nothing in it. It stops when the test ends.
@@ -111,6 +115,22 @@ func (s *Server) SetOnDeleteActor(fn func()) {
 	s.onDeleteActor = fn
 }
 
+// SetOnSuspendActor makes fn run at the start of every SuspendActor call
+// without s.mu held.
+func (s *Server) SetOnSuspendActor(fn func(context.Context)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSuspendActor = fn
+}
+
+// SetOnResumeActor makes fn run at the start of every ResumeActor call without
+// s.mu held.
+func (s *Server) SetOnResumeActor(fn func(context.Context)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onResumeActor = fn
+}
+
 // SetActor stores a copy of actor, replacing any actor of the same name, as
 // Substrate might change an actor on its own.
 func (s *Server) SetActor(actor *ateapipb.Actor) {
@@ -157,6 +177,20 @@ func (s *Server) DeleteActorCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.deleteActorCalls
+}
+
+// SuspendActorCalls returns how many SuspendActor calls s has received.
+func (s *Server) SuspendActorCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspendActorCalls
+}
+
+// ResumeActorCalls returns how many ResumeActor calls s has received.
+func (s *Server) ResumeActorCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resumeActorCalls
 }
 
 // SetTag stores a copy of tag, replacing any tag of the same name.
@@ -309,7 +343,18 @@ func (s *Server) CreateActor(_ context.Context, req *ateapipb.CreateActorRequest
 	return proto.Clone(actor).(*ateapipb.Actor), nil
 }
 
-func (s *Server) SuspendActor(_ context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
+func (s *Server) SuspendActor(ctx context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
+	s.mu.Lock()
+	s.suspendActorCalls++
+	onSuspend := s.onSuspendActor
+	s.mu.Unlock()
+	if onSuspend != nil {
+		onSuspend(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.errs.SuspendActor != nil {
@@ -323,7 +368,18 @@ func (s *Server) SuspendActor(_ context.Context, req *ateapipb.SuspendActorReque
 	return &ateapipb.SuspendActorResponse{}, nil
 }
 
-func (s *Server) ResumeActor(_ context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error) {
+func (s *Server) ResumeActor(ctx context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error) {
+	s.mu.Lock()
+	s.resumeActorCalls++
+	onResume := s.onResumeActor
+	s.mu.Unlock()
+	if onResume != nil {
+		onResume(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.errs.ResumeActor != nil {
@@ -353,13 +409,16 @@ func (s *Server) RevertActor(_ context.Context, req *ateapipb.RevertActorRequest
 // DeleteActor removes the actor at once, so the client's follow-up GetActor
 // finds it gone without polling. The SetOnDeleteActor callback runs without
 // s.mu held, so it may call s or block.
-func (s *Server) DeleteActor(_ context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
+func (s *Server) DeleteActor(ctx context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
 	s.mu.Lock()
 	s.deleteActorCalls++
 	onDelete, delErr := s.onDeleteActor, s.errs.DeleteActor
 	s.mu.Unlock()
 	if onDelete != nil {
 		onDelete()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
 	}
 
 	s.mu.Lock()

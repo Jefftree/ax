@@ -20,11 +20,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1854,4 +1856,350 @@ func TestDeleteWorkspaceAndGateway_UseIndexWithoutFullScan(t *testing.T) {
 	if !slices.Equal(spy.indexLimits, []int64{1, 1}) {
 		t.Fatalf("indexed lookup limits = %v, want [1 1]", spy.indexLimits)
 	}
+}
+
+type ctxCheckingTaskStore struct {
+	store.Store
+	beforeUpdateStatus func()
+}
+
+func (s *ctxCheckingTaskStore) SaveTask(ctx context.Context, task *v1alpha1.Task) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.SaveTask(ctx, task)
+}
+
+func (s *ctxCheckingTaskStore) UpdateTaskStatus(ctx context.Context, atespace, name string, st *v1alpha1.TaskStatus) error {
+	if s.beforeUpdateStatus != nil {
+		s.beforeUpdateStatus()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.UpdateTaskStatus(ctx, atespace, name, st)
+}
+
+func (s *ctxCheckingTaskStore) DeleteTask(ctx context.Context, atespace, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.DeleteTask(ctx, atespace, name)
+}
+
+type cancelOnGetWorkspaceStore struct {
+	store.Store
+	onGet func()
+}
+
+func (s *cancelOnGetWorkspaceStore) GetWorkspace(ctx context.Context, atespace, name string) (*v1alpha1.Workspace, error) {
+	if s.onGet != nil {
+		s.onGet()
+	}
+	return s.Store.GetWorkspace(ctx, atespace, name)
+}
+
+// Substrate actor transitions (SuspendActor, ResumeActor, DeleteActor after
+// DeleteTime is persisted) and follow-up status/delete writes run on detached
+// contexts so caller cancellation cannot corrupt actor state or drop status
+// commits. The runner push stays bound to the caller's context so a canceled
+// push aborts and releases the task lock promptly.
+func TestServer_LifecycleDetachesCallerCancelMidRPC(t *testing.T) {
+	bg := t.Context()
+
+	t.Run("ResumeTask completes ResumeActor and clears delete_time on mid-ResumeActor cancel", func(t *testing.T) {
+		readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer readySrv.Close()
+
+		sub := substratetest.NewServer(t)
+		st := &ctxCheckingTaskStore{Store: memory.NewStore()}
+		mgr := newTestTaskManager(sub)
+		mgr.RouterURL = readySrv.URL
+		srv := server.NewServer(st, mgr)
+
+		if _, err := srv.CreateTask(bg, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "resume-mid-rpc"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+
+		// Set delete_time via a failed DeleteTask so we also verify
+		// clearStoredTaskState runs on a detached context after ResumeActor.
+		sub.SetErrors(substratetest.Errors{DeleteActor: status.Error(codes.Internal, "delete boom")})
+		if _, err := srv.DeleteTask(bg, &v1alpha1.DeleteTaskRequest{Name: "resume-mid-rpc"}); err == nil {
+			t.Fatal("expected DeleteTask to fail")
+		}
+		sub.SetErrors(substratetest.Errors{})
+
+		reqCtx, cancel := context.WithCancel(bg)
+		defer cancel()
+		sub.SetOnResumeActor(func(rpcCtx context.Context) {
+			cancel()
+			// Wait briefly so gRPC propagates any linked cancellation into rpcCtx.
+			select {
+			case <-rpcCtx.Done():
+			case <-time.After(50 * time.Millisecond):
+			}
+		})
+
+		_, err := srv.ResumeTask(reqCtx, &v1alpha1.ResumeTaskRequest{Name: "resume-mid-rpc"})
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("ResumeTask after mid-ResumeActor cancel = %v, want Canceled from runner push", err)
+		}
+
+		// ResumeActor still completed on Substrate and clearStoredTaskState
+		// persisted the cleared delete_time despite the canceled caller context.
+		actor, ok := sub.Actor("default", "resume-mid-rpc")
+		if !ok || actor.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_RUNNING {
+			t.Fatalf("Substrate actor = (%v, %v), want RUNNING", actor, ok)
+		}
+		stored, err := st.GetTask(bg, "default", "resume-mid-rpc")
+		if err != nil {
+			t.Fatalf("store.GetTask: %v", err)
+		}
+		if stored.GetMetadata().GetDeleteTime() != nil {
+			t.Errorf("stored delete_time = %v, want nil (cleared on detached statusCtx)", stored.GetMetadata().GetDeleteTime())
+		}
+
+		// A follow-up ResumeTask reconnects to the running actor and finishes push.
+		sub.SetOnResumeActor(nil)
+		resumed, err := srv.ResumeTask(bg, &v1alpha1.ResumeTaskRequest{Name: "resume-mid-rpc"})
+		if err != nil {
+			t.Fatalf("follow-up ResumeTask: %v", err)
+		}
+		if ready := readyCondition(resumed); ready.GetStatus() != "True" || ready.GetReason() != v1alpha1.ReasonTaskRunning {
+			t.Errorf("follow-up Ready = %v, want True/TaskRunning", ready)
+		}
+	})
+
+	t.Run("ResumeTask aborts blocked runner push on caller cancel and releases lock promptly", func(t *testing.T) {
+		pushStarted := make(chan struct{}, 1)
+		unblock := make(chan struct{})
+		var firstPush atomic.Bool
+		firstPush.Store(true)
+
+		runnerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if firstPush.Swap(false) {
+				pushStarted <- struct{}{}
+				select {
+				case <-r.Context().Done():
+				case <-unblock:
+				}
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer runnerSrv.Close()
+		defer close(unblock)
+
+		sub := substratetest.NewServer(t)
+		st := &ctxCheckingTaskStore{Store: memory.NewStore()}
+		mgr := newTestTaskManager(sub)
+		mgr.RouterURL = runnerSrv.URL
+		mgr.WorkspaceReadyTimeout = 30 * time.Second
+		srv := server.NewServer(st, mgr)
+
+		if _, err := srv.CreateTask(bg, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "resume-blocked-push"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+
+		reqCtx, cancel := context.WithCancel(bg)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := srv.ResumeTask(reqCtx, &v1alpha1.ResumeTaskRequest{Name: "resume-blocked-push"})
+			errCh <- err
+		}()
+
+		<-pushStarted
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if status.Code(err) != codes.Canceled {
+				t.Fatalf("ResumeTask canceled during blocked push = %v, want Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ResumeTask did not abort blocked runner push promptly after caller cancel")
+		}
+
+		// The task lock must already be released so a follow-up ResumeTask
+		// reconnects immediately without waiting for WorkspaceReadyTimeout.
+		retryCtx, retryCancel := context.WithTimeout(bg, 2*time.Second)
+		defer retryCancel()
+		resumed, err := srv.ResumeTask(retryCtx, &v1alpha1.ResumeTaskRequest{Name: "resume-blocked-push"})
+		if err != nil {
+			t.Fatalf("follow-up ResumeTask after cancel: %v", err)
+		}
+		if ready := readyCondition(resumed); ready.GetStatus() != "True" {
+			t.Errorf("follow-up Ready = %v, want True", ready)
+		}
+	})
+
+	t.Run("ResumeTask persists WorkspaceReady if caller cancels after runner push succeeds", func(t *testing.T) {
+		readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer readySrv.Close()
+
+		sub := substratetest.NewServer(t)
+		reqCtx, cancel := context.WithCancel(bg)
+		defer cancel()
+		st := &ctxCheckingTaskStore{
+			Store:              memory.NewStore(),
+			beforeUpdateStatus: cancel,
+		}
+		mgr := newTestTaskManager(sub)
+		mgr.RouterURL = readySrv.URL
+		srv := server.NewServer(st, mgr)
+
+		if _, err := srv.CreateTask(bg, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "resume-late-cancel"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+
+		resumed, err := srv.ResumeTask(reqCtx, &v1alpha1.ResumeTaskRequest{Name: "resume-late-cancel"})
+		if err != nil {
+			t.Fatalf("ResumeTask with late cancel before status write: %v", err)
+		}
+		if ready := readyCondition(resumed); ready.GetStatus() != "True" {
+			t.Errorf("returned Ready = %v, want True", ready)
+		}
+		got, err := srv.GetTask(bg, &v1alpha1.GetTaskRequest{Name: "resume-late-cancel"})
+		if err != nil {
+			t.Fatalf("GetTask: %v", err)
+		}
+		if ready := readyCondition(got); got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING || ready.GetStatus() != "True" {
+			t.Errorf("persisted GetTask = (state=%v, Ready=%v), want RUNNING with Ready=True", got.GetStatus().GetState(), ready)
+		}
+	})
+
+	t.Run("SuspendTask survives caller cancel during SuspendActor", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		st := &ctxCheckingTaskStore{Store: memory.NewStore()}
+		srv := server.NewServer(st, newTestTaskManager(sub))
+
+		if _, err := srv.CreateTask(bg, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "suspend-mid-rpc"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		if _, err := srv.ResumeTask(bg, &v1alpha1.ResumeTaskRequest{Name: "suspend-mid-rpc"}); err != nil {
+			t.Fatalf("ResumeTask: %v", err)
+		}
+
+		reqCtx, cancel := context.WithCancel(bg)
+		defer cancel()
+		sub.SetOnSuspendActor(func(rpcCtx context.Context) {
+			cancel()
+			select {
+			case <-rpcCtx.Done():
+			case <-time.After(50 * time.Millisecond):
+			}
+		})
+
+		suspended, err := srv.SuspendTask(reqCtx, &v1alpha1.SuspendTaskRequest{Name: "suspend-mid-rpc"})
+		if err != nil {
+			t.Fatalf("SuspendTask after mid-RPC caller cancel: %v", err)
+		}
+		if suspended.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+			t.Errorf("returned state = %v, want SUSPENDED", suspended.GetStatus().GetState())
+		}
+		actor, ok := sub.Actor("default", "suspend-mid-rpc")
+		if !ok || actor.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+			t.Errorf("Substrate actor = (%v, %v), want SUSPENDED", actor, ok)
+		}
+	})
+
+	t.Run("DeleteTask finishes Substrate and store delete after DeleteTime is persisted", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		st := &ctxCheckingTaskStore{Store: memory.NewStore()}
+		srv := server.NewServer(st, newTestTaskManager(sub))
+
+		if _, err := srv.CreateTask(bg, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "delete-mid-rpc"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+
+		reqCtx, cancel := context.WithCancel(bg)
+		defer cancel()
+		sub.SetOnDeleteActor(func() {
+			cancel()
+			time.Sleep(50 * time.Millisecond)
+		})
+
+		if _, err := srv.DeleteTask(reqCtx, &v1alpha1.DeleteTaskRequest{Name: "delete-mid-rpc"}); err != nil {
+			t.Fatalf("DeleteTask after mid-DeleteActor caller cancel: %v", err)
+		}
+		if _, ok := sub.Actor("default", "delete-mid-rpc"); ok {
+			t.Error("expected Substrate actor to be deleted")
+		}
+		if _, err := srv.GetTask(bg, &v1alpha1.GetTaskRequest{Name: "delete-mid-rpc"}); status.Code(err) != codes.NotFound {
+			t.Errorf("GetTask after DeleteTask = %v, want NotFound", err)
+		}
+	})
+
+	t.Run("cancel before mutation starts aborts without calling Substrate", func(t *testing.T) {
+		sub := substratetest.NewServer(t)
+		mem := memory.NewStore()
+		var cancelMidRead func()
+		st := &cancelOnGetWorkspaceStore{
+			Store: &ctxCheckingTaskStore{Store: mem},
+			onGet: func() {
+				if cancelMidRead != nil {
+					cancelMidRead()
+				}
+			},
+		}
+		srv := server.NewServer(st, newTestTaskManager(sub))
+
+		if _, err := srv.CreateWorkspace(bg, &v1alpha1.CreateWorkspaceRequest{Workspace: &v1alpha1.Workspace{
+			Metadata: &v1alpha1.ObjectMeta{Name: "ws"},
+		}}); err != nil {
+			t.Fatalf("CreateWorkspace: %v", err)
+		}
+		if _, err := srv.CreateTask(bg, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "pre-cancel"},
+			Spec: &v1alpha1.TaskSpec{
+				Profile:   &v1alpha1.Profile{Image: "alpine"},
+				Workspace: &v1alpha1.WorkspaceRef{Name: "ws"},
+			},
+		}}); err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+
+		// Already-canceled context fails at lock acquisition before touching Substrate.
+		canceledCtx, cancelNow := context.WithCancel(bg)
+		cancelNow()
+		suspBefore := sub.SuspendActorCalls()
+		if _, err := srv.SuspendTask(canceledCtx, &v1alpha1.SuspendTaskRequest{Name: "pre-cancel"}); status.Code(err) != codes.Aborted {
+			t.Errorf("SuspendTask(canceled) = %v, want Aborted", err)
+		}
+		if sub.SuspendActorCalls() != suspBefore {
+			t.Errorf("SuspendActorCalls = %d, want %d", sub.SuspendActorCalls(), suspBefore)
+		}
+
+		// Context canceled after lock acquisition (during fetchWorkspace) returns
+		// Canceled before detaching into ResumeActor.
+		reqCtx, cancel := context.WithCancel(bg)
+		cancelMidRead = cancel
+		resBefore := sub.ResumeActorCalls()
+		if _, err := srv.ResumeTask(reqCtx, &v1alpha1.ResumeTaskRequest{Name: "pre-cancel"}); status.Code(err) != codes.Canceled {
+			t.Errorf("ResumeTask(canceled before mutation) = %v, want Canceled", err)
+		}
+		if sub.ResumeActorCalls() != resBefore {
+			t.Errorf("ResumeActorCalls = %d, want %d", sub.ResumeActorCalls(), resBefore)
+		}
+	})
 }

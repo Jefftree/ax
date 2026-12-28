@@ -314,25 +314,31 @@ func (m *TaskManager) recoverActor(ctx context.Context, atespace, actorName stri
 	return nil
 }
 
-// Resume reverts a crashed actor to its last snapshot, resumes the task's
-// actor, and pushes the task to its runner (v1alpha1.RunnerTaskPath), blocking
-// up to WorkspaceReadyTimeout for the runner to set up the task's workspace and
-// start the task, recording the result in the WorkspaceReady condition. A
-// runner that does not finish in time fails with a transient DeadlineExceeded
-// error (substrate.IsTransientError): resuming again reconnects to any
-// in-progress setup or repeats the push.
-func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+// ResumeActor reverts a crashed actor to its last snapshot and resumes the
+// task's actor on Substrate, returning the assigned worker IP.
+func (m *TaskManager) ResumeActor(ctx context.Context, task *v1alpha1.Task) (string, error) {
 	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
 	if err := m.recoverActor(ctx, atespace, actorName); err != nil {
-		return err
+		return "", err
 	}
 
 	// Resume the Actor to activate container execution.
 	slog.Info("resuming actor on Substrate worker", "actor", actorName)
 	_, workerIP, err := m.client.ResumeActor(ctx, atespace, actorName)
 	if err != nil {
-		return fmt.Errorf("resuming actor: %w", err)
+		return "", fmt.Errorf("resuming actor: %w", err)
 	}
+	return workerIP, nil
+}
+
+// PushTask pushes the task and its bound workspace to the running actor's
+// runner (v1alpha1.RunnerTaskPath), blocking up to WorkspaceReadyTimeout or
+// until ctx is canceled, and records the result in the WorkspaceReady
+// condition. A runner that does not finish in time fails with a transient
+// DeadlineExceeded error (substrate.IsTransientError): resuming again
+// reconnects to any in-progress setup or repeats the push.
+func (m *TaskManager) PushTask(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, workerIP string) error {
+	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
 
 	// The actor runs from a template shared by every task with its profile, so
 	// the runner learns which task it runs from this push. A runner restored
@@ -392,6 +398,16 @@ func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alp
 	)
 
 	return nil
+}
+
+// Resume reverts a crashed actor to its last snapshot, resumes the task's
+// actor, and pushes the task to its runner.
+func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+	workerIP, err := m.ResumeActor(ctx, task)
+	if err != nil {
+		return err
+	}
+	return m.PushTask(ctx, task, ws, workerIP)
 }
 
 // conditionTrue reports whether the task currently has the given condition with status True.
