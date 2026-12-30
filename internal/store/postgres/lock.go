@@ -186,22 +186,31 @@ func (s *Store) ttlMillis() int64 {
 // makeUnlock starts lease renewal for an acquired lock and returns an
 // idempotent function that stops renewal and releases the lock.
 func (s *Store) makeUnlock(key, token string) func() {
-	renewCtx, cancelRenew := context.WithCancel(context.Background())
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return func() {}
+	}
+	renewCtx, cancelRenew := context.WithCancel(s.closeCtx)
 	done := make(chan struct{})
-	go func() {
+	s.renewWG.Go(func() {
 		defer close(done)
 		s.renew(renewCtx, key, token)
-	}()
+	})
+	s.mu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			cancelRenew()
 			<-done
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if s.closeCtx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(s.closeCtx, 5*time.Second)
 			defer cancel()
 			_, err := s.pool.Exec(ctx, `DELETE FROM locks WHERE key = $1 AND token = $2`, key, token)
-			if err != nil {
+			if err != nil && s.closeCtx.Err() == nil {
 				// The lease will expire on its own after LockTTL.
 				slog.Warn("releasing lock", "key", key, "error", err)
 			}

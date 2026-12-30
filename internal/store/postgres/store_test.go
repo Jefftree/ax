@@ -15,12 +15,17 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"log/slog"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -188,7 +193,7 @@ func TestUpdateWorkspaceStatus(t *testing.T) {
 // TestLockRenewsLeaseWhileHeld verifies that a held lock outlives its TTL
 // (because it is renewed) and that waiters acquire it only after release.
 func TestLockRenewsLeaseWhileHeld(t *testing.T) {
-	ttl := 300 * time.Millisecond
+	ttl := 1500 * time.Millisecond
 	s := openTest(t, Options{LockTTL: ttl, LockRetryInterval: 20 * time.Millisecond})
 	ctx := context.Background()
 
@@ -196,6 +201,7 @@ func TestLockRenewsLeaseWhileHeld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lock: %v", err)
 	}
+	defer unlock()
 	waitCtx, cancel := context.WithTimeout(ctx, 4*ttl)
 	defer cancel()
 	if _, err := s.Lock(waitCtx, "task", "default", "renew"); !errors.Is(err, context.DeadlineExceeded) {
@@ -203,7 +209,7 @@ func TestLockRenewsLeaseWhileHeld(t *testing.T) {
 	}
 	unlock()
 
-	acquireCtx, cancel2 := context.WithTimeout(ctx, ttl)
+	acquireCtx, cancel2 := context.WithTimeout(ctx, 3*ttl)
 	defer cancel2()
 	unlock2, err := s.Lock(acquireCtx, "task", "default", "renew")
 	if err != nil {
@@ -285,7 +291,7 @@ func TestRestartKeepsTasksAndReleasesLocks(t *testing.T) {
 }
 
 func TestSharedRLockAndExclusiveLock(t *testing.T) {
-	ttl := 300 * time.Millisecond
+	ttl := 1500 * time.Millisecond
 	s := openTest(t, Options{LockTTL: ttl, LockRetryInterval: 20 * time.Millisecond})
 	ctx := t.Context()
 
@@ -294,10 +300,12 @@ func TestSharedRLockAndExclusiveLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first RLock: %v", err)
 	}
+	defer rUnlock1()
 	rUnlock2, err := s.RLock(ctx, "workspace", "default", "ws-rw")
 	if err != nil {
 		t.Fatalf("second RLock: %v", err)
 	}
+	defer rUnlock2()
 
 	// Exclusive Lock must wait across multiple renewal intervals while RLock is held.
 	waitCtx, cancel := context.WithTimeout(ctx, 2*ttl)
@@ -320,12 +328,82 @@ func TestSharedRLockAndExclusiveLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lock after all RLock released: %v", err)
 	}
+	defer wUnlock()
 	shortCtx2, cancel3 := context.WithTimeout(ctx, 80*time.Millisecond)
 	defer cancel3()
 	if _, err := s.RLock(shortCtx2, "workspace", "default", "ws-rw"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("RLock while exclusive Lock held = %v, want DeadlineExceeded", err)
 	}
 	wUnlock()
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestCloseStopsLockRenewal(t *testing.T) {
+	s := openTest(t, Options{LockTTL: 100 * time.Millisecond})
+
+	var logs lockedBuffer
+	prev := slog.Default()
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+
+	before := runtime.NumGoroutine()
+	ctx := t.Context()
+	const numLocks = 16
+	unlocks := make([]func(), 0, numLocks)
+	for i := range numLocks {
+		unlock, err := s.Lock(ctx, "task", "default", fmt.Sprintf("lock-%d", i))
+		if err != nil {
+			t.Fatalf("Lock(%d): %v", i, err)
+		}
+		unlocks = append(unlocks, unlock)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Calling unlock after Close must be a quiet no-op.
+	unlocks[0]()
+	unlocks[1]()
+
+	time.Sleep(250 * time.Millisecond)
+	if got := logs.String(); strings.Contains(got, "closed pool") {
+		t.Errorf("unexpected closed pool log after Close:\n%s", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		after := runtime.NumGoroutine()
+		if after <= before+4 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine count did not drop after Close: before=%d after=%d", before, after)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/ax/internal/lock"
@@ -56,6 +57,13 @@ type Options struct {
 type Store struct {
 	pool *pgxpool.Pool
 	opts Options
+
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+
+	mu      sync.Mutex
+	closed  bool
+	renewWG sync.WaitGroup
 }
 
 var (
@@ -89,7 +97,13 @@ func Open(ctx context.Context, connURL string, opts Options) (*Store, error) {
 		}
 		return nil, err
 	}
-	return &Store{pool: pool, opts: opts}, nil
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	return &Store{
+		pool:        pool,
+		opts:        opts,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+	}, nil
 }
 
 // Migrate applies the schema migrations that the database at connURL does not
@@ -120,8 +134,13 @@ func connect(ctx context.Context, connURL string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// Close closes all connections.
+// Close stops active lock renewals and closes all connections.
 func (s *Store) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.closeCancel()
+	s.mu.Unlock()
+	s.renewWG.Wait()
 	s.pool.Close()
 	return nil
 }
