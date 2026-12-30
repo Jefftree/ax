@@ -855,26 +855,9 @@ func TestE2E_LauncherDoneAcrossSuspendResume(t *testing.T) {
 			doneFile := axDir + "/task-done"
 			runsFile := axDir + "/e2e-launcher-runs"
 
-			// 1. Wait for the launcher to run as UID 1000 and write $AX_OUTPUT_FILE.
-			var output string
+			// 1. Wait for ax-runner to record <wsPath>/.ax/task-done after the
+			// launcher exits 0.
 			if err := poll(30*time.Second, 250*time.Millisecond, func() error {
-				out, err := env.runAX(ns, "ssh", task, "--", "cat", outputFile)
-				if err != nil {
-					return fmt.Errorf("%w: %s", err, out)
-				}
-				if strings.TrimSpace(out) == "" {
-					return fmt.Errorf("output file is still empty")
-				}
-				output = out
-				return nil
-			}); err != nil {
-				t.Fatalf("launcher did not write %s: %v", outputFile, err)
-			}
-			assertContains(t, "launcher output", output, "uid=1000", "goal="+goal, "session="+session)
-
-			// 2. Wait for ax-runner to record <wsPath>/.ax/task-done after
-			// the launcher exits 0, and hand .ax back to UID 1000.
-			if err := poll(15*time.Second, 250*time.Millisecond, func() error {
 				out, err := env.runAX(ns, "ssh", task, "--", "test", "-s", doneFile)
 				if err != nil {
 					return fmt.Errorf("%w: %s", err, out)
@@ -884,6 +867,14 @@ func TestE2E_LauncherDoneAcrossSuspendResume(t *testing.T) {
 				diag, _ := env.runAX(ns, "ssh", task, "--", "ls", "-la", tc.wsPath, axDir)
 				t.Fatalf("ax-runner did not record %s: %v\n%s", doneFile, err, diag)
 			}
+
+			// 2. Verify the launcher wrote $AX_OUTPUT_FILE as UID 1000 and
+			// ax-runner handed .ax back to UID 1000.
+			output, err := env.runAX(ns, "ssh", task, "--", "cat", outputFile)
+			if err != nil {
+				t.Fatalf("reading launcher output %s: %v\n%s", outputFile, err, output)
+			}
+			assertContains(t, "launcher output", output, "uid=1000", "goal="+goal, "session="+session)
 			if owner := strings.TrimSpace(env.ssh(t, ns, task, "stat -c '%u:%g' "+axDir)); owner != "1000:1000" {
 				t.Fatalf("owner of %s = %q, want 1000:1000", axDir, owner)
 			}
