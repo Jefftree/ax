@@ -641,3 +641,100 @@ func TestRejectedCompaction(t *testing.T) {
 		t.Fatalf("events: %v", events)
 	}
 }
+
+type failCreateClient struct {
+	v1alpha1.AgentServiceClient
+	fail func(context.Context) error
+}
+
+func (c failCreateClient) CreateSession(ctx context.Context, req *v1alpha1.CreateSessionRequest, opts ...grpc.CallOption) (*v1alpha1.Session, error) {
+	if err := c.fail(ctx); err != nil {
+		return nil, err
+	}
+	return c.AgentServiceClient.CreateSession(ctx, req, opts...)
+}
+
+func TestEnsureRemoteSessionRetryInternal(t *testing.T) {
+	internalErr := status.Error(codes.Internal, "server closed the stream without sending trailers")
+	wrapDial := func(srv *UniharnessServer, fail func(context.Context) error) {
+		dial := srv.dial
+		srv.dial = func(ctx context.Context, space, name string) (v1alpha1.AgentServiceClient, func(), error) {
+			client, closeFn, err := dial(ctx, space, name)
+			return failCreateClient{client, fail}, closeFn, err
+		}
+	}
+
+	t.Run("transient", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+		var attempts atomic.Int32
+		wrapDial(srv, func(context.Context) error {
+			if attempts.Add(1) <= 2 {
+				return internalErr
+			}
+			return nil
+		})
+		id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+		sendInput(t, srv, id, "hello")
+		events := idleEvents(t, srv, id)
+		if attempts.Load() != 3 || len(events) != 4 || events[2].GetOutput().GetText() != "echo:hello" {
+			t.Fatalf("attempts=%d, events=%v", attempts.Load(), events)
+		}
+	})
+
+	t.Run("permanent", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+		srv.startupTimeout = 500 * time.Millisecond
+		var attempts atomic.Int32
+		wrapDial(srv, func(context.Context) error {
+			attempts.Add(1)
+			return internalErr
+		})
+		id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+		_, err := srv.SendEvents(t.Context(), &v1alpha1.SendEventsRequest{
+			SessionId: id,
+			Event:     &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "hello"}},
+		})
+		if status.Code(err) != codes.Internal || attempts.Load() < 2 {
+			t.Fatalf("SendEvents = %v after %d attempts, want Internal after >=2", err, attempts.Load())
+		}
+	})
+
+	t.Run("deadline_during_retry", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+		srv.startupTimeout = 500 * time.Millisecond
+		var attempts atomic.Int32
+		wrapDial(srv, func(ctx context.Context) error {
+			if attempts.Add(1) == 1 {
+				return internalErr
+			}
+			<-ctx.Done()
+			return status.FromContextError(ctx.Err()).Err()
+		})
+		id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+		_, err := srv.SendEvents(t.Context(), &v1alpha1.SendEventsRequest{
+			SessionId: id,
+			Event:     &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "hello"}},
+		})
+		if status.Code(err) != codes.Internal || attempts.Load() != 2 {
+			t.Fatalf("SendEvents = %v after %d attempts, want Internal after 2", err, attempts.Load())
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		wrapDial(srv, func(context.Context) error {
+			cancel()
+			return internalErr
+		})
+		id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+		_, err := srv.SendEvents(ctx, &v1alpha1.SendEventsRequest{
+			SessionId: id,
+			Event:     &v1alpha1.SendEventsRequest_Input{Input: &v1alpha1.InputEvent{Text: "hello"}},
+		})
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("SendEvents = %v, want Canceled", err)
+		}
+	})
+}

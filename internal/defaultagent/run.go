@@ -164,6 +164,7 @@ func (s *UniharnessServer) run(ctx context.Context, space, id string, compact bo
 func (s *UniharnessServer) ensureRemoteSession(ctx context.Context, client v1alpha1.AgentServiceClient, id string, state harnessState) (*v1alpha1.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.startupTimeout)
 	defer cancel()
+	var lastErr error
 	for {
 		remote, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{SessionId: id, Model: state.Model})
 		if status.Code(err) == codes.AlreadyExists {
@@ -180,11 +181,22 @@ func (s *UniharnessServer) ensureRemoteSession(ctx context.Context, client v1alp
 				err = nil
 			}
 		}
-		if err != nil && status.Code(err) != codes.Unavailable {
+		// Stream resets and missing trailers arrive as Internal while a resumed
+		// sandbox settles. Retry them alongside Unavailable and keep the last
+		// failure if the startup timeout expires.
+		if code := status.Code(err); err != nil && code != codes.Unavailable && code != codes.Internal {
+			if lastErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) &&
+				(code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded)) {
+				return nil, lastErr
+			}
 			return nil, err
 		}
+		lastErr = err
 		select {
 		case <-ctx.Done():
+			if lastErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, lastErr
+			}
 			return nil, status.FromContextError(ctx.Err()).Err()
 		case <-time.After(200 * time.Millisecond):
 		}
