@@ -363,6 +363,8 @@ func TestParseGetArgs(t *testing.T) {
 		{args: []string{"tasks", "-o"}, wantErr: "requires a value"},
 		{args: []string{"tasks", "-o", "wide"}, wantErr: `unsupported output format "wide"`},
 		{args: []string{"tasks", "-A"}, wantErr: `unknown flag "-A"`},
+		{args: []string{"task", "demo", "extra"}, wantErr: `unexpected argument "extra"`},
+		{args: []string{"task", "demo", "-o", "json", "extra"}, wantErr: `unexpected argument "extra"`},
 		{args: []string{"-o", "json"}, wantErr: "specify resource to get"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
@@ -871,6 +873,97 @@ func TestRunDescribeShowsLiveActorUID(t *testing.T) {
 			}
 			if !strings.Contains(string(data), "Actor UID:    "+want+"\n") {
 				t.Errorf("describe output has no Actor UID %q:\n%s", want, data)
+			}
+		})
+	}
+}
+
+func TestRunDescribeValidation(t *testing.T) {
+	// Close the listener first so any dial returns a connection error rather than
+	// matching the expected validation error.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "no args", wantErr: "usage: ax describe"},
+		{name: "missing name", args: []string{"task"}, wantErr: "usage: ax describe"},
+		{name: "extra arg", args: []string{"task", "demo", "extra"}, wantErr: `unexpected argument "extra"`},
+		{name: "unknown kind", args: []string{"widget", "demo"}, wantErr: `unsupported kind "widget"`},
+		{name: "empty kind", args: []string{"", "demo"}, wantErr: "missing kind"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runDescribe(addr, "default", tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("runDescribe(%q) = %v, want error containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunDescribeKinds(t *testing.T) {
+	const atespace = "test-space"
+	s := memory.NewStore()
+	if err := s.SaveTask(t.Context(), &v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: "demo-task", Atespace: atespace}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveWorkspace(t.Context(), &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "demo-ws", Atespace: atespace}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveGateway(t.Context(), &v1alpha1.Gateway{Metadata: &v1alpha1.ObjectMeta{Name: "demo-gw", Atespace: atespace}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveModel(t.Context(), &v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: "demo-model", Atespace: atespace}}); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+	t.Cleanup(srv.Stop)
+	go func() { _ = srv.Serve(listener) }()
+
+	for _, tc := range []struct {
+		kind string
+		name string
+	}{
+		{kind: "task", name: "demo-task"},
+		{kind: "tasks", name: "demo-task"},
+		{kind: "TASKS", name: "demo-task"},
+		{kind: "workspace", name: "demo-ws"},
+		{kind: "WORKSPACES", name: "demo-ws"},
+		{kind: "gateway", name: "demo-gw"},
+		{kind: "GATEWAYS", name: "demo-gw"},
+		{kind: "model", name: "demo-model"},
+		{kind: "MODELS", name: "demo-model"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = output.Close() })
+			stdout := os.Stdout
+			os.Stdout = output
+			defer func() { os.Stdout = stdout }()
+
+			if err := runDescribe(listener.Addr().String(), atespace, []string{tc.kind, tc.name}); err != nil {
+				t.Fatalf("runDescribe(%q, %q) = %v", tc.kind, tc.name, err)
+			}
+			data, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), tc.name) {
+				t.Errorf("describe output for %s %s missing name:\n%s", tc.kind, tc.name, data)
 			}
 		})
 	}

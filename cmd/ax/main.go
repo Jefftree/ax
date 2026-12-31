@@ -505,6 +505,9 @@ func parseGetArgs(args []string) (getFlags, error) {
 	if len(flags.args) == 0 {
 		return flags, errors.New("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
 	}
+	if len(flags.args) > 2 {
+		return flags, fmt.Errorf("unexpected argument %q", flags.args[2])
+	}
 	return flags, nil
 }
 
@@ -717,7 +720,13 @@ func runDescribe(serverURL, atespace string, args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: ax describe <task|workspace|gateway|model> <name>")
 	}
-	kind := strings.ToLower(args[0])
+	if len(args) > 2 {
+		return fmt.Errorf("unexpected argument %q", args[2])
+	}
+	kind, err := normalizeKind(args[0])
+	if err != nil {
+		return err
+	}
 	name := args[1]
 
 	client, conn, err := getAXClient(serverURL)
@@ -729,7 +738,7 @@ func runDescribe(serverURL, atespace string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if kind == "model" || kind == "models" {
+	if kind == v1alpha1.KindModel {
 		m, err := client.GetModel(ctx, &v1alpha1.GetModelRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting model %q: %w", name, err)
@@ -770,7 +779,7 @@ func runDescribe(serverURL, atespace string, args []string) error {
 		return nil
 	}
 
-	if kind == "gateway" || kind == "gateways" {
+	if kind == v1alpha1.KindGateway {
 		gw, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting gateway %q: %w", name, err)
@@ -803,7 +812,7 @@ func runDescribe(serverURL, atespace string, args []string) error {
 		return nil
 	}
 
-	if kind == "workspace" || kind == "workspaces" {
+	if kind == v1alpha1.KindWorkspace {
 		ws, err := client.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting workspace %q: %w", name, err)
@@ -874,7 +883,7 @@ func deleteResource(ctx context.Context, client v1alpha1.AXClient, kind, atespac
 // normalizeKind maps user-typed kinds ("task", "tasks", "Task") to the canonical
 // manifest kind, rejecting anything unknown.
 func normalizeKind(kind string) (string, error) {
-	switch strings.ToLower(strings.TrimSuffix(kind, "s")) {
+	switch strings.TrimSuffix(strings.ToLower(kind), "s") {
 	case "task":
 		return v1alpha1.KindTask, nil
 	case "workspace":
