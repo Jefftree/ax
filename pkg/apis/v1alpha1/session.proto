@@ -1,0 +1,375 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "pkg/apis/v1alpha1/common.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+// SessionService stores durable sessions and their append-only event logs.
+//
+// Unlike AgentService, SessionService does not create, start, or stop Tasks.
+// Core AX imposes no fixed schema on event payloads and no limit on total
+// event count or storage per session.
+service SessionService {
+  // Creates a new session.
+  //
+  // Server-assigned fields on the input session (metadata.uid, metadata.owner
+  // until caller authentication exists, metadata.create_time,
+  // metadata.update_time, metadata.delete_time, and status) are ignored and
+  // cleared. metadata.atespace defaults to "default" when empty. api_version
+  // and kind are set to "ax.io/v1alpha1" and "Session".
+  //
+  // Fails with ALREADY_EXISTS if an active session with the same atespace and
+  // name already exists. If a matching session has expired
+  // (spec.expire_time <= now) and has not been reaped yet, it is replaced
+  // atomically along with its events and receives a fresh metadata.uid. Fails
+  // with INVALID_ARGUMENT if spec.expire_time is set and is not strictly in
+  // the future (spec.expire_time <= now), or UNAVAILABLE if acquiring the
+  // per-session write lock times out.
+  rpc CreateSession(CreateSessionRequest) returns (Session);
+
+  // Gets a session by atespace and name.
+  //
+  // Fails with NOT_FOUND if the session does not exist or has expired.
+  rpc GetSession(GetSessionRequest) returns (Session);
+
+  // Lists active (non-expired) sessions.
+  //
+  // Leave atespace empty or set it to "*" to list sessions across all
+  // atespaces.
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+
+  // Deletes a session and all of its events immediately.
+  //
+  // Deleting a session does not stop or modify any running Tasks. Fails with
+  // NOT_FOUND if the session does not exist or has already expired, or
+  // UNAVAILABLE if acquiring the per-session write lock times out.
+  rpc DeleteSession(DeleteSessionRequest) returns (google.protobuf.Empty);
+
+  // Appends a single event to a session's log and returns the stored event
+  // with server-assigned seq, uid, and create_time.
+  //
+  // Fails with NOT_FOUND if the session does not exist or has expired,
+  // FAILED_PRECONDITION if expected_session_uid does not match the session's
+  // metadata.uid, ABORTED if expected_seq does not match the session's current
+  // status.last_seq (unless matched by an idempotent replay),
+  // INVALID_ARGUMENT if the event is invalid or reuses an idempotency_key with
+  // different caller fields, or UNAVAILABLE if acquiring the per-session write
+  // lock times out.
+  rpc AppendEvent(AppendEventRequest) returns (SessionEvent);
+
+  // Lists events of a session in ascending seq order.
+  //
+  // Fails with NOT_FOUND if the session does not exist or has expired,
+  // FAILED_PRECONDITION if expected_session_uid or the session UID embedded in
+  // page_token does not match the session's metadata.uid, or INVALID_ARGUMENT
+  // if the request or page_token is malformed or mismatched on another bound
+  // parameter.
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+}
+
+// Session is a durable, create-only record that anchors an append-only
+// SessionEvent log.
+//
+// +k8s:customValidation # labels contain no NUL bytes and total at most 16384 bytes
+message Session {
+  string api_version = 1;
+  string kind = 2;
+
+  // Resource metadata. metadata.name is required and must be a lowercase
+  // RFC 1123 label (at most 63 characters). metadata.atespace defaults to
+  // "default" when empty. metadata.labels keys and values must not contain NUL
+  // bytes, and their combined UTF-8 byte length must not exceed 16384 bytes.
+  //
+  // metadata.uid, metadata.owner (until caller authentication exists),
+  // metadata.create_time, metadata.update_time, and metadata.delete_time are
+  // assigned or cleared by the server and ignored on input.
+  //
+  // +k8s:required
+  ObjectMeta metadata = 3;
+
+  // +k8s:optional
+  SessionSpec spec = 4;
+
+  // Server-populated runtime status; ignored on input.
+  //
+  // +k8s:optional
+  SessionStatus status = 5;
+}
+
+// +k8s:customValidation # display_name contains no NUL bytes; expire_time valid
+message SessionSpec {
+  // Optional human-readable label (at most 256 UTF-8 bytes; must not contain
+  // NUL bytes).
+  //
+  // +k8s:optional
+  // +k8s:maxBytes=256
+  string display_name = 1;
+
+  // Optional UTC expiration time. Expired sessions are treated as absent and
+  // reaped asynchronously. Truncated to microsecond precision when stored.
+  // Must be strictly in the future on CreateSession, or the call fails with
+  // INVALID_ARGUMENT. Leave unset for no expiration.
+  google.protobuf.Timestamp expire_time = 2;
+}
+
+message SessionStatus {
+  // Highest appended event sequence number, or 0 before any events.
+  // Set by the server; ignored on input.
+  int64 last_seq = 1;
+}
+
+// SessionEvent is one immutable entry in a session's append-only event log.
+//
+// +k8s:customValidation # string fields contain no NUL bytes; payload is valid JSON within 262144 compacted bytes and nesting depth 100
+message SessionEvent {
+  // Output-only sequence number assigned by the server. Strictly monotonic and
+  // gapless within a session, starting at 1. Ignored on input.
+  int64 seq = 1;
+
+  // Output-only UUID assigned by the server. Ignored on input.
+  string uid = 2;
+
+  // Output-only UTC timestamp assigned by the server at microsecond precision.
+  // Not guaranteed to be monotonic across events; seq defines event order.
+  // Ignored on input.
+  google.protobuf.Timestamp create_time = 3;
+
+  // Optional caller-supplied author identifier (for example "my-agent"). This
+  // is an unauthenticated claim and is not verified by AX. At most 256 UTF-8
+  // bytes; must not contain NUL bytes.
+  //
+  // +k8s:optional
+  // +k8s:maxBytes=256
+  string author = 4;
+
+  // Optional caller-supplied Task name associated with this event. This is an
+  // unverified claim; AX does not check that the Task exists. Must be a
+  // lowercase RFC 1123 label when set.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string task_name = 5;
+
+  // Required caller-defined event type (for example "tool_call"). Core AX
+  // defines no fixed event schema. At most 256 UTF-8 bytes; must not contain
+  // NUL bytes.
+  //
+  // +k8s:required
+  // +k8s:maxBytes=256
+  string type = 6;
+
+  // Optional deduplication key scoped to the session's metadata.uid. Replaying
+  // AppendEvent with the same key and identical caller fields returns the
+  // existing event; reusing it with different caller fields fails with
+  // INVALID_ARGUMENT. At most 256 UTF-8 bytes; must not contain NUL bytes.
+  //
+  // +k8s:optional
+  // +k8s:maxBytes=256
+  string idempotency_key = 7;
+
+  // Optional opaque JSON object payload. Must serialize to at most 262144
+  // compacted JSON bytes (256 KiB) with nesting depth at most 100 (counting
+  // the root object as depth 1). JSON numbers use IEEE-754 double precision,
+  // so send integers outside [-(2^53), 2^53] as strings to preserve precision.
+  //
+  // +k8s:optional
+  google.protobuf.Struct payload = 8;
+
+  // Optional opaque reference to an external blob or artifact. AX stores the
+  // value as-is and never fetches it. At most 2048 UTF-8 bytes; must not
+  // contain NUL bytes.
+  //
+  // +k8s:optional
+  // +k8s:maxBytes=2048
+  string blob_ref = 9;
+}
+
+// --- RPC Request & Response Messages ---
+
+message CreateSessionRequest {
+  // Session to create. metadata.name is required; metadata.atespace defaults
+  // to "default". Server-assigned metadata fields and status are ignored and
+  // cleared.
+  //
+  // +k8s:required
+  Session session = 1;
+}
+
+message GetSessionRequest {
+  // Atespace of the session. Defaults to "default" when empty.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+
+  // Name of the session.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 2;
+}
+
+// +k8s:customValidation # atespace contains no NUL bytes
+message ListSessionsRequest {
+  // Atespace to list. Empty or "*" lists sessions across all atespaces. Must
+  // not contain NUL bytes.
+  string atespace = 1;
+
+  // Maximum number of sessions to return; the server may return fewer. If
+  // unset (0), at most 50 are returned. Values above 1000 are coerced to 1000.
+  // Negative values fail with INVALID_ARGUMENT. The server may return a short
+  // page when hitting the 3 MiB wire-size budget, and always returns at least
+  // 1 session when matches exist.
+  //
+  // +k8s:optional
+  // +k8s:minimum=1
+  int32 page_size = 2;
+
+  // Opaque page token from a previous ListSessionsResponse. Bound to atespace;
+  // a malformed token or mismatched atespace fails with INVALID_ARGUMENT.
+  // Leave empty for the first page.
+  string page_token = 3;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
+}
+
+message DeleteSessionRequest {
+  // Atespace of the session. Defaults to "default" when empty.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+
+  // Name of the session to delete.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 2;
+}
+
+// +k8s:customValidation # expected_session_uid contains no NUL bytes
+message AppendEventRequest {
+  // Atespace of the session. Defaults to "default" when empty.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+
+  // Name of the session to append to.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string session_name = 2;
+
+  // Event to append. Output-only fields (seq, uid, create_time) are ignored on
+  // input.
+  //
+  // +k8s:required
+  SessionEvent event = 3;
+
+  // Optional guard against appending into a recreated session that reused the
+  // same name. Writers should set this to the session's metadata.uid. Fails
+  // with FAILED_PRECONDITION on mismatch. At most 128 UTF-8 bytes; must not
+  // contain NUL bytes.
+  //
+  // +k8s:optional
+  // +k8s:maxBytes=128
+  string expected_session_uid = 4;
+
+  // Optional optimistic concurrency guard checked against the session's
+  // current status.last_seq (0 requires an empty session). Fails with ABORTED
+  // on mismatch. Ignored when event.idempotency_key matches an existing event
+  // with identical caller fields; reusing an idempotency_key with different
+  // caller fields fails with INVALID_ARGUMENT.
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  optional int64 expected_seq = 5;
+}
+
+// +k8s:customValidation # types and expected_session_uid contain no NUL bytes
+message ListEventsRequest {
+  // Atespace of the session. Defaults to "default" when empty.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+
+  // Name of the session whose events to list.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string session_name = 2;
+
+  // Return only events with seq strictly greater than after_seq
+  // (seq > after_seq). Defaults to 0 to start from the first event.
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 after_seq = 3;
+
+  // Optional exact-match OR filter on SessionEvent.type. Empty returns all
+  // event types. At most 32 entries; each entry must be 1 to 256 UTF-8 bytes
+  // and must not contain NUL bytes.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=32
+  // +k8s:eachVal=+k8s:minLength=1
+  // +k8s:eachVal=+k8s:maxBytes=256
+  repeated string types = 4;
+
+  // Maximum number of events to return; the server may return fewer. If unset
+  // (0), at most 50 are returned. Values above 1000 are coerced to 1000.
+  // Negative values fail with INVALID_ARGUMENT. The server may return a short
+  // page when hitting the 3 MiB wire-size budget, and always returns at least
+  // 1 event when matches exist.
+  //
+  // +k8s:optional
+  // +k8s:minimum=1
+  int32 page_size = 5;
+
+  // Opaque page token from a previous ListEventsResponse. Bound to atespace
+  // (after defaulting empty to "default"), session_name, the session's
+  // metadata.uid, after_seq, and the normalized (sorted and deduplicated)
+  // types filter. A session UID mismatch fails with FAILED_PRECONDITION; a
+  // malformed token or any other mismatch fails with INVALID_ARGUMENT. Leave
+  // empty for the first page.
+  string page_token = 6;
+
+  // Optional guard against reading from a recreated session that reused the
+  // same name. Fails with FAILED_PRECONDITION on mismatch. At most 128 UTF-8
+  // bytes; must not contain NUL bytes.
+  //
+  // +k8s:optional
+  // +k8s:maxBytes=128
+  string expected_session_uid = 7;
+}
+
+message ListEventsResponse {
+  repeated SessionEvent events = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
+}

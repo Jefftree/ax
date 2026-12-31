@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -55,6 +56,8 @@ type MemoryStore struct {
 	workspaces       map[string]*v1alpha1.Workspace
 	gateways         map[string]*v1alpha1.Gateway
 	sessions         map[string]*storedSession
+	sessionLogs      map[bindingKey]*sessionLogEntry
+	clock            func() time.Time
 }
 
 type storedSession struct {
@@ -75,6 +78,7 @@ func NewStore() *MemoryStore {
 		workspaces:       make(map[string]*v1alpha1.Workspace),
 		gateways:         make(map[string]*v1alpha1.Gateway),
 		sessions:         make(map[string]*storedSession),
+		sessionLogs:      make(map[bindingKey]*sessionLogEntry),
 	}
 }
 

@@ -852,3 +852,82 @@ func TestTask_MultilineYAMLRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestSession_YAML(t *testing.T) {
+	want := &v1alpha1.Session{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindSession,
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:       "diagnose-1",
+			Atespace:   "default",
+			Uid:        "550e8400-e29b-41d4-a716-446655440000",
+			Labels:     map[string]string{"env": "dev"},
+			CreateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC)),
+			UpdateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 5, 0, 0, time.UTC)),
+		},
+		Spec: &v1alpha1.SessionSpec{
+			DisplayName: "Diagnose failure",
+			ExpireTime:  timestamppb.New(time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)),
+		},
+		Status: &v1alpha1.SessionStatus{
+			LastSeq: 5,
+		},
+	}
+
+	out, err := yaml.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	for _, needle := range []string{
+		"apiVersion: ax.io/v1alpha1",
+		"kind: Session",
+		"displayName: Diagnose failure",
+		"expireTime: 2026-09-20T12:00:00Z",
+		`lastSeq: "5"`,
+	} {
+		if !strings.Contains(s, needle) {
+			t.Errorf("yaml missing %s:\n%s", needle, s)
+		}
+	}
+
+	var got v1alpha1.Session
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if !proto.Equal(want, &got) {
+		t.Errorf("session round trip changed:\nwant=%v\ngot =%v\n%s", want, &got, out)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{name: "unknown spec field", src: "kind: Session\nspec:\n  unknownField: x\n", wantErr: "unknownField"},
+		{name: "flat displayName", src: "kind: Session\ndisplayName: flat\n", wantErr: "displayName"},
+		{name: "flat lastSeq", src: "kind: Session\nlastSeq: \"1\"\n", wantErr: "lastSeq"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sess v1alpha1.Session
+			err := yaml.Unmarshal([]byte(tc.src), &sess)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("yaml.Unmarshal() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	listOut, err := yaml.Marshal(&v1alpha1.ListSessionsResponse{
+		Sessions:      []*v1alpha1.Session{want},
+		NextPageToken: "tok-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := string(listOut)
+	for _, needle := range []string{"sessions:", "name: diagnose-1", `lastSeq: "5"`, "nextPageToken: tok-1"} {
+		if !strings.Contains(ls, needle) {
+			t.Errorf("list yaml missing %s:\n%s", needle, ls)
+		}
+	}
+}

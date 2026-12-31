@@ -22,9 +22,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
-func ValidateCreateSessionRequest(ctx context.Context, req *v1alpha1.CreateSessionRequest) field.ErrorList {
+func ValidateCreateAgentSessionRequest(ctx context.Context, req *v1alpha1.AgentServiceCreateSessionRequest) field.ErrorList {
 	op := operation.Operation{Type: operation.Create}
-	errs := Validate_CreateSessionRequest(ctx, op, nil, req, nil)
+	errs := Validate_AgentServiceCreateSessionRequest(ctx, op, nil, req, nil)
 	if space := req.GetAtespace(); space != "" && space != v1alpha1.DefaultAtespace {
 		errs = append(errs, field.NotSupported(field.NewPath("atespace"), space, []string{v1alpha1.DefaultAtespace}))
 	}

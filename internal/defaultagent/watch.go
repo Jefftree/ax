@@ -144,7 +144,7 @@ func (w *watcher) follow(ctx context.Context) error {
 	}
 	defer closeFn()
 	for {
-		live, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: id})
+		live, err := client.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: id})
 		if status.Code(err) == codes.NotFound {
 			return w.finish(ctx, w.failure("harness session no longer exists"), true)
 		}

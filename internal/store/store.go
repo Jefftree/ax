@@ -33,7 +33,7 @@ var (
 // (GetSessionState).
 type SessionRecord struct {
 	// Session is the session metadata.
-	Session *v1alpha1.Session
+	Session *v1alpha1.AgentSession
 	// Version is 1 when the session is created and increments on every
 	// UpdateSession.
 	Version int64
@@ -49,6 +49,10 @@ type Store interface {
 	SaveTask(ctx context.Context, task *v1alpha1.Task) error
 	GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
 	ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error)
+	// ListTasksBySession returns tasks whose spec.session_id equals sessionID,
+	// in atespace or across all atespaces when atespace is "" or "*". A
+	// limit <= 0 defaults to 50.
+	ListTasksBySession(ctx context.Context, atespace, sessionID string, limit, offset int64) ([]*v1alpha1.Task, error)
 	// ListTaskNamesByWorkspace returns the names of tasks in atespace binding
 	// workspace. A limit <= 0 returns all matching task names.
 	ListTaskNamesByWorkspace(ctx context.Context, atespace, workspace string, limit int64) ([]string, error)

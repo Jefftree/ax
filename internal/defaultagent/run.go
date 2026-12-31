@@ -161,13 +161,13 @@ func (s *UniharnessServer) run(ctx context.Context, space, id string, compact bo
 	return w, err
 }
 
-func (s *UniharnessServer) ensureRemoteSession(ctx context.Context, client v1alpha1.AgentServiceClient, id string, state harnessState) (*v1alpha1.Session, error) {
+func (s *UniharnessServer) ensureRemoteSession(ctx context.Context, client v1alpha1.AgentServiceClient, id string, state harnessState) (*v1alpha1.AgentSession, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.startupTimeout)
 	defer cancel()
 	for {
-		remote, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{SessionId: id, Model: state.Model})
+		remote, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{SessionId: id, Model: state.Model})
 		if status.Code(err) == codes.AlreadyExists {
-			remote, err = client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: id})
+			remote, err = client.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: id})
 		}
 		if err == nil {
 			if remote.State != v1alpha1.SessionState_SESSION_STATE_RUNNING || !state.Interrupted {

@@ -209,6 +209,20 @@ func main() {
 	})
 	defer agents.Close()
 	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), agents)
+	sessions := backend.Sessions()
+	v1alpha1.RegisterSessionServiceServer(srv.GRPCServer(), server.NewSessionServer(sessions))
+	// Deferred after backend.Close() so the reaper stops and finishes before
+	// the database pool closes on shutdown.
+	reaperCtx, stopReaper := context.WithCancel(context.Background())
+	reaperDone := make(chan struct{})
+	go func() {
+		defer close(reaperDone)
+		server.RunSessionReaper(reaperCtx, sessions, server.SessionReaperInterval, server.SessionReaperJitter, server.SessionReaperBatchSize)
+	}()
+	defer func() {
+		stopReaper()
+		<-reaperDone
+	}()
 	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), time.Minute)
 	if err := agents.Recover(recoverCtx); err != nil {
 		slog.Warn("recovering uniharness sessions", "error", err)

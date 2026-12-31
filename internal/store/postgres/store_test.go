@@ -49,7 +49,7 @@ func openTest(t *testing.T, opts Options) *Store {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, session_events, sessions, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, session_events, sessions, session_log_events, session_logs, locks`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
@@ -349,6 +349,17 @@ func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 func TestSessions(t *testing.T) {
 	s := openTest(t, Options{})
 	storetest.TestSessions(t, s)
+}
+
+func TestSessionLogs(t *testing.T) {
+	storetest.TestSessionLogs(t, func(t *testing.T) store.SessionStore {
+		return openTest(t, Options{}).Sessions()
+	})
+}
+
+func TestListTasksBySession(t *testing.T) {
+	s := openTest(t, Options{})
+	storetest.TestListTasksBySession(t, s)
 }
 
 func TestListTaskNamesByWorkspaceAndGateway(t *testing.T) {

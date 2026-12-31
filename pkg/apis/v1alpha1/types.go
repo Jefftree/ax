@@ -34,6 +34,7 @@ const (
 	KindWorkspace = "Workspace"
 	KindModel     = "Model"
 	KindGateway   = "Gateway"
+	KindSession   = "Session"
 
 	DefaultAtespace        = "default"
 	DefaultSystemNamespace = "ax-system"
@@ -41,7 +42,7 @@ const (
 
 // SessionResources maps session limits onto the Task profile without mutating
 // the request. Session defaults match the coding agent in the quickstart.
-func (r *CreateSessionRequest) SessionResources() *ResourcesSpec {
+func (r *AgentServiceCreateSessionRequest) SessionResources() *ResourcesSpec {
 	limits := r.GetResources().GetLimits()
 	return &ResourcesSpec{Limits: &ResourceList{
 		Cpu:    cmp.Or(limits.GetCpu(), "2"),
@@ -336,10 +337,14 @@ func (m *Model) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, m, n
 func (g *Gateway) MarshalYAML() (any, error)        { return marshalYAML(g) }
 func (g *Gateway) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, g, nil) }
 
+func (s *Session) MarshalYAML() (any, error)        { return marshalYAML(s) }
+func (s *Session) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, s, nil) }
+
 func (r *ListTasksResponse) MarshalYAML() (any, error)      { return marshalYAML(r) }
 func (r *ListWorkspacesResponse) MarshalYAML() (any, error) { return marshalYAML(r) }
 func (r *ListGatewaysResponse) MarshalYAML() (any, error)   { return marshalYAML(r) }
 func (r *ListModelsResponse) MarshalYAML() (any, error)     { return marshalYAML(r) }
+func (r *ListSessionsResponse) MarshalYAML() (any, error)   { return marshalYAML(r) }
 
 // Workspace binding.
 //

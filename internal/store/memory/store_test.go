@@ -19,11 +19,13 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
 	"github.com/google/ax/internal/store/storetest"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestListPagination(t *testing.T) {
@@ -176,6 +178,48 @@ func TestSaveAndUpdateTask(t *testing.T) {
 
 func TestSessions(t *testing.T) {
 	storetest.TestSessions(t, memory.NewStore())
+}
+
+func TestSessionLogs(t *testing.T) {
+	storetest.TestSessionLogs(t, func(*testing.T) store.SessionStore {
+		return memory.NewStore().Sessions()
+	})
+}
+
+func TestListTasksBySession(t *testing.T) {
+	storetest.TestListTasksBySession(t, memory.NewStore())
+}
+
+func TestSessionLogsClockBoundary(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ms := memory.NewStore()
+	ms.SetClock(func() time.Time { return now })
+	ss := ms.Sessions()
+
+	// Sub-microsecond offset truncates to now and is rejected.
+	if _, err := ss.Create(ctx, &v1alpha1.Session{
+		Metadata: &v1alpha1.ObjectMeta{Name: "sub-us"},
+		Spec:     &v1alpha1.SessionSpec{ExpireTime: timestamppb.New(now.Add(999 * time.Nanosecond))},
+	}); !errors.Is(err, store.ErrInvalidExpireTime) {
+		t.Fatalf("Create sub-microsecond = %v, want ErrInvalidExpireTime", err)
+	}
+
+	exp := now.Add(time.Microsecond)
+	if _, err := ss.Create(ctx, &v1alpha1.Session{
+		Metadata: &v1alpha1.ObjectMeta{Name: "exact"},
+		Spec:     &v1alpha1.SessionSpec{ExpireTime: timestamppb.New(exp)},
+	}); err != nil {
+		t.Fatalf("Create +1us: %v", err)
+	}
+	if _, err := ss.Get(ctx, "default", "exact"); err != nil {
+		t.Fatalf("Get before expiry: %v", err)
+	}
+	// Exact equality expire_time == now is expired.
+	now = exp
+	if _, err := ss.Get(ctx, "default", "exact"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("Get at expire_time == now = %v, want ErrNotFound", err)
+	}
 }
 
 func TestListTaskNamesByWorkspaceAndGateway(t *testing.T) {

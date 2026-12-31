@@ -104,6 +104,16 @@ type ServerOptions struct {
 // AgentService process (uniharness) listens.
 const DefaultAgentServiceAddr = "127.0.0.1:7777"
 
+// isAgentServiceMethodPath reports whether u targets a single unescaped method
+// segment directly under /ax.v1alpha1.AgentService/.
+func isAgentServiceMethodPath(u *url.URL) bool {
+	if u.RawPath != "" {
+		return false
+	}
+	method, ok := strings.CutPrefix(u.Path, "/ax.v1alpha1.AgentService/")
+	return ok && method != "" && !strings.Contains(method, "/") && method != "." && method != ".."
+}
+
 // NewServer creates a new metadata and guest server serving the task and its
 // bound workspace, which may be nil. port is the probe and guest port; the
 // metadata endpoints use ServerOptions.MetadataPort on loopback. A zero port
@@ -172,6 +182,10 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isGRPC := r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
 		if isGRPC && strings.HasPrefix(r.URL.Path, "/ax.v1alpha1.AgentService/") {
+			if !isAgentServiceMethodPath(r.URL) {
+				http.NotFound(w, r)
+				return
+			}
 			agentProxy.ServeHTTP(w, r)
 			return
 		}

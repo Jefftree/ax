@@ -33,7 +33,7 @@ func TestSessions(t *testing.T, s store.Store) {
 	ctx := context.Background()
 	newSession := func(atespace, id string, state v1alpha1.SessionState) (*store.SessionRecord, []*v1alpha1.Event, []byte) {
 		rec := &store.SessionRecord{
-			Session: &v1alpha1.Session{Id: id, Atespace: atespace, State: state},
+			Session: &v1alpha1.AgentSession{Id: id, Atespace: atespace, State: state},
 		}
 		events := []*v1alpha1.Event{
 			{Type: &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{State: state}}},

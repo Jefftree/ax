@@ -179,7 +179,7 @@ func TestCreateSendGetStreamAndDelete(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	created, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,12 +247,12 @@ func TestCreateSendGetStreamAndDelete(t *testing.T) {
 		t.Fatalf("tail = %v, want seq 5 and 6", tail)
 	}
 
-	got, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: created.GetId()})
+	got, err := client.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: created.GetId()})
 	if err != nil || got.GetState() != v1alpha1.SessionState_SESSION_STATE_IDLE {
 		t.Fatalf("GetSession = %v, %v; want SESSION_STATE_IDLE", got, err)
 	}
 
-	if _, err := client.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{SessionId: created.GetId()}); err != nil {
+	if _, err := client.DeleteSession(ctx, &v1alpha1.AgentServiceDeleteSessionRequest{SessionId: created.GetId()}); err != nil {
 		t.Fatal(err)
 	}
 	closed := recvUntil(t, stream, func(ev *v1alpha1.Event) bool {
@@ -264,7 +264,7 @@ func TestCreateSendGetStreamAndDelete(t *testing.T) {
 	if _, err := stream.Recv(); err != io.EOF {
 		t.Fatalf("after SESSION_STATE_CLOSED recv = %v, want EOF", err)
 	}
-	if _, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: created.GetId()}); status.Code(err) != codes.NotFound {
+	if _, err := client.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: created.GetId()}); status.Code(err) != codes.NotFound {
 		t.Fatalf("GetSession after delete = %v, want NotFound", err)
 	}
 }
@@ -282,11 +282,11 @@ func TestValidationAndPerInputPermissionMode(t *testing.T) {
 		t.Fatalf("Send to missing session = %v, want NotFound", err)
 	}
 
-	sess, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "default", SessionId: id})
+	sess, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Atespace: "default", SessionId: id})
 	if err != nil || sess.GetId() != id {
 		t.Fatalf("CreateSession = %v, %v", sess, err)
 	}
-	if _, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{SessionId: id}); status.Code(err) != codes.AlreadyExists {
+	if _, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{SessionId: id}); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate CreateSession = %v, want AlreadyExists", err)
 	}
 
@@ -317,11 +317,11 @@ func TestValidationAndPerInputPermissionMode(t *testing.T) {
 
 	for name, call := range map[string]func() error{
 		"create-non-uuid": func() error {
-			_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{SessionId: "not-a-uuid"})
+			_, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{SessionId: "not-a-uuid"})
 			return err
 		},
 		"create-other-atespace": func() error {
-			_, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: "other"})
+			_, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Atespace: "other"})
 			return err
 		},
 		"send-missing-session-id": func() error {
@@ -372,7 +372,7 @@ func TestPermissionFlow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	created, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestPermissionFlow(t *testing.T) {
 		t.Fatalf("permission request = %v", pr)
 	}
 
-	got, err := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: created.GetId()})
+	got, err := client.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: created.GetId()})
 	if err != nil || len(got.GetPendingPermissions()) != 1 || got.GetPendingPermissions()[0].GetId() != pr.GetId() {
 		t.Fatalf("pending permissions = %v, err = %v", got.GetPendingPermissions(), err)
 	}
@@ -430,7 +430,7 @@ func TestBusyAndCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	created, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +469,7 @@ func TestCompactSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{})
+	created, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,14 +539,14 @@ func TestAgentSelection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	created, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Agent: "claude"})
+	created, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Agent: "claude"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := created.GetId()
 
 	// A duplicate create is rejected.
-	if _, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{SessionId: id}); status.Code(err) != codes.AlreadyExists {
+	if _, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{SessionId: id}); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate create = %v, want AlreadyExists", err)
 	}
 
@@ -581,7 +581,7 @@ func TestAgentSelection(t *testing.T) {
 		"blank":   " ",
 		"unknown": "gpt",
 	} {
-		if _, err := client.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Agent: agent}); status.Code(err) != codes.InvalidArgument {
+		if _, err := client.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Agent: agent}); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("CreateSession agent %s = %v, want InvalidArgument", name, err)
 		}
 	}

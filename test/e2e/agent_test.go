@@ -36,7 +36,7 @@ func newAgentSession(t *testing.T, ctx context.Context) string {
 	env.create(t, defaultAtespace, renderYAML(t, gatewayCRUDManifest, map[string]string{
 		"Name": gw, "Atespace": defaultAtespace, "Host": "unused.example.com",
 	}))
-	session, err := env.AgentClient.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+	session, err := env.AgentClient.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{
 		Agent: "agy", Model: "test-model", Gateway: &v1alpha1.GatewayRef{Name: gw},
 		Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "1", Memory: "1Gi"}},
 	})
@@ -47,7 +47,7 @@ func newAgentSession(t *testing.T, ctx context.Context) string {
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		if _, err := env.AgentClient.DeleteSession(cleanup, &v1alpha1.DeleteSessionRequest{SessionId: id}); err != nil {
+		if _, err := env.AgentClient.DeleteSession(cleanup, &v1alpha1.AgentServiceDeleteSessionRequest{SessionId: id}); err != nil {
 			t.Errorf("DeleteSession: %v", err)
 		}
 	})
@@ -155,7 +155,7 @@ func TestE2E_AgentAtespace(t *testing.T) {
 	defer cancel()
 	id := uuid.NewString()
 	space := uniqueName("unsupported")
-	if _, err := env.AgentClient.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Atespace: space, SessionId: id}); status.Code(err) != codes.InvalidArgument {
+	if _, err := env.AgentClient.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Atespace: space, SessionId: id}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("non-default atespace: %v", err)
 	}
 	if _, err := env.AXClient.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: space, Name: defaultagent.SessionTaskName(id)}); status.Code(err) != codes.NotFound {

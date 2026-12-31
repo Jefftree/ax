@@ -43,7 +43,7 @@ func TestValidateAgentServiceRequests(t *testing.T) {
 		},
 		{
 			name: "get missing session_id",
-			errs: apivalidation.Validate_GetSessionRequest(ctx, op, nil, &v1alpha1.GetSessionRequest{}, nil),
+			errs: apivalidation.Validate_AgentServiceGetSessionRequest(ctx, op, nil, &v1alpha1.AgentServiceGetSessionRequest{}, nil),
 			want: field.ErrorList{field.Required(field.NewPath("session_id"), "")},
 		},
 		{
@@ -68,7 +68,7 @@ func TestValidateAgentServiceRequests(t *testing.T) {
 		},
 		{
 			name: "delete missing session_id",
-			errs: apivalidation.Validate_DeleteSessionRequest(ctx, op, nil, &v1alpha1.DeleteSessionRequest{}, nil),
+			errs: apivalidation.Validate_AgentServiceDeleteSessionRequest(ctx, op, nil, &v1alpha1.AgentServiceDeleteSessionRequest{}, nil),
 			want: field.ErrorList{field.Required(field.NewPath("session_id"), "")},
 		},
 	}

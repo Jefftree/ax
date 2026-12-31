@@ -104,12 +104,12 @@ func (s *Server) GRPCServer() *grpc.Server { return s.grpc }
 
 // CreateSession creates a new idle session. Callers may set req.Agent to
 // choose a registered harness instead of the server's default.
-func (s *Server) CreateSession(_ context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
+func (s *Server) CreateSession(_ context.Context, req *v1alpha1.AgentServiceCreateSessionRequest) (*v1alpha1.AgentSession, error) {
 	pb, _, err := s.createSession(req, req.GetAgent())
 	return pb, err
 }
 
-func (s *Server) createSession(req *v1alpha1.CreateSessionRequest, agent string) (*v1alpha1.Session, string, error) {
+func (s *Server) createSession(req *v1alpha1.AgentServiceCreateSessionRequest, agent string) (*v1alpha1.AgentSession, string, error) {
 	if _, err := normalizeAtespace(req.GetAtespace()); err != nil {
 		return nil, "", err
 	}
@@ -130,12 +130,12 @@ func (s *Server) createSession(req *v1alpha1.CreateSessionRequest, agent string)
 
 // SendEvents sends an input to an existing session and returns the session in
 // SESSION_STATE_RUNNING without waiting for the agent.
-func (s *Server) SendEvents(_ context.Context, req *v1alpha1.SendEventsRequest) (*v1alpha1.Session, error) {
+func (s *Server) SendEvents(_ context.Context, req *v1alpha1.SendEventsRequest) (*v1alpha1.AgentSession, error) {
 	pb, _, err := s.send(req, "")
 	return pb, err
 }
 
-func (s *Server) send(req *v1alpha1.SendEventsRequest, agent string) (*v1alpha1.Session, string, error) {
+func (s *Server) send(req *v1alpha1.SendEventsRequest, agent string) (*v1alpha1.AgentSession, string, error) {
 	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return nil, "", err
@@ -161,7 +161,7 @@ func (s *Server) send(req *v1alpha1.SendEventsRequest, agent string) (*v1alpha1.
 }
 
 // GetSession returns the current state of a session.
-func (s *Server) GetSession(ctx context.Context, req *v1alpha1.GetSessionRequest) (*v1alpha1.Session, error) {
+func (s *Server) GetSession(ctx context.Context, req *v1alpha1.AgentServiceGetSessionRequest) (*v1alpha1.AgentSession, error) {
 	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return nil, err
@@ -310,7 +310,7 @@ func (s *Server) CompactSession(ctx context.Context, req *v1alpha1.CompactSessio
 }
 
 // DeleteSession closes and removes a session.
-func (s *Server) DeleteSession(ctx context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
+func (s *Server) DeleteSession(ctx context.Context, req *v1alpha1.AgentServiceDeleteSessionRequest) (*emptypb.Empty, error) {
 	id, err := validateSessionRef(req.GetAtespace(), req.GetSessionId())
 	if err != nil {
 		return nil, err
@@ -439,8 +439,8 @@ func rawJSONToStruct(raw json.RawMessage) *structpb.Struct {
 	return &st
 }
 
-func sessionToProto(in session.Info) *v1alpha1.Session {
-	pb := &v1alpha1.Session{
+func sessionToProto(in session.Info) *v1alpha1.AgentSession {
+	pb := &v1alpha1.AgentSession{
 		Id:         in.ID,
 		LastSeq:    in.LastSeq,
 		Atespace:   defaultAtespace,

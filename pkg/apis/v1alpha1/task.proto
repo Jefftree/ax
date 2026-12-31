@@ -159,9 +159,20 @@ message ListTasksRequest {
   // +k8s:optional
   // +k8s:minimum=1
   int32 page_size = 2;
-  // Page token from a previous ListTasks response. Leave empty for the first
-  // page.
+  // Page token from a previous ListTasks response. Bound to atespace and
+  // session_id. Leave empty for the first page.
   string page_token = 3;
+  // Optional exact-match filter on spec.session_id, combined with atespace
+  // ("" or "*" searches all atespaces). Left unvalidated so legacy arbitrary
+  // session IDs remain filterable.
+  //
+  // Matching is by name, so recreating a Session with the same name in the
+  // same atespace matches prior tasks carrying that session_id.
+  //
+  // Older servers ignore this field and return all matching tasks regardless
+  // of session. Callers acting on results, especially deletes, should verify
+  // spec.session_id on each returned task.
+  string session_id = 4;
 }
 
 message ListTasksResponse {

@@ -54,8 +54,9 @@ type Options struct {
 // lock.Locker (see Lock) whose locks are shared by every ax-server replica
 // using the same database.
 type Store struct {
-	pool *pgxpool.Pool
-	opts Options
+	pool       *pgxpool.Pool
+	opts       Options
+	sessionSem chan struct{}
 }
 
 var (
@@ -89,7 +90,8 @@ func Open(ctx context.Context, connURL string, opts Options) (*Store, error) {
 		}
 		return nil, err
 	}
-	return &Store{pool: pool, opts: opts}, nil
+	semCap := max(1, int(pool.Config().MaxConns)/2)
+	return &Store{pool: pool, opts: opts, sessionSem: make(chan struct{}, semCap)}, nil
 }
 
 // Migrate applies the schema migrations that the database at connURL does not
@@ -577,7 +579,7 @@ func (s *Store) CreateSession(ctx context.Context, rec *store.SessionRecord, eve
 // GetSession implements store.Store.
 func (s *Store) GetSession(ctx context.Context, atespace, id string) (*store.SessionRecord, error) {
 	var data []byte
-	rec := &store.SessionRecord{Session: &v1alpha1.Session{}}
+	rec := &store.SessionRecord{Session: &v1alpha1.AgentSession{}}
 	err := s.pool.QueryRow(ctx, `SELECT data, version, last_seq FROM sessions WHERE atespace = $1 AND id = $2`,
 		defaultAtespace(atespace), id).Scan(&data, &rec.Version, &rec.LastSeq)
 	if errors.Is(err, pgx.ErrNoRows) {

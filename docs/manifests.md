@@ -1,6 +1,6 @@
 # Writing manifests
 
-All four kinds can live in one multi-document YAML file. The examples below show every kind; [`examples/simple.yaml`](../examples/simple.yaml) is the smallest working Task.
+All four CLI-managed kinds (`Task`, `Workspace`, `Gateway`, `Model`) can live in one multi-document YAML file. The examples below show every kind; [`examples/simple.yaml`](../examples/simple.yaml) is the smallest working Task.
 
 Resources are immutable once created: `ax create` fails for a resource that already exists. To change one, create it under a new name, or delete it and create it again.
 
@@ -103,7 +103,7 @@ Substrate sizes sandboxes by limits alone, so `spec.profile.resources.requests` 
 ### Goal and session ID
 
 - **`spec.goal.text`** is an optional natural-language description of the task's objective, delivered as part of the task metadata.
-- **`spec.sessionId`** associates related tasks or multi-turn runs with one correlation ID. When omitted, `CreateTask` defaults it to the server-assigned `metadata.uid`. Setting this field alone does not persist conversation history. See [Sessions](session.md).
+- **`spec.sessionId`** associates related tasks or multi-turn runs with one correlation ID. When omitted, `CreateTask` defaults it to the server-assigned `metadata.uid`. Setting this field alone does not persist conversation history. Filter tasks by this value with `ListTasksRequest.session_id`; see [Sessions](session.md).
 
 ### Runner configuration
 
@@ -291,6 +291,23 @@ spec:
     key: GEMINI_API_KEY
 ```
 
+## Session
+
+A `Session` anchors a durable, append-only `SessionEvent` log served by `SessionService`. Like the other `ax.io/v1alpha1` kinds, a `Session` is create-only: to change its metadata or TTL, delete it and create a new one.
+
+```yaml
+apiVersion: ax.io/v1alpha1
+kind: Session
+metadata:
+  name: diagnose-1
+  atespace: default
+spec:
+  displayName: "Diagnose build failure"   # optional; at most 256 UTF-8 bytes
+  expireTime: "2027-01-15T12:00:00Z"      # optional UTC timestamp; must be in the future
+```
+
+`status.lastSeq` is populated by the server and ignored on input. Because it is a protobuf `int64`, YAML and JSON serialize it as a quoted string (for example `"5"`). `ax create` and `ax get` CLI commands for `Session` are not wired yet. See [Sessions](session.md).
+
 ## AgentService sessions
 
 The preview [AgentService API](../pkg/apis/v1alpha1/agent_service.proto) creates a managed Task for each session. Configure the server with a digest-pinned uniharness image. The following fields belong to the `CreateSession` RPC.
@@ -307,4 +324,4 @@ The preview [AgentService API](../pkg/apis/v1alpha1/agent_service.proto) creates
 
 The default Gateway reads a Secret labeled `ax.io/credential=true` in the `default` namespace. Use `gemini-api-secret` with `GEMINI_API_KEY` for agy, `anthropic-api-secret` with `ANTHROPIC_API_KEY` for Claude, or `openai-api-secret` with `OPENAI_API_KEY` for Codex. The [example client](../examples/agent/main.go) accepts `-agent`, `-model`, `-cpu`, `-memory`, and `-gateway`.
 
-A session processes one input or compaction at a time. Follow its events with `StreamEvents` and resume with the last received event's `seq`. `Session.last_seq` reports the latest sequence available from that service. Compaction publishes its own `RUNNING` and `IDLE` events with `compaction` set. If an external suspension or crash interrupts an input, the terminal `IDLE` event carries an error. AX does not resubmit the input.
+A session processes one input or compaction at a time. Follow its events with `StreamEvents` and resume with the last received event's `seq`. `AgentSession.last_seq` reports the latest sequence available from that service. Compaction publishes its own `RUNNING` and `IDLE` events with `compaction` set. If an external suspension or crash interrupts an input, the terminal `IDLE` event carries an error. AX does not resubmit the input.

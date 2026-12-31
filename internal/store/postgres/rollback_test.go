@@ -52,7 +52,7 @@ func TestRollbackData(t *testing.T) {
 	case "write":
 		// Leftovers of an earlier run.
 		for _, del := range []func(context.Context, string, string) error{
-			s.DeleteTask, s.DeleteWorkspace, s.DeleteGateway, s.DeleteModel, s.DeleteSession,
+			s.DeleteTask, s.DeleteWorkspace, s.DeleteGateway, s.DeleteModel, s.DeleteSession, s.Sessions().Delete,
 		} {
 			if err := del(ctx, atespace, name); err != nil && !errors.Is(err, store.ErrNotFound) {
 				t.Fatalf("deleting leftovers: %v", err)
@@ -73,7 +73,7 @@ func TestRollbackData(t *testing.T) {
 		if err := s.UpdateTaskStatus(ctx, atespace, name, &v1alpha1.TaskStatus{}); err != nil {
 			t.Fatalf("UpdateTaskStatus: %v", err)
 		}
-		rec := &store.SessionRecord{Session: &v1alpha1.Session{
+		rec := &store.SessionRecord{Session: &v1alpha1.AgentSession{
 			Id: name, Atespace: atespace, State: v1alpha1.SessionState_SESSION_STATE_IDLE,
 		}}
 		events := []*v1alpha1.Event{{Type: &v1alpha1.Event_State{
@@ -81,6 +81,20 @@ func TestRollbackData(t *testing.T) {
 		}}}
 		if err := s.CreateSession(ctx, rec, events, []byte(`[{"type":"user_input"}]`)); err != nil {
 			t.Fatalf("CreateSession: %v", err)
+		}
+		// New in this release: write now and add matching reads in the next release.
+		if _, err := s.Sessions().Create(ctx, &v1alpha1.Session{
+			Metadata: meta(),
+			Spec:     &v1alpha1.SessionSpec{DisplayName: "rollback"},
+		}); err != nil {
+			t.Fatalf("Sessions().Create: %v", err)
+		}
+		if _, err := s.Sessions().AppendEvent(ctx, store.AppendEventParams{
+			Atespace:    atespace,
+			SessionName: name,
+			Event:       &v1alpha1.SessionEvent{Type: "rollback", IdempotencyKey: "rollback-1"},
+		}); err != nil {
+			t.Fatalf("Sessions().AppendEvent: %v", err)
 		}
 
 	case "read":

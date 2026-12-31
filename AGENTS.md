@@ -1,15 +1,15 @@
 # Working on AX
 
 AX is a declarative, Kubernetes-shaped orchestrator for sandboxed agent tasks
-on [Agent Substrate](https://github.com/agent-substrate/substrate): four kinds
-(`Task`, `Workspace`, `Model`, `Gateway`; `ax.io/v1alpha1`) and a `kubectl`-like
+on [Agent Substrate](https://github.com/agent-substrate/substrate): five kinds
+(`Task`, `Workspace`, `Model`, `Gateway`, `Session`; `ax.io/v1alpha1`) and a `kubectl`-like
 CLI. Read `DESIGN.md` before touching the task manager or server.
 
 ## Layout
 
 ```
 cmd/ax                  CLI
-cmd/ax-server           Control plane (gRPC API: AX, and AgentService from internal/defaultagent; task actor lifecycle)
+cmd/ax-server           Control plane (gRPC API: AX, SessionService, and AgentService from internal/defaultagent; task actor lifecycle)
 cmd/ax-runner, runner/  PID 1 in the sandbox: sets up the Workspace, supervises the agent
 client/                 Public Go client (alpha)
 pkg/apis/v1alpha1       API: *.proto (source) -> *.pb.go (generated), types.go (YAML codec)

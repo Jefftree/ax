@@ -51,7 +51,7 @@ const (
 	uniharnessBinary = "/usr/local/bin/ax-server"
 	// sessionTaskPrefix prefixes every per-session Task name.
 	sessionTaskPrefix = "session-"
-	// defaultAgentName is the harness used when CreateSessionRequest.agent is empty.
+	// defaultAgentName is the harness used when AgentServiceCreateSessionRequest.agent is empty.
 	defaultAgentName = "agy"
 	// defaultStartupTimeout bounds how long SendEvents waits for uniharness inside a
 	// newly resumed Task to begin accepting AgentService RPCs.
@@ -312,14 +312,14 @@ func sessionKey(atespace, id string) string {
 
 // CreateSession implements v1alpha1.AgentServiceServer. It creates the session
 // record and its backing Task (in Suspended state until the first SendEvents).
-func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
+func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.AgentServiceCreateSessionRequest) (*v1alpha1.AgentSession, error) {
 	if s.image == "" {
 		return nil, status.Error(codes.FailedPrecondition, "uniharness image is not configured")
 	}
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing request")
 	}
-	if errs := apivalidation.ValidateCreateSessionRequest(ctx, req); len(errs) > 0 {
+	if errs := apivalidation.ValidateCreateAgentSessionRequest(ctx, req); len(errs) > 0 {
 		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
 	}
 	if err := session.ValidateModel(req.GetModel()); err != nil {
@@ -341,7 +341,7 @@ func (s *UniharnessServer) CreateSession(ctx context.Context, req *v1alpha1.Crea
 	}
 	atespace := atespaceOrDefault(req.GetAtespace())
 	now := timestamppb.Now()
-	rec := &store.SessionRecord{Session: &v1alpha1.Session{
+	rec := &store.SessionRecord{Session: &v1alpha1.AgentSession{
 		Id:         id,
 		Atespace:   atespace,
 		State:      v1alpha1.SessionState_SESSION_STATE_IDLE,
@@ -450,7 +450,7 @@ func (s *UniharnessServer) ensureDefaultGateway(ctx context.Context, atespace st
 // Task, forwards the input to uniharness, and streams events into the store
 // until the session goes idle (at which point the Task is scheduled for
 // suspension).
-func (s *UniharnessServer) SendEvents(ctx context.Context, req *v1alpha1.SendEventsRequest) (*v1alpha1.Session, error) {
+func (s *UniharnessServer) SendEvents(ctx context.Context, req *v1alpha1.SendEventsRequest) (*v1alpha1.AgentSession, error) {
 	id := req.GetSessionId()
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id: required")
@@ -459,7 +459,7 @@ func (s *UniharnessServer) SendEvents(ctx context.Context, req *v1alpha1.SendEve
 	if err := session.ValidateInput(input); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	var result *v1alpha1.Session
+	var result *v1alpha1.AgentSession
 	_, err := s.run(ctx, atespaceOrDefault(req.GetAtespace()), id, false, func(client v1alpha1.AgentServiceClient, seq int64) error {
 		var err error
 		result, err = client.SendEvents(ctx, &v1alpha1.SendEventsRequest{
@@ -479,7 +479,7 @@ func (s *UniharnessServer) SendEvents(ctx context.Context, req *v1alpha1.SendEve
 }
 
 // GetSession implements v1alpha1.AgentServiceServer.
-func (s *UniharnessServer) GetSession(ctx context.Context, req *v1alpha1.GetSessionRequest) (*v1alpha1.Session, error) {
+func (s *UniharnessServer) GetSession(ctx context.Context, req *v1alpha1.AgentServiceGetSessionRequest) (*v1alpha1.AgentSession, error) {
 	id := req.GetSessionId()
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id: required")
@@ -494,7 +494,7 @@ func (s *UniharnessServer) GetSession(ctx context.Context, req *v1alpha1.GetSess
 	}
 	if rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_RUNNING {
 		if client, closeFn, err := s.dial(ctx, atespace, SessionTaskName(id)); err == nil {
-			live, liveErr := client.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: id})
+			live, liveErr := client.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: id})
 			closeFn()
 			if liveErr == nil {
 				// Only the store can publish IDLE, after suspension and event persistence.
@@ -630,7 +630,7 @@ func (s *UniharnessServer) CompactSession(ctx context.Context, req *v1alpha1.Com
 // DeleteSession implements v1alpha1.AgentServiceServer. It stops any watcher,
 // closes the session in uniharness, deletes the backing Task, and removes the
 // session from the store.
-func (s *UniharnessServer) DeleteSession(ctx context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
+func (s *UniharnessServer) DeleteSession(ctx context.Context, req *v1alpha1.AgentServiceDeleteSessionRequest) (*emptypb.Empty, error) {
 	id := req.GetSessionId()
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id: required")
@@ -650,7 +650,7 @@ func (s *UniharnessServer) DeleteSession(ctx context.Context, req *v1alpha1.Dele
 	if rec.Session.GetState() == v1alpha1.SessionState_SESSION_STATE_RUNNING {
 		notifyCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if client, closeFn, err := s.dial(notifyCtx, atespace, taskName); err == nil {
-			_, _ = client.DeleteSession(notifyCtx, &v1alpha1.DeleteSessionRequest{SessionId: id})
+			_, _ = client.DeleteSession(notifyCtx, &v1alpha1.AgentServiceDeleteSessionRequest{SessionId: id})
 			closeFn()
 		}
 		cancel()

@@ -70,7 +70,7 @@ func main() {
 	defer conn.Close()
 	agents := v1alpha1.NewAgentServiceClient(conn)
 
-	createReq := &v1alpha1.CreateSessionRequest{
+	createReq := &v1alpha1.AgentServiceCreateSessionRequest{
 		Atespace: *atespace, Agent: *agent, Model: *model,
 		Resources: &v1alpha1.ResourcesSpec{
 			Limits: &v1alpha1.ResourceList{Cpu: *cpu, Memory: *memory},
@@ -84,7 +84,7 @@ func main() {
 		log.Fatalf("creating session: %v", err)
 	}
 	defer func() {
-		if _, err := agents.DeleteSession(context.Background(), &v1alpha1.DeleteSessionRequest{
+		if _, err := agents.DeleteSession(context.Background(), &v1alpha1.AgentServiceDeleteSessionRequest{
 			Atespace:  *atespace,
 			SessionId: session.GetId(),
 		}); err != nil {

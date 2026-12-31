@@ -194,7 +194,7 @@ func TestUniharnessServer_Lifecycle(t *testing.T) {
 	srv, tasks := newTestServer(t)
 
 	ctx := context.Background()
-	sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{
+	sess, err := srv.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{
 		Gateway: &v1alpha1.GatewayRef{Name: "custom-gw"},
 	})
 	if err != nil {
@@ -248,7 +248,7 @@ func TestUniharnessServer_Lifecycle(t *testing.T) {
 	}
 
 	// DeleteSession deletes the backing Task and removes the session.
-	if _, err := srv.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{SessionId: sess.GetId()}); err != nil {
+	if _, err := srv.DeleteSession(ctx, &v1alpha1.AgentServiceDeleteSessionRequest{SessionId: sess.GetId()}); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
 	if tasks.deleted[taskKey] != 1 {
@@ -257,7 +257,7 @@ func TestUniharnessServer_Lifecycle(t *testing.T) {
 	if tasks.tasks[taskKey] != nil {
 		t.Errorf("expected task %s to be deleted", taskKey)
 	}
-	if _, err := srv.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: sess.GetId()}); status.Code(err) != codes.NotFound {
+	if _, err := srv.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: sess.GetId()}); status.Code(err) != codes.NotFound {
 		t.Errorf("GetSession after delete = %v, want NotFound", err)
 	}
 }
@@ -283,7 +283,7 @@ func TestUniharnessServer_Agents(t *testing.T) {
 		{reqAgent: "codex", wantAgent: "codex", wantEnv: "OPENAI_API_KEY", wantGateway: "uniharness-openai"},
 	}
 	for _, tc := range cases {
-		sess, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Agent: tc.reqAgent})
+		sess, err := srv.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Agent: tc.reqAgent})
 		if err != nil {
 			t.Fatalf("CreateSession(agent=%q): %v", tc.reqAgent, err)
 		}
@@ -310,7 +310,7 @@ func TestUniharnessServer_Agents(t *testing.T) {
 		}
 	}
 
-	if _, err := srv.CreateSession(ctx, &v1alpha1.CreateSessionRequest{Agent: "unknown"}); status.Code(err) != codes.InvalidArgument {
+	if _, err := srv.CreateSession(ctx, &v1alpha1.AgentServiceCreateSessionRequest{Agent: "unknown"}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CreateSession(agent=unknown) = %v, want InvalidArgument", err)
 	}
 }
@@ -327,7 +327,7 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string)
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func testSession(t *testing.T, srv *UniharnessServer, req *v1alpha1.CreateSessionRequest) string {
+func testSession(t *testing.T, srv *UniharnessServer, req *v1alpha1.AgentServiceCreateSessionRequest) string {
 	t.Helper()
 	sess, err := srv.CreateSession(t.Context(), req)
 	if err != nil {
@@ -358,7 +358,7 @@ func idleEvents(t *testing.T, srv *UniharnessServer, id string) []*v1alpha1.Even
 
 func TestSessionOptions(t *testing.T) {
 	srv, tasks := newTestServer(t)
-	for _, req := range []*v1alpha1.CreateSessionRequest{
+	for _, req := range []*v1alpha1.AgentServiceCreateSessionRequest{
 		{Atespace: "other"}, {Atespace: "other", Gateway: &v1alpha1.GatewayRef{Name: "custom"}},
 		{Model: "--invalid"}, {Model: "bad id"},
 		{Resources: &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: "-1"}}},
@@ -374,7 +374,7 @@ func TestSessionOptions(t *testing.T) {
 	for _, tc := range []struct{ cpu, mem, wantCPU, wantMem string }{
 		{"", "", "2", "4Gi"}, {"500m", "", "500m", "4Gi"}, {"", "8Gi", "2", "8Gi"}, {"1", "2Gi", "1", "2Gi"},
 	} {
-		req := &v1alpha1.CreateSessionRequest{Model: "test-model"}
+		req := &v1alpha1.AgentServiceCreateSessionRequest{Model: "test-model"}
 		if tc.cpu != "" || tc.mem != "" {
 			req.Resources = &v1alpha1.ResourcesSpec{Limits: &v1alpha1.ResourceList{Cpu: tc.cpu, Memory: tc.mem}}
 		}
@@ -393,7 +393,7 @@ func TestSessionOptions(t *testing.T) {
 
 func TestCompactThenSend(t *testing.T) {
 	srv, tasks := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 	sendInput(t, srv, id, "first")
 	idleEvents(t, srv, id)
 	if _, err := srv.CompactSession(t.Context(), &v1alpha1.CompactSessionRequest{SessionId: id}); err != nil {
@@ -411,7 +411,7 @@ func TestCompactThenSend(t *testing.T) {
 
 func TestBusyCompaction(t *testing.T) {
 	srv, tasks := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 	sendInput(t, srv, id, "block")
 	if _, err := srv.CompactSession(t.Context(), &v1alpha1.CompactSessionRequest{SessionId: id}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("compact: %v", err)
@@ -473,7 +473,7 @@ func TestStreamReconnect(t *testing.T) {
 		t.Run(err.Error(), func(t *testing.T) {
 			srv, _ := newTestServer(t)
 			resetOnce(srv, func() error { return err })
-			id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+			id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 			sendInput(t, srv, id, "first")
 			events := idleEvents(t, srv, id)
 			if len(events) != 4 || events[2].GetOutput().GetText() != "echo:first" {
@@ -489,7 +489,7 @@ func TestStreamReconnect(t *testing.T) {
 
 func TestInterruptedTask(t *testing.T) {
 	srv, tasks := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 	key := "default/" + SessionTaskName(id)
 	resetOnce(srv, func() error {
 		tasks.mu.Lock()
@@ -511,7 +511,7 @@ func TestInterruptedTask(t *testing.T) {
 
 func TestRecoverUsesLiveTaskState(t *testing.T) {
 	srv, tasks := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 	key := "default/" + SessionTaskName(id)
 	if err := srv.store.SaveTask(t.Context(), tasks.tasks[key]); err != nil {
 		t.Fatal(err)
@@ -527,7 +527,7 @@ func TestRecoverUsesLiveTaskState(t *testing.T) {
 
 func TestRunningCompaction(t *testing.T) {
 	srv, _ := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{Model: "blocking-compact"})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{Model: "blocking-compact"})
 	sendInput(t, srv, id, "first")
 	idleEvents(t, srv, id)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -581,7 +581,7 @@ func TestReconnectAfterStoreError(t *testing.T) {
 		srv, _ := newTestServer(t)
 		st := &failOutputStore{Store: srv.store, committed: committed}
 		srv.store = st
-		id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+		id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 		sendInput(t, srv, id, "test")
 		events := idleEvents(t, srv, id)
 		if !st.failed.Load() || len(events) != 4 || events[2].GetOutput().GetText() != "echo:test" {
@@ -592,7 +592,7 @@ func TestReconnectAfterStoreError(t *testing.T) {
 
 func TestRecoverRunningWithIndependentCursor(t *testing.T) {
 	srv, tasks := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 	ctx := t.Context()
 	key := "default/" + SessionTaskName(id)
 	if err := srv.store.SaveTask(ctx, tasks.tasks[key]); err != nil {
@@ -624,7 +624,7 @@ func TestRecoverRunningWithIndependentCursor(t *testing.T) {
 	if len(events) != 4 || events[3].GetState().GetError() != "canceled" {
 		t.Fatalf("replayed events: %v", events)
 	}
-	sess, err := restarted.GetSession(ctx, &v1alpha1.GetSessionRequest{SessionId: id})
+	sess, err := restarted.GetSession(ctx, &v1alpha1.AgentServiceGetSessionRequest{SessionId: id})
 	if err != nil || sess.GetLastSeq() != 4 {
 		t.Fatalf("session: %v, %v", sess, err)
 	}
@@ -632,7 +632,7 @@ func TestRecoverRunningWithIndependentCursor(t *testing.T) {
 
 func TestRejectedCompaction(t *testing.T) {
 	srv, _ := newTestServer(t)
-	id := testSession(t, srv, &v1alpha1.CreateSessionRequest{})
+	id := testSession(t, srv, &v1alpha1.AgentServiceCreateSessionRequest{})
 	if _, err := srv.CompactSession(t.Context(), &v1alpha1.CompactSessionRequest{SessionId: id}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("compact empty session: %v", err)
 	}

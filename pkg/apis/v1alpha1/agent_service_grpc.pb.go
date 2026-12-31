@@ -63,15 +63,15 @@ const (
 type AgentServiceClient interface {
 	// Creates an idle session. A session ID that is already in use fails with
 	// ALREADY_EXISTS.
-	CreateSession(ctx context.Context, in *CreateSessionRequest, opts ...grpc.CallOption) (*Session, error)
+	CreateSession(ctx context.Context, in *AgentServiceCreateSessionRequest, opts ...grpc.CallOption) (*AgentSession, error)
 	// Sends an input to an existing session. It returns the session in
 	// SESSION_STATE_RUNNING without waiting for the agent; follow the input with
 	// StreamEvents or GetSession. A session that does not exist fails with
 	// NOT_FOUND, and one that is already processing an input fails with
 	// FAILED_PRECONDITION.
-	SendEvents(ctx context.Context, in *SendEventsRequest, opts ...grpc.CallOption) (*Session, error)
+	SendEvents(ctx context.Context, in *SendEventsRequest, opts ...grpc.CallOption) (*AgentSession, error)
 	// Gets a session.
-	GetSession(ctx context.Context, in *GetSessionRequest, opts ...grpc.CallOption) (*Session, error)
+	GetSession(ctx context.Context, in *AgentServiceGetSessionRequest, opts ...grpc.CallOption) (*AgentSession, error)
 	// Streams a session's events: first the retained events after since_seq,
 	// then new events as they are published. The stream ends after the
 	// session's SESSION_STATE_CLOSED event.
@@ -90,7 +90,7 @@ type AgentServiceClient interface {
 	// Closes the session: cancels the input or compaction in progress, denies
 	// its pending permission requests, publishes SESSION_STATE_CLOSED and
 	// removes the session.
-	DeleteSession(ctx context.Context, in *DeleteSessionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	DeleteSession(ctx context.Context, in *AgentServiceDeleteSessionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
 type agentServiceClient struct {
@@ -101,9 +101,9 @@ func NewAgentServiceClient(cc grpc.ClientConnInterface) AgentServiceClient {
 	return &agentServiceClient{cc}
 }
 
-func (c *agentServiceClient) CreateSession(ctx context.Context, in *CreateSessionRequest, opts ...grpc.CallOption) (*Session, error) {
+func (c *agentServiceClient) CreateSession(ctx context.Context, in *AgentServiceCreateSessionRequest, opts ...grpc.CallOption) (*AgentSession, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(Session)
+	out := new(AgentSession)
 	err := c.cc.Invoke(ctx, AgentService_CreateSession_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -111,9 +111,9 @@ func (c *agentServiceClient) CreateSession(ctx context.Context, in *CreateSessio
 	return out, nil
 }
 
-func (c *agentServiceClient) SendEvents(ctx context.Context, in *SendEventsRequest, opts ...grpc.CallOption) (*Session, error) {
+func (c *agentServiceClient) SendEvents(ctx context.Context, in *SendEventsRequest, opts ...grpc.CallOption) (*AgentSession, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(Session)
+	out := new(AgentSession)
 	err := c.cc.Invoke(ctx, AgentService_SendEvents_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -121,9 +121,9 @@ func (c *agentServiceClient) SendEvents(ctx context.Context, in *SendEventsReque
 	return out, nil
 }
 
-func (c *agentServiceClient) GetSession(ctx context.Context, in *GetSessionRequest, opts ...grpc.CallOption) (*Session, error) {
+func (c *agentServiceClient) GetSession(ctx context.Context, in *AgentServiceGetSessionRequest, opts ...grpc.CallOption) (*AgentSession, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(Session)
+	out := new(AgentSession)
 	err := c.cc.Invoke(ctx, AgentService_GetSession_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
@@ -180,7 +180,7 @@ func (c *agentServiceClient) CompactSession(ctx context.Context, in *CompactSess
 	return out, nil
 }
 
-func (c *agentServiceClient) DeleteSession(ctx context.Context, in *DeleteSessionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+func (c *agentServiceClient) DeleteSession(ctx context.Context, in *AgentServiceDeleteSessionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, AgentService_DeleteSession_FullMethodName, in, out, cOpts...)
@@ -209,15 +209,15 @@ func (c *agentServiceClient) DeleteSession(ctx context.Context, in *DeleteSessio
 type AgentServiceServer interface {
 	// Creates an idle session. A session ID that is already in use fails with
 	// ALREADY_EXISTS.
-	CreateSession(context.Context, *CreateSessionRequest) (*Session, error)
+	CreateSession(context.Context, *AgentServiceCreateSessionRequest) (*AgentSession, error)
 	// Sends an input to an existing session. It returns the session in
 	// SESSION_STATE_RUNNING without waiting for the agent; follow the input with
 	// StreamEvents or GetSession. A session that does not exist fails with
 	// NOT_FOUND, and one that is already processing an input fails with
 	// FAILED_PRECONDITION.
-	SendEvents(context.Context, *SendEventsRequest) (*Session, error)
+	SendEvents(context.Context, *SendEventsRequest) (*AgentSession, error)
 	// Gets a session.
-	GetSession(context.Context, *GetSessionRequest) (*Session, error)
+	GetSession(context.Context, *AgentServiceGetSessionRequest) (*AgentSession, error)
 	// Streams a session's events: first the retained events after since_seq,
 	// then new events as they are published. The stream ends after the
 	// session's SESSION_STATE_CLOSED event.
@@ -236,7 +236,7 @@ type AgentServiceServer interface {
 	// Closes the session: cancels the input or compaction in progress, denies
 	// its pending permission requests, publishes SESSION_STATE_CLOSED and
 	// removes the session.
-	DeleteSession(context.Context, *DeleteSessionRequest) (*emptypb.Empty, error)
+	DeleteSession(context.Context, *AgentServiceDeleteSessionRequest) (*emptypb.Empty, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -247,13 +247,13 @@ type AgentServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedAgentServiceServer struct{}
 
-func (UnimplementedAgentServiceServer) CreateSession(context.Context, *CreateSessionRequest) (*Session, error) {
+func (UnimplementedAgentServiceServer) CreateSession(context.Context, *AgentServiceCreateSessionRequest) (*AgentSession, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSession not implemented")
 }
-func (UnimplementedAgentServiceServer) SendEvents(context.Context, *SendEventsRequest) (*Session, error) {
+func (UnimplementedAgentServiceServer) SendEvents(context.Context, *SendEventsRequest) (*AgentSession, error) {
 	return nil, status.Error(codes.Unimplemented, "method SendEvents not implemented")
 }
-func (UnimplementedAgentServiceServer) GetSession(context.Context, *GetSessionRequest) (*Session, error) {
+func (UnimplementedAgentServiceServer) GetSession(context.Context, *AgentServiceGetSessionRequest) (*AgentSession, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSession not implemented")
 }
 func (UnimplementedAgentServiceServer) StreamEvents(*StreamEventsRequest, grpc.ServerStreamingServer[Event]) error {
@@ -268,7 +268,7 @@ func (UnimplementedAgentServiceServer) AnswerPermission(context.Context, *Answer
 func (UnimplementedAgentServiceServer) CompactSession(context.Context, *CompactSessionRequest) (*CompactionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CompactSession not implemented")
 }
-func (UnimplementedAgentServiceServer) DeleteSession(context.Context, *DeleteSessionRequest) (*emptypb.Empty, error) {
+func (UnimplementedAgentServiceServer) DeleteSession(context.Context, *AgentServiceDeleteSessionRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteSession not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
@@ -293,7 +293,7 @@ func RegisterAgentServiceServer(s grpc.ServiceRegistrar, srv AgentServiceServer)
 }
 
 func _AgentService_CreateSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CreateSessionRequest)
+	in := new(AgentServiceCreateSessionRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
@@ -305,7 +305,7 @@ func _AgentService_CreateSession_Handler(srv interface{}, ctx context.Context, d
 		FullMethod: AgentService_CreateSession_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(AgentServiceServer).CreateSession(ctx, req.(*CreateSessionRequest))
+		return srv.(AgentServiceServer).CreateSession(ctx, req.(*AgentServiceCreateSessionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -329,7 +329,7 @@ func _AgentService_SendEvents_Handler(srv interface{}, ctx context.Context, dec 
 }
 
 func _AgentService_GetSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetSessionRequest)
+	in := new(AgentServiceGetSessionRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
@@ -341,7 +341,7 @@ func _AgentService_GetSession_Handler(srv interface{}, ctx context.Context, dec 
 		FullMethod: AgentService_GetSession_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(AgentServiceServer).GetSession(ctx, req.(*GetSessionRequest))
+		return srv.(AgentServiceServer).GetSession(ctx, req.(*AgentServiceGetSessionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -412,7 +412,7 @@ func _AgentService_CompactSession_Handler(srv interface{}, ctx context.Context, 
 }
 
 func _AgentService_DeleteSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(DeleteSessionRequest)
+	in := new(AgentServiceDeleteSessionRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
@@ -424,7 +424,7 @@ func _AgentService_DeleteSession_Handler(srv interface{}, ctx context.Context, d
 		FullMethod: AgentService_DeleteSession_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(AgentServiceServer).DeleteSession(ctx, req.(*DeleteSessionRequest))
+		return srv.(AgentServiceServer).DeleteSession(ctx, req.(*AgentServiceDeleteSessionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
